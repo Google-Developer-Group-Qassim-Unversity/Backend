@@ -75,8 +75,12 @@ def set_log_points(session: Session, log: Logs, points: int) -> None:
     base = session.scalar(select(Actions.points).where(Actions.id == log.action_id))
     if base is None:
         raise ActionNotFound(log.action_id)
+    set_log_adjustment(session, log, points - base)
+
+
+def set_log_adjustment(session: Session, log: Logs, delta: int) -> None:
+    """Replace the shared bonus/discount, so repeated saves never stack it."""
     modifications = list(session.scalars(select(Modifications).where(Modifications.log_id == log.id).with_for_update()))
-    delta = points - base
     if delta:
         adjustment = modifications.pop(0) if modifications else Modifications(log_id=log.id)
         adjustment.type = ModificationsType.BONUS if delta > 0 else ModificationsType.DISCOUNT
