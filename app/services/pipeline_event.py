@@ -358,7 +358,8 @@ def backfill(session: Session) -> int:
     made = 0
     for request in missing:
         if not can_build(request):
-            logger.warning("Request %s has no dates or points tier; no draft event made yet", request.id)
+            # Publish refuses it the same way (no_points_tier); logged quietly, the sweep runs every few minutes.
+            logger.debug("Request %s has no dates or points tier; no draft event made yet", request.id)
             continue
         try:
             with session.begin_nested():
