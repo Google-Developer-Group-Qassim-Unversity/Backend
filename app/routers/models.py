@@ -332,6 +332,25 @@ class EventPerson_model(BaseClassModel):
     name: str
 
 
+class EventRolePoints(BaseClassModel):
+    default_points: int
+    adjustment: int
+    points_per_award: int
+    award_count: int
+    event_total: int
+
+
+class EventPointsResponse(BaseClassModel):
+    student: EventRolePoints
+    department: EventRolePoints
+    department_id: int
+
+
+class UpdateEventPoints(BaseClassModel):
+    student_adjustment: int = Field(ge=-2147483647, le=2147483647, strict=True)
+    department_adjustment: int = Field(ge=-2147483647, le=2147483647, strict=True)
+
+
 class EventDetailsModel(BaseClassModel):
     event: Events_model
     form: Form_model | None = None
