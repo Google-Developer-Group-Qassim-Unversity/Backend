@@ -11,6 +11,8 @@ from app.DB import (
 )
 
 from app.routers.models import (
+    EventPointsResponse,
+    UpdateEventPoints,
     EventHistoryItem,
     EventPerson_model,
     EventHistoryResponse,
@@ -44,6 +46,7 @@ from app.clients import GDrive
 from app.helpers import CurrentMember, MemberOrGuest
 from app.leaderboard_cache import reset_leaderboard_cache_best_effort, refresh_attendance_points_cache
 from app.services.events import create_full_event
+from app.services import event_points
 from app.services.google_client import set_form_publish_state
 from app.semesters import resolve_semester
 from time import perf_counter
@@ -274,6 +277,41 @@ def get_event_details(event_id: int, session: DB):
         "created_by": _person(event.creator),
         "content_links": events_queries.get_event_content_links(session, event_id, published_only=False),
     }
+
+
+@router.get(
+    "/{event_id:int}/points", response_model=EventPointsResponse, dependencies=[Depends(Require(Perm.EVENTS_VIEW))]
+)
+def get_event_points(event_id: int, session: DB):
+    event = events_queries.get_event_by_id(session, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return event_points.snapshot(session, event)
+
+
+@router.put(
+    "/{event_id:int}/points",
+    response_model=EventPointsResponse,
+    dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
+)
+def update_event_points(event_id: int, data: UpdateEventPoints, session: DB, member: CurrentMember):
+    event = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
+    if event is None:
+        raise HTTPException(status_code=404, detail="Event not found")
+    before = event_points.snapshot(session, event)
+    student, department = event_points.point_logs(session, event)
+    log_queries.set_log_adjustment(session, student, data.student_adjustment)
+    log_queries.set_log_adjustment(session, department, data.department_adjustment)
+    after = event_points.snapshot(session, event)
+    changed = event_history.changes(
+        {"student_adjustment": before.student.adjustment, "department_adjustment": before.department.adjustment},
+        {"student_adjustment": after.student.adjustment, "department_adjustment": after.department.adjustment},
+    )
+    if changed:
+        event_history.record(session, event, EventHistoryAction.EDITED, member, changed)
+    session.commit()
+    refresh_attendance_points_cache()
+    return after
 
 
 def _person(member: Members | None) -> dict | None:

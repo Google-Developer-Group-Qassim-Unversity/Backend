@@ -239,6 +239,8 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "PUT /custom/members/{log_id}": "points.custom",
     "PUT /emails/blast/templates/{template_id:int}": "emails.blast",
     "PUT /events/{event_id:int}": "events.edit for event",
+    "GET /events/{event_id:int}/points": "events.view",
+    "PUT /events/{event_id:int}/points": "events.edit for event",
     "PUT /events/{event_id:int}/content-links/{link_id}": "events.edit for event",
     "PUT /events/{event_id:int}/meeting-url": "events.edit for event",
     "PUT /events/{event_id:int}/registration": "events.edit for event",

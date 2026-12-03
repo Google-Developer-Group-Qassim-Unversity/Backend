@@ -192,6 +192,15 @@ def test_a_leader_edits_their_departments_event_and_not_anothers(club, seed_refs
     assert refused.json()["code"] == "permission_denied"
 
 
+def test_point_adjustments_stay_with_the_leaders_department(club, seed_refs, outbound):
+    ai, robotics = club.department("AI"), club.department("Robotics")
+    ai_event, robotics_event = club.event(ai, seed_refs), club.event(robotics, seed_refs)
+    client = club.sign_in(club.join(club.person(), ai, "leader"))
+    adjustment = {"student_adjustment": 2, "department_adjustment": 100}
+    assert client.put(f"/events/{ai_event}/points", json=adjustment).status_code == 200
+    assert client.put(f"/events/{robotics_event}/points", json=adjustment).status_code == 403
+
+
 def test_a_missing_event_is_404_not_403(club):
     client = club.sign_in(club.join(club.person(), club.department("AI"), "leader"))
     assert client.put("/events/987654/status", json={"status": "published"}).status_code == 404
