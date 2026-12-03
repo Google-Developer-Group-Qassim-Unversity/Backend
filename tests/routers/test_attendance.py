@@ -9,7 +9,7 @@ refactored to use configurable action IDs (e.g., from config or database).
 
 import json
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import jwt
 import pytest
@@ -63,7 +63,7 @@ def create_attendance_ready_event(client: TestClient, form_type: str = "none", *
     response = client.post("/events", json=payload)
     assert_2xx(response)
     event_id = response.json()["id"]
-    status_response = client.put(f"/events/{event_id}/status", json={"status": "open"})
+    status_response = client.put(f"/events/{event_id}/status", json={"status": "published"})
     assert_2xx(status_response)
     return event_id
 
@@ -121,6 +121,86 @@ def get_member_log_id(db_session: Session, event_id: int, member_action_id: int)
 
 
 # === get_event_attendance tests ===
+
+
+@pytest.mark.parametrize("chosen", [0, 1, 25])
+def test_edit_attendance_points_is_absolute_and_event_scoped(admin_client, db_session, seed_refs, monkeypatch, chosen):
+    from app.DB import points as point_queries
+    from app.DB.schema import Modifications
+
+    refresh = Mock()
+    monkeypatch.setattr("app.routers.events.refresh_attendance_points_cache", refresh)
+    event_id = create_attendance_ready_event(admin_client)
+    other_id = create_attendance_ready_event(admin_client, name="Other event")
+    log = log_queries.get_attendable_logs(db_session, event_id)
+    other_log = log_queries.get_attendable_logs(db_session, other_id)
+    department_log = next(row for row in log_queries.get_logs_by_event_id(db_session, event_id) if row.id != log.id)
+    base = seed_refs.member_action.points
+    log_queries.create_member_log(db_session, seed_refs.ahmed.id, log.id)
+    log_queries.create_member_log(db_session, seed_refs.ahmed.id, other_log.id)
+    # Existing adjustments are replaced by the chosen total, not stacked.
+    log_queries.create_modification(db_session, log.id, "bonus", 7)
+    log_queries.create_modification(db_session, log.id, "discount", 2)
+    db_session.flush()
+    details = admin_client.get(f"/events/{event_id}/details").json()
+    assert details["attendance_points"] == base + 5
+    payload = {"event": details["event"], "actions": details["actions"], "attendance_points": chosen}
+    for _ in range(2):
+        assert_2xx(admin_client.put(f"/events/{event_id}", json=payload))
+        assert admin_client.get(f"/events/{event_id}/details").json()["attendance_points"] == chosen
+        modifications = list(db_session.scalars(select(Modifications).where(Modifications.log_id == log.id)))
+        assert len(modifications) == (0 if chosen == base else 1)
+    assert refresh.call_count == 2
+    assert log_queries.get_log_points(db_session, other_log.id) == base
+    assert log_queries.get_log_points(db_session, department_log.id) == seed_refs.dept_action.points
+    semester_id = db_session.get(Events, event_id).semester_id
+    assert (
+        point_queries.get_member_points_by_id_semester(db_session, semester_id, seed_refs.ahmed.id)["total_points"]
+        == chosen + base
+    )
+    # A later check-in reads the same adjusted log.
+    log_queries.create_member_log(db_session, seed_refs.sara.id, log.id)
+    assert (
+        point_queries.get_member_points_by_id_semester(db_session, semester_id, seed_refs.sara.id)["total_points"]
+        == chosen
+    )
+    payload.pop("attendance_points")
+    assert_2xx(admin_client.put(f"/events/{event_id}", json=payload))
+    assert log_queries.get_log_points(db_session, log.id) == chosen
+
+
+def test_edit_attendance_points_back_to_base_removes_adjustment(admin_client, db_session, seed_refs, monkeypatch):
+    from app.DB.schema import Modifications
+
+    monkeypatch.setattr("app.routers.events.refresh_attendance_points_cache", lambda: None)
+    event_id = create_attendance_ready_event(admin_client)
+    details = admin_client.get(f"/events/{event_id}/details").json()
+    payload = {"event": details["event"], "actions": details["actions"], "attendance_points": 25}
+    assert_2xx(admin_client.put(f"/events/{event_id}", json=payload))
+    payload["attendance_points"] = seed_refs.member_action.points
+    assert_2xx(admin_client.put(f"/events/{event_id}", json=payload))
+    log = log_queries.get_attendable_logs(db_session, event_id)
+    assert not list(db_session.scalars(select(Modifications).where(Modifications.log_id == log.id)))
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, "5", True, 2147483648])
+def test_edit_attendance_points_rejects_invalid_values(admin_client, value):
+    event_id = create_attendance_ready_event(admin_client)
+    details = admin_client.get(f"/events/{event_id}/details").json()
+    payload = {"event": details["event"], "actions": details["actions"], "attendance_points": value}
+    assert admin_client.put(f"/events/{event_id}", json=payload).status_code == 422
+
+
+def test_member_cannot_edit_attendance_points(admin_client):
+    from app.main import app
+    from app.services.permissions.access import Access
+    from app.services.permissions.dependencies import get_access
+
+    event_id = create_attendance_ready_event(admin_client)
+    details = admin_client.get(f"/events/{event_id}/details").json()
+    payload = {"event": details["event"], "actions": details["actions"], "attendance_points": 25}
+    app.dependency_overrides[get_access] = lambda: Access()
+    assert_forbidden(admin_client.put(f"/events/{event_id}", json=payload))
 
 
 def test_attendance_count_public(admin_client: TestClient):
@@ -182,7 +262,7 @@ def test_attendance_day_out_of_range(admin_client: TestClient):
 # === remove_attendance_manual tests ===
 
 
-def test_remove_attendance_success(admin_client: TestClient, db_session: Session, seed_refs):
+def test_remove_attendance_success(admin_client: TestClient, db_session: Session, seed_refs, outbound):
     event_id = create_attendance_ready_event(admin_client)
     log_id = get_member_log_id(db_session, event_id, seed_refs.member_action.id)
     event = db_session.query(Events).filter(Events.id == event_id).first()
@@ -191,6 +271,7 @@ def test_remove_attendance_success(admin_client: TestClient, db_session: Session
     member_log = MembersLogs(member_id=seed_refs.ahmed.id, log_id=log_id, date=target_date)
     db_session.add(member_log)
     db_session.commit()
+    outbound.calls.clear()
     response = admin_client.request(
         "DELETE",
         f"/attendance/{event_id}/manual",
@@ -198,6 +279,7 @@ def test_remove_attendance_success(admin_client: TestClient, db_session: Session
         headers={"Content-Type": "application/json"},
     )
     assert_2xx(response)
+    assert outbound.one("/api/revalidate").params["tag"] == "points"
     data = response.json()
     assert data["success"] == 1
     assert data["failed"] == 0
@@ -230,25 +312,43 @@ def test_remove_attendance_event_not_found(admin_client: TestClient):
 # === mark_attendance_manual tests ===
 
 
-def test_manual_mark_success(admin_client: TestClient, db_session: Session, seed_refs):
+def test_manual_mark_success(admin_client: TestClient, db_session: Session, seed_refs, outbound):
     event_id = create_attendance_ready_event(admin_client)
     log_id = get_member_log_id(db_session, event_id, seed_refs.member_action.id)
     assert log_id is not None, "Event should have a member log"
+    outbound.calls.clear()
     response = admin_client.post(
         f"/attendance/{event_id}/manual", json={"member_ids": [seed_refs.ahmed.id, seed_refs.sara.id], "day": 1}
     )
     assert_2xx(response)
+    assert outbound.one("/api/revalidate").params["tag"] == "points"
     data = response.json()
     assert data["success"] == 2
     assert data["failed"] == 0
 
 
-def test_manual_mark_event_closed(admin_client: TestClient, seed_refs):
+def test_failed_points_cache_reset_preserves_attendance(admin_client: TestClient, seed_refs, outbound, caplog):
     event_id = create_attendance_ready_event(admin_client)
-    close_response = admin_client.put(f"/events/{event_id}/status", json={"status": "closed"})
+    outbound.calls.clear()
+    outbound.stub("/api/revalidate", status_code=503)
+
+    response = admin_client.post(f"/attendance/{event_id}/manual", json={"member_ids": [seed_refs.ahmed.id], "day": 1})
+
+    assert_2xx(response)
+    assert response.json()["success"] == 1
+    assert outbound.one("/api/revalidate").params["tag"] == "points"
+    assert "Attendance points cache reset failed" in caplog.text
+    attendance = admin_client.get(f"/attendance/{event_id}?type=count")
+    assert attendance.json()["attendance_count"] == 1
+
+
+def test_manual_mark_event_cancelled(admin_client: TestClient, seed_refs):
+    event_id = create_attendance_ready_event(admin_client)
+    close_response = admin_client.put(f"/events/{event_id}/status", json={"status": "cancelled"})
     assert_2xx(close_response)
-    response = admin_client.post(f"/attendance/{event_id}/manual", json={"member_ids": [seed_refs.ahmed.id]})
+    response = admin_client.post(f"/attendance/{event_id}/manual", json={"member_ids": [seed_refs.ahmed.id], "day": 1})
     assert_bad_request(response)
+    assert response.json()["code"] == "event_not_published"
 
 
 def test_manual_mark_member_not_found(admin_client: TestClient):
@@ -274,7 +374,7 @@ def test_manual_mark_day_out_of_range(admin_client: TestClient, seed_refs):
 # === backfill_attendance tests ===
 
 
-def test_backfill_existing_members(admin_client: TestClient, seed_refs):
+def test_backfill_existing_members(admin_client: TestClient, seed_refs, outbound):
     event_id = create_attendance_ready_event(admin_client)
     members_payload = [
         {
@@ -296,12 +396,19 @@ def test_backfill_existing_members(admin_client: TestClient, seed_refs):
             "uni_college": "Science",
         },
     ]
+    outbound.calls.clear()
     response = admin_client.post(f"/attendance/{event_id}/backfill", json={"members": members_payload, "day": 1})
     assert_2xx(response)
+    assert outbound.one("/api/revalidate").params["tag"] == "points"
     data = response.json()
     assert data["existing_count"] == 2
     assert data["created_count"] == 0
     assert data["marked_count"] == 2
+
+    repeated = admin_client.post(f"/attendance/{event_id}/backfill", json={"members": members_payload, "day": 1})
+    assert_2xx(repeated)
+    assert repeated.json()["marked_count"] == 0
+    assert len(outbound.to("/api/revalidate")) == 1
 
 
 def test_backfill_creates_new_members(admin_client: TestClient):
@@ -365,12 +472,14 @@ def test_tournament_participation_is_attendable(admin_client: TestClient, db_ses
 # === mark_attendance tests ===
 
 
-def test_mark_attendance_success(admin_client: TestClient, clerk_client: TestClient, db_session: Session):
+def test_mark_attendance_success(admin_client: TestClient, clerk_client: TestClient, db_session: Session, outbound):
     event_id = create_ongoing_event(admin_client, form_type="none")
     create_test_member(db_session)
     token = make_attendance_token(event_id)
+    outbound.calls.clear()
     response = clerk_client.post(f"/attendance/{event_id}?token={token}")
     assert_2xx(response)
+    assert outbound.one("/api/revalidate").params["tag"] == "points"
     attendance_response = clerk_client.get(f"/attendance/{event_id}?type=me")
     assert_2xx(attendance_response)
     assert attendance_response.json()["attendance_count"] == 1
@@ -729,16 +838,18 @@ def scan(client: TestClient, event_id: int, uuid: str, **body):
     return client.post(f"/attendance/{event_id}/scan", json={"uuid": uuid, "day": 1, **body})
 
 
-def test_a_signed_card_scans(admin_client: TestClient, db_session, monkeypatch):
+def test_a_signed_card_scans(admin_client: TestClient, db_session, monkeypatch, outbound):
     from app.services.card_qr import card_signature
 
     monkeypatch.setenv("CARD_QR_SECRET", CARD_QR_SECRET)
     event_id = create_attendance_ready_event(admin_client)
     uuid = scannable_member(db_session)
 
+    outbound.calls.clear()
     response = scan(admin_client, event_id, uuid, sig=card_signature(uuid))
 
     assert_2xx(response)
+    assert outbound.one("/api/revalidate").params["tag"] == "points"
     assert response.json()["status"] == "marked"
 
 

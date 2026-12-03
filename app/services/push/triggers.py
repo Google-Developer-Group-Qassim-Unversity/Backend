@@ -29,8 +29,9 @@ from app.config import config
 from app.DB import push as push_queries
 from app.DB.schema import (
     Actions,
-    EventHistory,
-    EventHistoryAction,
+    Bonuses,
+    BonusGrantRecipients,
+    BonusGrants,
     EventRequests,
     Events,
     EventsLocationType,
@@ -170,6 +171,46 @@ def attendance_recorded(session: Session, event: Events, log: Logs, member_log: 
 
 
 @never_blocks
+def bonus_points_given(session: Session, bonus: Bonuses, grant: BonusGrants, member_ids: Iterable[int]) -> int:
+    """Staff gave bonus points. Editing the grant later notifies only the members it adds.
+
+    Keyed by grant and member, not by the recipient row: a member taken off the
+    grant and put back gets a new row, and must not hear of it twice. A
+    deduction (zero or fewer points) sends nothing.
+    """
+    if not config.push_enabled:
+        return 0
+    if bonus.event_id is not None:
+        event_status = session.scalar(select(Events.status).where(Events.id == bonus.event_id))
+        if event_status != EventsStatus.PUBLISHED:
+            return 0
+    elif bonus.legacy_status != EventsStatus.PUBLISHED:
+        return 0
+    count = int(grant.points)
+    if count <= 0:
+        return 0
+    pushes = [
+        Push(
+            member_id=member_id,
+            dedupe_key=f"points:bonus:{grant.id}:{member_id}",
+            cause={"type": "bonus", "bonus_id": bonus.id, "grant_id": grant.id},
+        )
+        for member_id in dict.fromkeys(member_ids)
+    ]
+    return outbox.enqueue(
+        session,
+        PushKind.POINTS,
+        pushes,
+        text=messages.points(bonus.title, count),
+        url=links.POINTS_URL,
+        thread_id="points",
+        event_id=bonus.event_id,
+        bonus_id=bonus.id,
+        expires_at=clock.now() + POINTS_TTL,
+    )
+
+
+@never_blocks
 def custom_points_given(session: Session, event: Events, log_id: int, member_ids: Iterable[int]) -> int:
     """Staff gave custom points. Editing the entry later notifies only the members it adds.
 
@@ -217,7 +258,7 @@ def enqueue_event_reminders(session: Session, now: datetime, result) -> None:
     horizon = local_now + REMINDER_LEAD
     events = session.scalars(
         select(Events).where(
-            Events.status.in_([EventsStatus.OPEN, EventsStatus.ACTIVE]),
+            Events.status == EventsStatus.PUBLISHED,
             Events.location_type.in_(ATTENDED_LOCATIONS),
             Events.start_datetime <= horizon,
             Events.end_datetime >= local_now - timedelta(days=1),
@@ -280,19 +321,21 @@ def _checked_in(session: Session, event_id: int, day) -> set[int]:
 
 
 def enqueue_new_events(session: Session, now: datetime, result) -> None:
-    """An event that became open in the last 48 hours and has not started: members with club news on."""
+    """An event published in the last 48 hours and not yet started: members with club news on."""
     if not config.push_enabled:
         return
     local_now = clock.to_riyadh(now)
     events = session.scalars(
         select(Events).where(
-            Events.status == EventsStatus.OPEN,
+            Events.status == EventsStatus.PUBLISHED,
             Events.location_type.in_(ATTENDED_LOCATIONS),
             Events.start_datetime > local_now,
         )
     ).all()
     fresh = [
-        event for event in events if (opened := became_open_at(session, event)) and opened >= now - NEW_EVENT_WINDOW
+        event
+        for event in events
+        if (published := became_open_at(session, event)) is not None and published >= now - NEW_EVENT_WINDOW
     ]
     if not fresh:
         return
@@ -327,25 +370,8 @@ def event_types(session: Session, event_ids: Sequence[int]) -> dict[int, str]:
 
 
 def became_open_at(session: Session, event: Events) -> datetime | None:
-    """When the event last became open: the newest history entry that set its status to open, else its creation.
-
-    A draft opened later through ``PUT /events/{id}/status`` (or the edit form)
-    has such an entry; an event created open (the pipeline's publish,
-    ``POST /events/``) has none, and ``created_at`` is when it opened.
-    """
-    entries = session.scalars(
-        select(EventHistory)
-        .where(
-            EventHistory.event_id == event.id,
-            EventHistory.action.in_([EventHistoryAction.STATUS_CHANGED, EventHistoryAction.EDITED]),
-        )
-        .order_by(EventHistory.at.desc())
-    ).all()
-    for entry in entries:
-        status = (entry.details or {}).get("status")
-        if isinstance(status, list) and len(status) == 2 and status[1] == EventsStatus.OPEN.value:
-            return entry.at
-    return event.created_at
+    """When the event was published: ``event.published_at``, falling back to ``event.created_at``."""
+    return event.published_at or event.created_at
 
 
 def clean_up(session: Session, now: datetime, result) -> None:
@@ -387,11 +413,26 @@ def cause_gone(session: Session, row: PushNotifications) -> str | None:
                 return "registration_changed"
             return None
         event = session.get(Events, row.event_id)
-        if event is None or event.status not in (EventsStatus.OPEN, EventsStatus.ACTIVE):
+        if event is None or event.status != EventsStatus.PUBLISHED:
             return "event_closed"
         starts = [day_start(event, day).isoformat() for day in range(1, event_days(event) + 1)]
         return None if cause.get("starts") in starts else "event_changed"
     if row.kind == PushKind.POINTS:
+        if cause.get("type") == "bonus":
+            grant_id = cause.get("grant_id")
+            recipient_id = session.scalar(
+                select(BonusGrantRecipients.id)
+                .join(BonusGrants, BonusGrants.id == BonusGrantRecipients.bonus_grant_id)
+                .join(Bonuses, Bonuses.id == BonusGrants.bonus_id)
+                .outerjoin(Events, Events.id == Bonuses.event_id)
+                .where(
+                    BonusGrantRecipients.member_id == row.member_id,
+                    BonusGrantRecipients.bonus_grant_id == grant_id,
+                    BonusGrants.points > 0,
+                    func.coalesce(Events.status, Bonuses.legacy_status) == EventsStatus.PUBLISHED,
+                )
+            )
+            return None if recipient_id is not None else "points_removed"
         log_id = cause.get("log_id")
         dates = session.scalars(
             select(MembersLogs.date).where(MembersLogs.member_id == row.member_id, MembersLogs.log_id == log_id)
@@ -401,5 +442,5 @@ def cause_gone(session: Session, row: PushNotifications) -> str | None:
         return None if any(_effective_day(d).isoformat() == cause.get("day") for d in dates) else "points_removed"
     if row.kind == PushKind.NEW_EVENT:
         event = session.get(Events, row.event_id)
-        return None if event is not None and event.status == EventsStatus.OPEN else "event_closed"
+        return None if event is not None and event.status == EventsStatus.PUBLISHED else "event_closed"
     return None

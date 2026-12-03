@@ -11,7 +11,7 @@ from app.DB import (
     members as member_queries,
 )
 
-from app.DB.schema import Events, Logs
+from app.DB.schema import Events, EventsStatus, Logs
 from app.DB.wallet import get_public_profile_by_uuid
 from app.routers.member_account_models import CodedErrorResponse
 from app.routers.models import (
@@ -24,12 +24,14 @@ from app.routers.models import (
     BackfillAttendanceResponse,
 )
 from app.config import config
+from app.leaderboard_cache import refresh_attendance_points_cache
 from app.exceptions import (
     AlreadyCheckedIn,
     AttendanceTokenAbsent,
     AttendanceTokenError,
     CardSignatureInvalid,
     CardSignatureRequired,
+    CheckInEventNotPublished,
     CheckInNotAccepted,
     CheckInNotRegistered,
     CheckInOutsideEventDates,
@@ -103,7 +105,7 @@ def get_target_date_for_day(event: Events, day: int | None) -> datetime:
         400: {
             "model": CodedErrorResponse,
             "description": "token_absent, token_malformed, token_event_mismatch, token_bad_algorithm, "
-            "token_missing_claim, token_invalid, outside_event_dates, already_checked_in, not_registered, not_accepted",
+            "token_missing_claim, token_invalid, event_not_published, outside_event_dates, already_checked_in, not_registered, not_accepted",
         },
         401: {"model": CodedErrorResponse, "description": "token_expired, token_not_yet_valid, token_bad_signature"},
     },
@@ -141,6 +143,8 @@ def mark_attendance(
     logger.info(f"Marking attendance for member [{member.id}] [{member.name}] with uni_id [{member.uni_id}]")
 
     event, event_log = get_event_with_attendable_log(session, event_id)
+    if event.status != EventsStatus.PUBLISHED:
+        raise CheckInEventNotPublished()
     logger.info(f"Attendace for event [{event.name}] for member [{member.name}]")
     logger.info(f"Attendable log found for event [{event_log.id}]")
 
@@ -194,6 +198,7 @@ def mark_attendance(
 
     points = log_queries.get_log_points(session, event_log.id)
     session.commit()
+    refresh_attendance_points_cache()
     return CheckInResponse(
         status="marked",
         event_id=event.id,
@@ -220,6 +225,8 @@ def backfill_attendance(
     logger.info(f"Backfill attendance for event [{event_id}], {len(request.members)} members, day [{request.day}]")
 
     event, event_log = get_event_with_attendable_log(session, event_id)
+    if event.status != EventsStatus.PUBLISHED:
+        raise CheckInEventNotPublished()
 
     event_days = get_event_days(event)
     if request.day < 1 or request.day > event_days:
@@ -271,6 +278,8 @@ def backfill_attendance(
         )
         push_cases.attendance_added(session, event, [row["member_id"] for row in marked])
     session.commit()
+    if marked:
+        refresh_attendance_points_cache()
     background_tasks.add_task(push_delivery.kick)
     marked_count = (created_count + existing_count) - already_attended_count
     return BackfillAttendanceResponse(
@@ -346,6 +355,8 @@ def mark_attendance_manual(
     logger.info(f"Manual attendance for event [{event_id}], members {request.member_ids}")
 
     event, event_log = get_event_with_attendable_log(session, event_id)
+    if event.status != EventsStatus.PUBLISHED:
+        raise CheckInEventNotPublished()
 
     event_days = get_event_days(event)
     days_to_mark = request.days if request.days else ([request.day] if request.day else [])
@@ -392,6 +403,8 @@ def mark_attendance_manual(
         )
         push_cases.attendance_added(session, event, [row["member_id"] for row in marked])
     session.commit()
+    if marked:
+        refresh_attendance_points_cache()
     background_tasks.add_task(push_delivery.kick)
     return {"success": success_count, "failed": failed_count}
 
@@ -437,6 +450,8 @@ def scan_attendance(
     member, _profile, _is_admin = result
 
     event, event_log = get_event_with_attendable_log(session, event_id)
+    if event.status != EventsStatus.PUBLISHED:
+        raise CheckInEventNotPublished()
     event_days = get_event_days(event)
     if request.day is not None and (request.day < 1 or request.day > event_days):
         raise HTTPException(
@@ -463,6 +478,7 @@ def scan_attendance(
         {"day": request.day, "members": [{"member_id": member.id, "name": member.name}]},
     )
     session.commit()
+    refresh_attendance_points_cache()
     background_tasks.add_task(push_delivery.kick)
     logger.info(f"Scan attendance: marked member [{member.name}] for event [{event.name}]")
     return ScanAttendanceResponse(status="marked", member_id=member.id, member_name=member.name, uni_id=member.uni_id)
@@ -513,4 +529,6 @@ def remove_attendance_manual(event_id: int, request: ManualAttendanceRequest, se
             session, event, EventHistoryAction.ATTENDANCE_REMOVED, actor, {"day": request.day, "members": removed}
         )
     session.commit()
+    if removed:
+        refresh_attendance_points_cache()
     return {"success": success_count, "failed": failed_count}

@@ -24,12 +24,15 @@ from app.routers.models import (
     Get_Submission_model,
     createEvent_model,
     Member_model,
+    MemberBonus_model,
     MemberEvents_model,
+    LegacyParticipation_model,
     EventWithAttendance_model,
     EventDetailsModel,
     EventContentLink_model,
     InternalServerErrorResponse,
     UpdateEventModel,
+    UpdateEventRegistration_model,
     UpdateEventStatus_model,
     UpdateEventMeetingUrl_model,
     CreateEventContentLink_model,
@@ -38,20 +41,32 @@ from app.routers.models import (
     DriveFileMakePublicResponse_model,
 )
 from app.clients import GDrive
-from app.helpers import CurrentMember
-from app.leaderboard_cache import reset_leaderboard_cache_best_effort
+from app.helpers import CurrentMember, MemberOrGuest
+from app.leaderboard_cache import reset_leaderboard_cache_best_effort, refresh_attendance_points_cache
 from app.services.events import create_full_event
 from app.services.google_client import set_form_publish_state
 from app.semesters import resolve_semester
 from time import perf_counter
 from typing import Annotated, Literal
 from sqlalchemy.exc import IntegrityError
-from app.exceptions import DataIntegrityError, DriveIntegrationNotConfigured
+from sqlalchemy import select
+from app.exceptions import DataIntegrityError, DriveIntegrationNotConfigured, RegistrationNotSupported
 from app.dependencies import DB
 from sqlalchemy.orm import Session
 from app.DB import event_pipeline as pipeline_queries
-from app.DB.schema import EventHistoryAction, EventsLocationType, EventsStatus, FormType, Members, PipelineHistoryAction
-from app.services import event_history, pipeline_calendar, pipeline_history
+from app.DB.schema import (
+    Events,
+    EventHistoryAction,
+    EventsLocationType,
+    EventsMeetingUrlVisibility,
+    EventsStatus,
+    FormRegistrationStatus,
+    Forms,
+    FormType,
+    Members,
+    PipelineHistoryAction,
+)
+from app.services import event_history, event_lifecycle, pipeline_calendar, pipeline_history
 from app.services.push import cases as push_cases
 from app.services.push import delivery as push_delivery
 
@@ -78,6 +93,18 @@ def _semester_id(session: Session, semester: int | str) -> str:
     return resolve_semester(session, hijri_code).id
 
 
+def _serialize_event_with_meeting_policy(
+    event: Events, *, is_staff: bool = False, is_accepted: bool = False
+) -> EventsWithContentLinks_model:
+    model = EventsWithContentLinks_model.model_validate(event)
+    allowed_url = event_lifecycle.visible_meeting_url(
+        model.meeting_url, model.meeting_url_visibility, is_staff=is_staff, is_accepted=is_accepted
+    )
+    if allowed_url != model.meeting_url:
+        return model.model_copy(update={"meeting_url": allowed_url})
+    return model
+
+
 @router.get("/", status_code=status.HTTP_200_OK, response_model=list[EventsWithContentLinks_model])
 def get_all_events(session: DB, semester: Annotated[int | str, Query()] = "all"):
     logger.info("Fetching all events")
@@ -91,7 +118,7 @@ def get_all_events(session: DB, semester: Annotated[int | str, Query()] = "all")
     logger.info(
         f"fetched [{len(events)}] events DB took [{(end - start) * 1000:.2f}]ms to execute (semester={semester})"
     )
-    return events
+    return [_serialize_event_with_meeting_policy(event) for event in events]
 
 
 @router.get(
@@ -105,7 +132,9 @@ def list_events_paginated(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 50,
     semester: Annotated[int | str, Query()] = "all",
-    status_filter: Annotated[Literal["draft", "open", "active", "closed"] | None, Query(alias="status")] = None,
+    status_filter: Annotated[Literal["draft", "published", "cancelled"] | None, Query(alias="status")] = None,
+    phase: Annotated[Literal["upcoming", "live", "ended"] | None, Query()] = None,
+    registration_status: Annotated[Literal["none", "not_open", "open", "closed"] | None, Query()] = None,
     search: Annotated[str | None, Query()] = None,
     exclude_custom: Annotated[bool, Query()] = False,
 ):
@@ -113,27 +142,60 @@ def list_events_paginated(
     database. The full-array GET / is left intact for the leaderboard app and
     the dashboard aggregates."""
     semester_id = _semester_id(session, semester) if semester != "all" else None
+    local_now = event_lifecycle.riyadh_now()
 
     offset = (page - 1) * page_size
-    total = events_queries.count_events(session, semester_id, status_filter, search)
-    items = events_queries.get_events_paginated(session, page_size, offset, semester_id, status_filter, search)
+    total = events_queries.count_events(
+        session,
+        semester_id=semester_id,
+        status=status_filter,
+        search=search,
+        exclude_custom=exclude_custom,
+        phase=phase,
+        registration_status=registration_status,
+        local_now=local_now,
+    )
+    items = events_queries.get_events_paginated(
+        session,
+        page_size,
+        offset,
+        semester_id=semester_id,
+        status=status_filter,
+        search=search,
+        exclude_custom=exclude_custom,
+        phase=phase,
+        registration_status=registration_status,
+        local_now=local_now,
+    )
     total_pages = (total + page_size - 1) // page_size if page_size else 0
     return {"items": items, "total": total, "page": page, "page_size": page_size, "total_pages": total_pages}
 
 
 @router.get("/{event_id:int}", status_code=status.HTTP_200_OK, response_model=EventsWithContentLinks_model)
-def get_event_by_id(event_id: int, session: DB):
+def get_event_by_id(event_id: int, session: DB, member: MemberOrGuest, access: CurrentAccess):
     """The event row the leaderboard app and the admin pages read. Published
-    content links ride along; drafts are filtered server-side."""
+    content links ride along; drafts are filtered server-side. Non-public
+    meeting URLs are stripped unless the caller is staff or an accepted registrant."""
     event = events_queries.get_event_by_id(session, event_id)
     events_queries.attach_published_content_links_of_event(session, event)
+    events_queries.attach_form_and_lifecycle_of_event(session, event)
     session.flush()
-    return event
+    is_staff = access.can(Perm.EVENTS_VIEW)
+    is_accepted = False
+    if (
+        not is_staff
+        and member is not None
+        and event.meeting_url
+        and event.meeting_url_visibility == EventsMeetingUrlVisibility.ACCEPTED
+    ):
+        is_accepted = submission_queries.is_member_accepted_for_event(session, event.id, member.id)
+    return _serialize_event_with_meeting_policy(event, is_staff=is_staff, is_accepted=is_accepted)
 
 
 @router.get("/{event_id:int}/form", status_code=status.HTTP_200_OK, response_model=Form_model)
 def get_event_form(event_id: int, session: DB):
     form = form_queries.get_form_by_event_id(session, event_id)
+    event_lifecycle.attach_form_lifecycle(form)
     return form
 
 
@@ -150,10 +212,11 @@ def get_registrable_events(session: DB):
 
 @router.get("/me", status_code=status.HTTP_200_OK, response_model=MemberEvents_model)
 def get_my_events(member: CurrentMember, session: DB):
-    attended_raw, participated_raw = events_queries.get_member_events(session, member.id)
+    attended_raw, participated_raw, bonuses_raw = events_queries.get_member_events(session, member.id)
     return MemberEvents_model(
         attended=[EventWithAttendance_model(**e) for e in attended_raw],
-        participated=[Events_model(**e) for e in participated_raw],
+        participated=[LegacyParticipation_model(**e) for e in participated_raw],
+        bonuses=[MemberBonus_model(**b) for b in bonuses_raw],
     )
 
 
@@ -196,8 +259,16 @@ def get_event_details(event_id: int, session: DB):
     # never attached onto the event object, so only a code path that asks for
     # the whole set can ever return it (a serializer reading the event row
     # sees published rows only, or none).
+    attendance_log = log_queries.get_attendable_logs(session, event_id)
+    local_now = event_lifecycle.riyadh_now()
+    event_lifecycle.attach_event_phase(event, local_now)
+    form = session.scalar(select(Forms).where(Forms.event_id == event_id))
+    if form is not None:
+        event_lifecycle.attach_form_lifecycle(form, event, local_now)
     return {
         "event": event,
+        "form": form,
+        "attendance_points": log_queries.get_log_points(session, attendance_log.id) if attendance_log else None,
         "actions": actions,
         "responsible": _person(event.responsible_member),
         "created_by": _person(event.creator),
@@ -234,6 +305,7 @@ def create_event(event_data: createEvent_model, session: DB, member: CurrentMemb
         )
         session.commit()
         session.refresh(new_event)
+        event_lifecycle.attach_event_phase(new_event)
 
         # Best-effort: reset the leaderboard app's data cache so the new event is visible immediately.
         reset_leaderboard_cache_best_effort()
@@ -260,10 +332,13 @@ def update_event(
 ):
     try:
         logger.info(f"Updating Event [{event_id}]")
-        existing = events_queries.get_event_by_id(session, event_id)
+        # Serialize edits, including the first adjustment when no row exists yet.
+        existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
         before = event_history.snapshot(existing) if existing else {}
         push_before = push_cases.event_state(existing) if existing else {}
         points_before: dict = {}
+        attendance_log = log_queries.get_attendable_logs(session, event_id)
+        attendance_before = log_queries.get_log_points(session, attendance_log.id) if attendance_log else None
 
         # 1. Validate event exists and update event fields
         if event_data.event.end_datetime < event_data.event.start_datetime:
@@ -271,6 +346,9 @@ def update_event(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="End datetime must be after start datetime. For overnight events, the end date should be the next day.",
             )
+        if event_data.legacy_status is not None and existing is not None:
+            # An old app build sent the old status back: keep the event's own.
+            event_data.event.status = existing.status.value
         updated_event = events_queries.update_event(session, event_id, event_data.event)
         assert updated_event != -1, f"Event with id [{event_id}] hit an IntegrityError while updating."
 
@@ -279,102 +357,104 @@ def update_event(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
         logger.info(f"Updated Event [{event_id}]: {updated_event.name}")
 
-        # ignore this step if event is custom, we only need to do this for "Full Events"
-        if updated_event.location_type != "none":
-            # 2. Get all logs for this event
-            logs = log_queries.get_logs_by_event_id(session, event_id)
-            if not logs or len(logs) < 2:
-                logger.error(f"HTTP 500: Event [{event_id}] does not have expected logs")
-                raise DataIntegrityError("Event logs not found")
-            logger.info(f"Found [{len(logs)}] logs for event [{event_id}]")
+        # 2. Get all logs for this event
+        logs = log_queries.get_logs_by_event_id(session, event_id)
+        if not logs or len(logs) < 2:
+            logger.error(f"HTTP 500: Event [{event_id}] does not have expected logs")
+            raise DataIntegrityError("Event logs not found")
+        logger.info(f"Found [{len(logs)}] logs for event [{event_id}]")
 
-            # 3. Identify department log and member log
-            # Department log has DepartmentsLogs entries, member log doesn't
-            department_log = None
-            member_log = None
-            # TODO: This WRONG logs that don't havea department_id should not be assumed to be member logs
-            for log_entry in logs:
-                current_dept_id = log_queries.get_department_id_from_log(session, log_entry.id)
-                if current_dept_id is not None:
-                    department_log = log_entry
-                else:
-                    member_log = log_entry
+        # 3. Identify department log and member log
+        # Department log has DepartmentsLogs entries, member log doesn't
+        department_log = None
+        member_log = None
+        for log_entry in logs:
+            current_dept_id = log_queries.get_department_id_from_log(session, log_entry.id)
+            if current_dept_id is not None:
+                department_log = log_entry
+            else:
+                member_log = log_entry
 
-            if not department_log or not member_log:
-                logger.error(f"HTTP 500: Could not identify department and member logs for event [{event_id}]")
-                raise DataIntegrityError("Could not identify logs")
+        if not department_log or not member_log:
+            logger.error(f"HTTP 500: Could not identify department and member logs for event [{event_id}]")
+            raise DataIntegrityError("Could not identify logs")
 
-            points_before = {
-                "department_action_id": department_log.action_id,
-                "member_action_id": member_log.action_id,
-                "department_id": log_queries.get_department_id_from_log(session, department_log.id),
-            }
+        points_before = {
+            "department_action_id": department_log.action_id,
+            "member_action_id": member_log.action_id,
+            "department_id": log_queries.get_department_id_from_log(session, department_log.id),
+        }
 
-            # 4. Actions list: first = department action, second = member action
-            department_action = event_data.actions[0]
-            member_action = event_data.actions[1]
-            logger.info(
-                f"Department action: [{department_action.action_id}], Member action: [{member_action.action_id}]"
-            )
+        # 4. Actions list: first = department action, second = member action
+        department_action = event_data.actions[0]
+        member_action = event_data.actions[1]
+        logger.info(f"Department action: [{department_action.action_id}], Member action: [{member_action.action_id}]")
 
-            # 5. Update department log action_id
-            log_queries.update_log_action_id(session, department_log.id, department_action.action_id)
-            logger.info(f"Updated department log [{department_log.id}] action_id to [{department_action.action_id}]")
+        # 5. Update department log action_id
+        log_queries.update_log_action_id(session, department_log.id, department_action.action_id)
+        logger.info(f"Updated department log [{department_log.id}] action_id to [{department_action.action_id}]")
 
-            # 6. Update member log action_id
-            log_queries.update_log_action_id(session, member_log.id, member_action.action_id)
-            logger.info(f"Updated member log [{member_log.id}] action_id to [{member_action.action_id}]")
+        # 6. Update member log action_id
+        log_queries.update_log_action_id(session, member_log.id, member_action.action_id)
+        logger.info(f"Updated member log [{member_log.id}] action_id to [{member_action.action_id}]")
 
-            # 7. Handle department_id and/or days change
-            current_dept_id = log_queries.get_department_id_from_log(session, department_log.id)
-            new_dept_id = department_action.department_id
-            current_dept_logs_count = log_queries.get_department_logs_count(session, department_log.id)
+        # 7. Handle department_id and/or days change
+        current_dept_id = log_queries.get_department_id_from_log(session, department_log.id)
+        new_dept_id = department_action.department_id
+        current_dept_logs_count = log_queries.get_department_logs_count(session, department_log.id)
 
-            # there is a bug here, where if the start-end difference corsses the 12AM lines.
-            # e.g start 2026-01-01 10:00 PM, end 2026-01-02 2:00 AM => this will be counted as 2 days instead of 1 day
-            # UPDATE: there actually is NO bug, the timedelta here calculates the difference in days by looking at the date part of the datetime, so in the above example it will correctly calculate it as 1 day, not 2 days, because the date part of both datetimes is different, even though the time difference is only 4 hours. So this works correctly for overnight events as well.
-            new_days = (updated_event.end_datetime - updated_event.start_datetime).days + 1
+        new_days = (updated_event.end_datetime - updated_event.start_datetime).days + 1
 
-            logger.info(
-                f"Current: dept_id=[{current_dept_id}], days=[{current_dept_logs_count}]. New: dept_id=[{new_dept_id}], days=[{new_days}]"
-            )
+        logger.info(
+            f"Current: dept_id=[{current_dept_id}], days=[{current_dept_logs_count}]. New: dept_id=[{new_dept_id}], days=[{new_days}]"
+        )
 
-            # if Department changed - delete all and recreate
-            if new_dept_id is not None and current_dept_id != new_dept_id:
-                logger.info(f"Department changed from [{current_dept_id}] to [{new_dept_id}]")
+        # if Department changed - delete all and recreate
+        if new_dept_id is not None and current_dept_id != new_dept_id:
+            logger.info(f"Department changed from [{current_dept_id}] to [{new_dept_id}]")
 
-                deleted_count = log_queries.delete_department_logs_by_log_id(session, department_log.id)
-                logger.info(f"Deleted [{deleted_count}] old department logs for log [{department_log.id}]")
+            deleted_count = log_queries.delete_department_logs_by_log_id(session, department_log.id)
+            logger.info(f"Deleted [{deleted_count}] old department logs for log [{department_log.id}]")
 
-                for day in range(new_days):
-                    log_queries.create_department_log(session, new_dept_id, department_log.id)
-                logger.info(f"Created [{new_days}] department logs for new department [{new_dept_id}]")
+            for day in range(new_days):
+                log_queries.create_department_log(session, new_dept_id, department_log.id)
+            logger.info(f"Created [{new_days}] department logs for new department [{new_dept_id}]")
 
-            # if Same department but days changed
-            elif current_dept_logs_count != new_days:
-                dept_id_to_use = new_dept_id if new_dept_id is not None else current_dept_id
-                if dept_id_to_use is None:
-                    raise DataIntegrityError(
-                        f"Log [{department_log.id}] has no department id and none was provided in the update"
-                    )
+        # if Same department but days changed
+        elif current_dept_logs_count != new_days:
+            dept_id_to_use = new_dept_id if new_dept_id is not None else current_dept_id
+            if dept_id_to_use is None:
+                raise DataIntegrityError(
+                    f"Log [{department_log.id}] has no department id and none was provided in the update"
+                )
 
-                # if days increased - add more department logs
-                if new_days > current_dept_logs_count:
-                    days_to_add = new_days - current_dept_logs_count
-                    logger.info(
-                        f"Days increased from [{current_dept_logs_count}] to [{new_days}], adding [{days_to_add}] department logs"
-                    )
-                    for _ in range(days_to_add):
-                        log_queries.create_department_log(session, dept_id_to_use, department_log.id)
-                # if Days decreased - remove some department logs
-                else:
-                    days_to_remove = current_dept_logs_count - new_days
-                    logger.info(
-                        f"Days decreased from [{current_dept_logs_count}] to [{new_days}], removing [{days_to_remove}] department logs"
-                    )
-                    log_queries.delete_n_department_logs(session, department_log.id, days_to_remove)
+            # if days increased - add more department logs
+            if new_days > current_dept_logs_count:
+                days_to_add = new_days - current_dept_logs_count
+                logger.info(
+                    f"Days increased from [{current_dept_logs_count}] to [{new_days}], adding [{days_to_add}] department logs"
+                )
+                for _ in range(days_to_add):
+                    log_queries.create_department_log(session, dept_id_to_use, department_log.id)
+            # if Days decreased - remove some department logs
+            else:
+                days_to_remove = current_dept_logs_count - new_days
+                logger.info(
+                    f"Days decreased from [{current_dept_logs_count}] to [{new_days}], removing [{days_to_remove}] department logs"
+                )
+                log_queries.delete_n_department_logs(session, department_log.id, days_to_remove)
+
+        if event_data.attendance_points is not None:
+            attendance_log = log_queries.get_attendable_logs(session, event_id)
+            if attendance_log is None:
+                raise HTTPException(status_code=400, detail="Event has no attendable log")
+            log_queries.set_log_points(session, attendance_log, event_data.attendance_points)
 
         changed = event_history.changes(before, event_history.snapshot(updated_event))
+        if event_data.attendance_points is not None:
+            changed |= event_history.changes(
+                {"attendance_points": attendance_before}, {"attendance_points": event_data.attendance_points}
+            )
         if points_before:
             points_after = {
                 "department_action_id": event_data.actions[0].action_id,
@@ -391,9 +471,12 @@ def update_event(
         calendar_request = pipeline_calendar.mark_event(session, event_id)
         session.commit()
         pipeline_calendar.sync_after_commit(background_tasks, calendar_request)
+        if event_data.attendance_points is not None or "semester_id" in changed:
+            refresh_attendance_points_cache()
         if pushed:
             background_tasks.add_task(push_delivery.kick)
         session.refresh(updated_event)
+        event_lifecycle.attach_event_phase(updated_event)
         logger.info(f"Event [{event_id}] updated successfully")
         return updated_event
 
@@ -487,30 +570,54 @@ def update_event_status(
     if not event:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
     old_status = event.status
+    new_status = EventsStatus(status_data.status)
+    if status_data.legacy_status == "closed" and event_lifecycle.riyadh_now() < event.start_datetime:
+        # Old app builds: closing an event before its start was its cancellation.
+        new_status = EventsStatus.CANCELLED
     push_before = push_cases.event_state(event)
+    form = session.scalar(select(Forms).where(Forms.event_id == event_id))
+    old_reg_status = form.registration_status if form is not None else None
+    was_google_published = event_lifecycle.should_google_form_be_published(event, form)
 
-    # Publishing/unpublishing the event also publishes/unpublishes its Google
-    # Form, if it has one - a copied form does not inherit the template's
-    # accepting-responses state, so without this members hit an "unpublished
-    # form" wall the admin has no way to see coming. Best-effort: the event's
-    # own status is the source of truth, so a Google API failure here must not
-    # block it - same reasoning as the leaderboard cache reset below.
-    entering_open = status_data.status == "open" and old_status != EventsStatus.OPEN
-    leaving_open = old_status == EventsStatus.OPEN and status_data.status != "open"
-    if entering_open or leaving_open:
-        form = form_queries.get_form_by_event_id(session, event_id)
-        if form.form_type == FormType.GOOGLE and form.google_form_id:
-            try:
-                set_form_publish_state(form.google_form_id, is_published=entering_open)
-            except Exception:
-                logger.exception(
-                    "Failed to %s Google Form %s for event %s",
-                    "publish" if entering_open else "unpublish",
-                    form.google_form_id,
-                    event_id,
-                )
+    event.status = new_status
+    if new_status != old_status:
+        now = event_lifecycle.utc_now()
+        if new_status == EventsStatus.PUBLISHED:
+            if event.published_at is None:
+                event.published_at = now
+            event.cancelled_at = None
+        elif new_status == EventsStatus.CANCELLED:
+            event.cancelled_at = now
+        elif new_status == EventsStatus.DRAFT:
+            event.cancelled_at = None
 
-    event.status = EventsStatus(status_data.status)
+    if form is not None and form.form_type != FormType.NONE:
+        if new_status == EventsStatus.CANCELLED:
+            form.registration_status = FormRegistrationStatus.CLOSED
+        elif new_status == EventsStatus.DRAFT:
+            form.registration_status = FormRegistrationStatus.NOT_OPEN
+        elif new_status == EventsStatus.PUBLISHED:
+            if status_data.legacy_status in ("active", "closed"):
+                form.registration_status = FormRegistrationStatus.CLOSED
+            elif status_data.open_registration is True:
+                form.registration_status = FormRegistrationStatus.OPEN
+            elif status_data.open_registration is False and form.registration_status == FormRegistrationStatus.OPEN:
+                form.registration_status = FormRegistrationStatus.NOT_OPEN
+
+    # Sync attached Google Form publish state when effective Google Form publishing flips.
+    # Best-effort: the event and form state in MySQL is the source of truth.
+    is_google_published = event_lifecycle.should_google_form_be_published(event, form)
+    if form is not None and form.google_form_id and is_google_published != was_google_published:
+        try:
+            set_form_publish_state(form.google_form_id, is_published=is_google_published)
+        except Exception:
+            logger.exception(
+                "Failed to %s Google Form %s for event %s",
+                "publish" if is_google_published else "unpublish",
+                form.google_form_id,
+                event_id,
+            )
+
     recorded = None
     if event.status != old_status:
         recorded = event_history.record(
@@ -520,18 +627,73 @@ def update_event_status(
             member,
             {"status": [old_status.value, event.status.value]},
         )
+    elif form is not None and old_reg_status is not None and form.registration_status != old_reg_status:
+        event_history.record(
+            session,
+            event,
+            EventHistoryAction.REGISTRATION_CHANGED,
+            member,
+            {"registration_status": [old_reg_status.value, form.registration_status.value]},
+        )
     pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
     session.commit()
     if pushed:
         background_tasks.add_task(push_delivery.kick)
     session.refresh(event)
+    event_lifecycle.attach_event_phase(event)
 
-    # Best-effort: reset the leaderboard cache when entering or leaving the "open" status,
-    # since the leaderboard's open-events view is gated on status = 'open'.
-    if status_data.status == "open" or old_status == "open":
+    if event.status != old_status or (form is not None and form.registration_status != old_reg_status):
         reset_leaderboard_cache_best_effort()
 
     return event
+
+
+@router.put(
+    "/{event_id:int}/registration",
+    status_code=status.HTTP_200_OK,
+    response_model=Form_model,
+    responses={
+        404: {"model": NotFoundResponse, "description": "Event or form not found"},
+        409: {"model": ConflictResponse, "description": "Event does not support registration"},
+    },
+    dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
+)
+def update_event_registration(
+    event_id: int, reg_data: UpdateEventRegistration_model, session: DB, member: CurrentMember
+):
+    """Manage an event's registration status (not_open | open | closed)."""
+    event = events_queries.get_event_by_id(session, event_id)
+    form = form_queries.get_form_by_event_id(session, event_id)
+    if form.form_type == FormType.NONE:
+        raise RegistrationNotSupported(event_id)
+
+    was_google_published = event_lifecycle.should_google_form_be_published(event, form)
+    before = {"registration_status": form.registration_status.value}
+
+    form.registration_status = FormRegistrationStatus(reg_data.registration_status)
+
+    is_google_published = event_lifecycle.should_google_form_be_published(event, form)
+    if form.google_form_id and is_google_published != was_google_published:
+        try:
+            set_form_publish_state(form.google_form_id, is_published=is_google_published)
+        except Exception:
+            logger.exception(
+                "Failed to %s Google Form %s for event %s",
+                "publish" if is_google_published else "unpublish",
+                form.google_form_id,
+                event_id,
+            )
+
+    after = {"registration_status": form.registration_status.value}
+    changed = event_history.changes(before, after)
+    if changed:
+        event_history.record(session, event, EventHistoryAction.REGISTRATION_CHANGED, member, changed)
+
+    session.commit()
+    session.refresh(form)
+    event_lifecycle.attach_form_lifecycle(form, event)
+    reset_leaderboard_cache_best_effort()
+    return form
 
 
 @router.put(
@@ -548,27 +710,40 @@ def update_event_meeting_url(
     member: CurrentMember,
     background_tasks: BackgroundTasks,
 ):
-    """Set or clear the join link shown to members on a remote event."""
+    """Set or clear the join link (and its visibility policy) on a remote event."""
     existing_event = events_queries.get_event_by_id(session, event_id)
     if existing_event is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
-    if meeting_url_data.meeting_url and existing_event.location_type != EventsLocationType.ONLINE:
+    next_url = (
+        meeting_url_data.meeting_url
+        if "meeting_url" in meeting_url_data.model_fields_set
+        else existing_event.meeting_url
+    )
+    if next_url and existing_event.location_type != EventsLocationType.ONLINE:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="meeting_url can only be set on an online event"
         )
+    if meeting_url_data.meeting_url_visibility == "accepted":
+        form = session.scalar(select(Forms).where(Forms.event_id == event_id))
+        if form is None or form.form_type == FormType.NONE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="meeting_url_visibility='accepted' requires registration",
+            )
     old_url = existing_event.meeting_url
+    old_visibility = existing_event.meeting_url_visibility.value
     push_before = push_cases.event_state(existing_event)
-    events_queries.update_event_meeting_url(session, event_id, meeting_url_data.meeting_url)
+    events_queries.update_event_meeting_url(session, event_id, next_url, meeting_url_data.meeting_url_visibility)
     event = existing_event
+    new_visibility = event.meeting_url_visibility.value
     recorded = None
+    history_diff: dict[str, list[str | None]] = {}
     if old_url != event.meeting_url:
-        recorded = event_history.record(
-            session,
-            event,
-            EventHistoryAction.MEETING_URL_CHANGED,
-            member,
-            {"meeting_url": [old_url, event.meeting_url]},
-        )
+        history_diff["meeting_url"] = [old_url, event.meeting_url]
+    if old_visibility != new_visibility:
+        history_diff["meeting_url_visibility"] = [old_visibility, new_visibility]
+    if history_diff:
+        recorded = event_history.record(session, event, EventHistoryAction.MEETING_URL_CHANGED, member, history_diff)
     pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
     calendar_request = pipeline_calendar.mark_event(session, event_id)
     session.commit()
@@ -576,7 +751,8 @@ def update_event_meeting_url(
     if pushed:
         background_tasks.add_task(push_delivery.kick)
     session.refresh(event)
-    logger.info(f"Event [{event_id}] meeting url {'set' if meeting_url_data.meeting_url else 'cleared'}")
+    event_lifecycle.attach_event_phase(event)
+    logger.info(f"Event [{event_id}] meeting url {'set' if next_url else 'cleared'} (visibility={new_visibility})")
 
     # Best-effort: the leaderboard app caches event data, so the link would otherwise
     # not appear until the next revalidation.

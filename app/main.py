@@ -14,6 +14,7 @@ from app.config import config, get_settings
 from app.DB.main import get_engine
 from app.error_handlers import register_exception_handlers
 from app.logging_config import configure_logging
+from app.legacy_app import LegacyAppMiddleware
 from app.middleware import RequestContextMiddleware
 from app.services import pipeline_sweep, wallet_push
 from app.services.push import apns, redact as push_redact
@@ -25,6 +26,7 @@ from app.routers import (
     events,
     departments,
     action,
+    bonuses,
     custom,
     forms,
     submissions,
@@ -101,6 +103,9 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# Old event statuses for iOS builds before 1.2.0 (docs/EVENT_LIFECYCLE_COMPAT.md).
+app.add_middleware(LegacyAppMiddleware)
+
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"]
 )
@@ -124,6 +129,7 @@ app.include_router(attendance.router)
 app.include_router(emails.router)
 app.include_router(departments.router)
 app.include_router(action.router)
+app.include_router(bonuses.router)
 app.include_router(custom.router)
 app.include_router(forms.router)
 app.include_router(submissions.router)

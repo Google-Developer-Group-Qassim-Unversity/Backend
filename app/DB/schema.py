@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKeyConstraint,
+    FetchedValue,
     Index,
     Integer,
     JSON,
@@ -22,7 +23,7 @@ from sqlalchemy import (
     Text,
     text,
 )
-from sqlalchemy.dialects.mysql import CHAR, DATETIME, INTEGER, LONGTEXT, SMALLINT, TEXT, TINYINT, VARCHAR
+from sqlalchemy.dialects.mysql import BIGINT, CHAR, DATETIME, INTEGER, LONGTEXT, SMALLINT, TEXT, TINYINT, VARCHAR
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from app.DB.ids import new_id
@@ -75,8 +76,11 @@ class DepartmentsType(str, enum.Enum):
 class EventsLocationType(str, enum.Enum):
     ONLINE = "online"
     ON_SITE = "on-site"
-    NONE = "none"
-    HIDDEN = "hidden"
+
+
+class BonusRecipientType(str, enum.Enum):
+    MEMBER = "member"
+    DEPARTMENT = "department"
 
 
 class EventsContentLinkKind(str, enum.Enum):
@@ -87,9 +91,8 @@ class EventsContentLinkKind(str, enum.Enum):
 
 class EventsStatus(str, enum.Enum):
     DRAFT = "draft"
-    OPEN = "open"
-    ACTIVE = "active"
-    CLOSED = "closed"
+    PUBLISHED = "published"
+    CANCELLED = "cancelled"
 
 
 class EventsLevel(str, enum.Enum):
@@ -98,10 +101,22 @@ class EventsLevel(str, enum.Enum):
     ADVANCED = "advanced"
 
 
+class EventsMeetingUrlVisibility(str, enum.Enum):
+    PUBLIC = "public"
+    ACCEPTED = "accepted"
+    HIDDEN = "hidden"
+
+
 class FormType(str, enum.Enum):
     NONE = "none"
     REGISTRATION = "registration"
     GOOGLE = "google"
+
+
+class FormRegistrationStatus(str, enum.Enum):
+    NOT_OPEN = "not_open"
+    OPEN = "open"
+    CLOSED = "closed"
 
 
 class MembersGender(str, enum.Enum):
@@ -179,8 +194,6 @@ class OpenEventsFormType(str, enum.Enum):
 class OpenEventsLocationType(str, enum.Enum):
     ONLINE = "online"
     ON_SITE = "on-site"
-    NONE = "none"
-    HIDDEN = "hidden"
 
 
 class EmailLogsFromAddress(str, enum.Enum):
@@ -205,9 +218,8 @@ class EmailLogsEmailType(str, enum.Enum):
 
 class OpenEventsStatus(str, enum.Enum):
     DRAFT = "draft"
-    OPEN = "open"
-    ACTIVE = "active"
-    CLOSED = "closed"
+    PUBLISHED = "published"
+    CANCELLED = "cancelled"
 
 
 class SemesterTerm(str, enum.Enum):
@@ -458,6 +470,11 @@ class Events(Base):
     # Join link for remote events. Owned by PUT /events/{id}/meeting-url, not by the
     # full-event update, so editing an event cannot silently drop it.
     meeting_url: Mapped[Optional[str]] = mapped_column(VARCHAR(500, charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
+    meeting_url_visibility: Mapped[EventsMeetingUrlVisibility] = mapped_column(
+        Enum(EventsMeetingUrlVisibility, values_callable=lambda cls: [member.value for member in cls]),
+        nullable=False,
+        server_default=text("'public'"),
+    )
     is_official: Mapped[Optional[int]] = mapped_column(TINYINT(1), server_default=text("'0'"))
     # The semester the event counts toward. Set from the end date when the event
     # is saved (app/semesters.py), and never moved by editing a semester's dates.
@@ -465,6 +482,8 @@ class Events(Base):
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
+    published_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    cancelled_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     # Who answers for the event: the member who requested it in the pipeline, or
     # whoever created it directly. Null on events made before this was recorded.
     responsible_member_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
@@ -477,6 +496,7 @@ class Events(Base):
     creator: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[created_by])
     forms: Mapped[list["Forms"]] = relationship("Forms", back_populates="event", passive_deletes=True)
     logs: Mapped[list["Logs"]] = relationship("Logs", back_populates="event", passive_deletes=True)
+    bonuses: Mapped[list["Bonuses"]] = relationship("Bonuses", back_populates="event", passive_deletes=True)
     email_logs: Mapped[list["EmailLogs"]] = relationship("EmailLogs", back_populates="event", passive_deletes=True)
 
     if TYPE_CHECKING:
@@ -484,6 +504,17 @@ class Events(Base):
         # before the row is serialized - the published rows of the
         # leaderboard-serving payloads, never the full admin set on an event row.
         content_links: list["EventContentLinks"]
+        phase: str
+        form_id: Optional[int]
+        form_type: Optional["FormType"]
+        registration_status: Optional["FormRegistrationStatus"]
+        effective_registration_status: str
+        is_registration_open: bool
+        google_responders_url: Optional[str]
+        department_id: Optional[int]
+        department_name: Optional[str]
+        department_ar_name: Optional[str]
+        attendance_count: int
 
 
 class Members(Base):
@@ -556,12 +587,21 @@ class Forms(Base):
     admin_google_email: Mapped[Optional[str]] = mapped_column(
         VARCHAR(150, charset="utf8mb4", collation="utf8mb4_0900_ai_ci")
     )
+    registration_status: Mapped[FormRegistrationStatus] = mapped_column(
+        Enum(FormRegistrationStatus, values_callable=lambda cls: [member.value for member in cls]),
+        nullable=False,
+        server_default=text("'not_open'"),
+    )
 
     event: Mapped["Events"] = relationship("Events", back_populates="forms")
     submissions: Mapped[list["Submissions"]] = relationship("Submissions", back_populates="form", passive_deletes=True)
     access_grants: Mapped[list["FormAccessGrants"]] = relationship(
         "FormAccessGrants", back_populates="form", passive_deletes=True
     )
+
+    if TYPE_CHECKING:
+        effective_registration_status: str
+        is_registration_open: bool
 
     @property
     def granted_emails(self) -> list[str]:
@@ -749,6 +789,138 @@ class MembersLogs(Base):
 
     log: Mapped["Logs"] = relationship("Logs", back_populates="members_logs")
     member: Mapped["Members"] = relationship("Members", back_populates="members_logs")
+
+
+class Bonuses(Base):
+    """A standalone or event-attached points bonus / deduction group.
+
+    Replaces the legacy pattern of creating fake ``events`` rows with
+    ``location_type`` of ``none`` or ``hidden``. When ``event_id`` is NULL the
+    bonus is standalone; when set, the grants are attached to a real event
+    (extra rewards for speakers/winners, or a pipeline late-fix penalty).
+    ``is_public = 0`` hides the bonus from public history pages while still
+    counting its points toward semester totals.
+    """
+
+    __tablename__ = "bonuses"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_bonuses_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(["semester_id"], ["semesters.id"], name="fk_bonuses_semester", ondelete="RESTRICT"),
+        ForeignKeyConstraint(["created_by"], ["members.id"], name="fk_bonuses_created_by", ondelete="SET NULL"),
+        Index("uq_bonuses_legacy_id", "legacy_id", unique=True),
+        Index("ix_bonuses_semester_given", "semester_id", "given_at"),
+        Index("fk_bonuses_event", "event_id"),
+        Index("fk_bonuses_created_by", "created_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    legacy_id: Mapped[int] = mapped_column(BIGINT(unsigned=True), nullable=False, server_default=FetchedValue())
+    legacy_status: Mapped[EventsStatus] = mapped_column(
+        Enum(EventsStatus, values_callable=lambda cls: [member.value for member in cls]),
+        nullable=False,
+        server_default="published",
+    )
+    legacy_end_datetime: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    title: Mapped[str] = mapped_column(VARCHAR(150, charset="utf8mb4", collation="utf8mb4_0900_ai_ci"), nullable=False)
+    event_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    semester_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    given_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    is_public: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'1'"))
+    created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
+    )
+
+    event: Mapped[Optional["Events"]] = relationship("Events", back_populates="bonuses")
+    semester: Mapped["Semesters"] = relationship("Semesters")
+    creator: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[created_by])
+    grants: Mapped[list["BonusGrants"]] = relationship(
+        "BonusGrants",
+        back_populates="bonus",
+        passive_deletes=True,
+        cascade="all, delete-orphan",
+        order_by="BonusGrants.id",
+    )
+
+
+class BonusGrants(Base):
+    """One signed points grant line inside a ``bonuses`` record.
+
+    ``points`` is a signed integer snapshotted at grant time (positive for a
+    bonus, negative for a deduction/penalty). ``source_action_id`` is optional
+    origin metadata pointing at the template ``actions`` row; it is never
+    joined to compute points.
+    """
+
+    __tablename__ = "bonus_grants"
+    __table_args__ = (
+        ForeignKeyConstraint(["bonus_id"], ["bonuses.id"], name="fk_bonus_grants_bonus", ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["source_action_id"], ["actions.id"], name="fk_bonus_grants_source_action", ondelete="SET NULL"
+        ),
+        Index("uq_bonus_grants_legacy_id", "legacy_id", unique=True),
+        Index("fk_bonus_grants_bonus", "bonus_id"),
+        Index("fk_bonus_grants_source_action", "source_action_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    legacy_id: Mapped[int] = mapped_column(BIGINT(unsigned=True), nullable=False, server_default=FetchedValue())
+    bonus_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    recipient_type: Mapped[BonusRecipientType] = mapped_column(
+        Enum(BonusRecipientType, values_callable=lambda cls: [member.value for member in cls]), nullable=False
+    )
+    points: Mapped[int] = mapped_column(BIGINT, nullable=False)
+    source_action_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    label_en: Mapped[Optional[str]] = mapped_column(VARCHAR(150, charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
+    label_ar: Mapped[Optional[str]] = mapped_column(VARCHAR(150, charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+    bonus: Mapped["Bonuses"] = relationship("Bonuses", back_populates="grants")
+    source_action: Mapped[Optional["Actions"]] = relationship("Actions")
+    recipients: Mapped[list["BonusGrantRecipients"]] = relationship(
+        "BonusGrantRecipients", back_populates="grant", passive_deletes=True, cascade="all, delete-orphan"
+    )
+
+
+class BonusGrantRecipients(Base):
+    """One recipient (either a member OR a department, never both) of a ``bonus_grants`` row."""
+
+    __tablename__ = "bonus_grant_recipients"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["bonus_grant_id"], ["bonus_grants.id"], name="fk_bonus_grant_recipients_grant", ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["member_id"], ["members.id"], name="fk_bonus_grant_recipients_member", ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["department_id"], ["departments.id"], name="fk_bonus_grant_recipients_department", ondelete="CASCADE"
+        ),
+        CheckConstraint("(member_id IS NOT NULL) <> (department_id IS NOT NULL)", name="ck_bonus_grant_recipients_xor"),
+        Index("uq_bonus_grant_recipients_grant_member", "bonus_grant_id", "member_id", unique=True),
+        Index("uq_bonus_grant_recipients_grant_department", "bonus_grant_id", "department_id", unique=True),
+        Index("ix_bonus_grant_recipients_member", "member_id", "bonus_grant_id"),
+        Index("ix_bonus_grant_recipients_department", "department_id", "bonus_grant_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    bonus_grant_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    member_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    department_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    given_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+    grant: Mapped["BonusGrants"] = relationship("BonusGrants", back_populates="recipients")
+    member: Mapped[Optional["Members"]] = relationship("Members")
+    department: Mapped[Optional["Departments"]] = relationship("Departments")
 
 
 class Modifications(Base):
@@ -1584,6 +1756,7 @@ class EventHistoryAction(str, enum.Enum):
     CREATED = "created"
     EDITED = "edited"
     STATUS_CHANGED = "status_changed"
+    REGISTRATION_CHANGED = "registration_changed"
     MEETING_URL_CHANGED = "meeting_url_changed"
     CONTENT_LINK_CHANGED = "content_link_changed"
     DELETED = "deleted"
@@ -1628,8 +1801,8 @@ class PipelinePenalties(Base):
     """Points a department loses for fixing a returned request late.
 
     One row per request; the sweep grows ``late_days`` while the request stays
-    late. It is applied as a discount on the department's log for the real
-    event when the request is published (``applied_log_id``), not before.
+    late. It is applied as a negative bonus grant attached to the published
+    event (``applied_bonus_grant_id``), not before.
     """
 
     __tablename__ = "pipeline_penalties"
@@ -1640,8 +1813,14 @@ class PipelinePenalties(Base):
         ForeignKeyConstraint(
             ["department_id"], ["departments.id"], name="fk_pipeline_penalties_department", ondelete="CASCADE"
         ),
-        ForeignKeyConstraint(["applied_log_id"], ["logs.id"], name="fk_pipeline_penalties_log", ondelete="SET NULL"),
+        ForeignKeyConstraint(
+            ["applied_bonus_grant_id"],
+            ["bonus_grants.id"],
+            name="fk_pipeline_penalties_bonus_grant",
+            ondelete="SET NULL",
+        ),
         Index("uq_pipeline_penalties_request", "request_id", unique=True),
+        Index("fk_pipeline_penalties_bonus_grant", "applied_bonus_grant_id"),
     )
 
     id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
@@ -1656,7 +1835,7 @@ class PipelinePenalties(Base):
     updated_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
     )
-    applied_log_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    applied_bonus_grant_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
 
 
 class PipelineCalendarEntries(Base):
@@ -1887,6 +2066,7 @@ class PushNotifications(Base):
     __table_args__ = (
         ForeignKeyConstraint(["member_id"], ["members.id"], name="fk_push_notifications_member", ondelete="CASCADE"),
         ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_push_notifications_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(["bonus_id"], ["bonuses.id"], name="fk_push_notifications_bonus", ondelete="CASCADE"),
         ForeignKeyConstraint(
             ["broadcast_id"], ["push_broadcasts.id"], name="fk_push_notifications_broadcast", ondelete="CASCADE"
         ),
@@ -1894,6 +2074,7 @@ class PushNotifications(Base):
         Index("ix_push_notifications_member", "member_id", "created_at"),
         Index("ix_push_notifications_status", "status", "not_before"),
         Index("fk_push_notifications_event", "event_id"),
+        Index("fk_push_notifications_bonus", "bonus_id"),
         Index("fk_push_notifications_broadcast", "broadcast_id"),
     )
 
@@ -1902,6 +2083,7 @@ class PushNotifications(Base):
     kind: Mapped[PushKind] = mapped_column(_enum(PushKind), nullable=False)
     dedupe_key: Mapped[str] = mapped_column(VARCHAR(191, charset="ascii", collation="ascii_bin"), nullable=False)
     event_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    bonus_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
     broadcast_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
     # {"ar": {"title", "body"}, "en": {"title", "body"}, "url", "thread_id", "cause": {...}}
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
@@ -1997,10 +2179,23 @@ t_open_events = Table(
     Column("level", Enum(EventsLevel, values_callable=lambda cls: [member.value for member in cls])),
     Column("image_url", String(500)),
     Column("meeting_url", String(500)),
+    Column(
+        "meeting_url_visibility",
+        Enum(EventsMeetingUrlVisibility, values_callable=lambda cls: [member.value for member in cls]),
+        server_default=text("'public'"),
+    ),
     Column("is_official", TINYINT(1), server_default=text("'0'")),
+    Column("semester_id", UUID_CHAR),
+    Column("created_at", DateTime, server_default=text("'CURRENT_TIMESTAMP'")),
+    Column("published_at", DateTime),
+    Column("cancelled_at", DateTime),
     Column("form_id", INTEGER(unsigned=True), server_default=text("'0'")),
     Column("form_type", Enum(OpenEventsFormType, values_callable=lambda cls: [member.value for member in cls])),
     Column("google_responders_url", String(150)),
+    Column(
+        "registration_status",
+        Enum(FormRegistrationStatus, values_callable=lambda cls: [member.value for member in cls]),
+    ),
     info={"is_view": True},
 )
 
@@ -2017,3 +2212,35 @@ class SoobDrawEntries(Base):
     entered_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
+
+
+class GoogleOAuthCredentials(Base):
+    """Encrypted OAuth refresh token for a club-owned Google integration (e.g. ``forms``).
+
+    Reconnected from the Admin Settings UI without touching Infisical or restarting
+    workers. ``encrypted_refresh_token`` holds Fernet ciphertext keyed from
+    ``GOOGLE_TOKEN_ENCRYPTION_KEY``; plaintext tokens never touch the database.
+    """
+
+    __tablename__ = "google_oauth_credentials"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["connected_by"],
+            ["members.id"],
+            ondelete="SET NULL",
+            onupdate="CASCADE",
+            name="fk_google_oauth_credentials_connected_by",
+        ),
+        Index("uq_google_oauth_credentials_service", "service", unique=True),
+        Index("fk_google_oauth_credentials_connected_by", "connected_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    service: Mapped[str] = mapped_column(VARCHAR(32, charset="ascii", collation="ascii_bin"), nullable=False)
+    encrypted_refresh_token: Mapped[str] = mapped_column(TEXT, nullable=False)
+    account_email: Mapped[str] = mapped_column(String(255), nullable=False)
+    connected_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True), nullable=True)
+    connected_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+
+    connector: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[connected_by], passive_deletes=True)
