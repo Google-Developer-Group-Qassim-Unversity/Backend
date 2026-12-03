@@ -11,6 +11,7 @@ from app.DB.schema import (
     EventRequests,
     Events,
     Forms,
+    FormType,
     Logs,
     PipelineHistory,
     PipelineHistoryAction,
@@ -276,3 +277,61 @@ def test_the_sweep_gives_older_submitted_requests_their_draft_event(pipeline, wo
     event = event_of(pipeline, world)
     assert event is not None and event.status.value == "draft"
     assert pipeline_sweep.run_sweep(pipeline.session).draft_events_made == 0
+
+
+def test_a_redate_after_logistics_confirmed_moves_the_event(pipeline, world):
+    submit(pipeline, world["request_id"])
+    as_admin(pipeline, world)
+    assert finish(pipeline, world["request_id"], "logistics").status_code == 200
+    response = pipeline.client.put(f"{world['url']}/dates", json={"start_date": "2026-07-27", "end_date": "2026-07-28"})
+    assert response.status_code == 200, response.text
+    event = event_of(pipeline, world)
+    assert (event.start_datetime.date().isoformat(), event.end_datetime.date().isoformat()) == (
+        "2026-07-27",
+        "2026-07-28",
+    )
+
+
+def test_a_draft_never_shows_its_meeting_link_publicly(pipeline, world):
+    submit(pipeline, world["request_id"])
+    pipeline.client.put(f"{world['url']}/event", json={"meeting_url_visibility": "public"})
+    event = event_of(pipeline, world)
+    event.meeting_url = MEET_LINK
+    pipeline.session.flush()
+    listed = next(e for e in pipeline.client.get("/events/").json() if e["id"] == event.id)
+    assert listed["meeting_url"] is None
+
+
+def test_a_pipeline_draft_gets_no_google_form_yet(pipeline, world):
+    submit(pipeline, world["request_id"])
+    event_id = event_of(pipeline, world).id
+    as_admin(pipeline, world)
+    response = pipeline.client.post(f"/forms/{event_id}/attach", json={"admin_google_email": "lead@gmail.com"})
+    assert response.status_code == 409
+    assert response.json()["code"] == "in_pipeline"
+
+
+def test_accepted_only_needs_registration(pipeline, world):
+    submit(pipeline, world["request_id"])
+    form = pipeline.session.scalar(select(Forms).where(Forms.event_id == event_of(pipeline, world).id))
+    form.form_type = FormType.NONE
+    pipeline.session.flush()
+    response = pipeline.client.put(f"{world['url']}/event", json={"meeting_url_visibility": "accepted"})
+    assert response.status_code == 409
+    assert response.json()["code"] == "accepted_needs_registration"
+
+
+def test_end_time_before_start_keeps_the_one_day(pipeline, world):
+    from app.services import pipeline_event
+
+    submit(pipeline, world["request_id"])
+    as_admin(pipeline, world)
+    pipeline.client.put(f"{world['url']}/dates", json={"start_date": "2026-07-20", "end_date": "2026-07-20"})
+    request = pipeline.session.get(EventRequests, world["request_id"])
+    request.daily_start_time, request.daily_end_time = request.daily_end_time, request.daily_start_time
+    pipeline_event.sync(pipeline.session, request)
+    event = event_of(pipeline, world)
+    department_logs = pipeline.session.scalars(
+        select(DepartmentsLogs).join(Logs, Logs.id == DepartmentsLogs.log_id).where(Logs.event_id == event.id)
+    ).all()
+    assert len(department_logs) == 1

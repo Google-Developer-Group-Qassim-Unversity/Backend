@@ -161,8 +161,10 @@ Set in the pipeline's last station: `level` and `meeting_url_visibility`
    settings is recorded as `details_edited` with an `event` key in the request's history, and as
    `edited` in the event's history.
 7. **The Events page shows the draft read-only.** `PUT /events/{id}`, `PUT /events/{id}/status`,
-   `PUT /events/{id}/meeting-url`, `PUT /events/{id}/registration` and `DELETE /events/{id}`
-   answer `409 in_pipeline` for a pipeline draft. Content links stay editable there. The
+   `PUT /events/{id}/meeting-url`, `PUT /events/{id}/registration`, `DELETE /events/{id}` and the
+   Google Form routes (`PUT /forms/{id}`, `POST /forms/{event_id}/attach` and `/unattach`) answer
+   `409 in_pipeline` for a pipeline draft. Bonus and discount points stay open: they sit on the
+   logs' adjustment, which the pipeline never writes. Content links stay editable there. The
    registration setup (attendance mode, Google Form) waits until the event is published, as it
    did before this change.
 8. **Shipped iOS builds keep working.** Every pipeline response keeps its shape (`event` and
@@ -180,3 +182,14 @@ Set in the pipeline's last station: `level` and `meeting_url_visibility`
 - Google Form setup and content links inside the pipeline (they stay on the Events page; C would
   bring them in).
 - GDG-38 and GDG-45 (acceptance email drafts and resends) touch the same event later; untouched.
+
+## Review fixes
+
+An independent review (Gemini) of both branches found, and these now handle:
+
+- A draft's meeting link never reaches `GET /events/` or a non-staff `GET /events/{id}`.
+- Department points are counted by date and never drop below one day.
+- The sweep's backfill locks each request and checks again, so it can't race a publish or cancel.
+- Switching a request to no registration turns an "accepted only" link to "everyone", and the
+  pipeline refuses "accepted only" for an event without registration (`409 accepted_needs_registration`).
+- A re-date after Logistics confirmed moves the event (the request's dates win).

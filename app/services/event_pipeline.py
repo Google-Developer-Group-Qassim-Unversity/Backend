@@ -441,6 +441,8 @@ def bump(
             if task.team == PipelineTeam.LOGISTICS:
                 task.deliverable = None
                 task.deliverable_version = None
+        # Again now it is a draft without dates: the event keeps its last good copy.
+        pipeline_event.sync(session, request)
     notifications.notify(session, request.department_id, request, PipelineNotificationKind.OVERRIDDEN, details)
     session.flush()
     logger.info("Request %s bumped (%s) by request %s", request.id, outcome.value, by.id)

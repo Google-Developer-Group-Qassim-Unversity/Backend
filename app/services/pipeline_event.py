@@ -30,7 +30,6 @@ from sqlalchemy.orm import Session
 
 from app.DB import event_pipeline as queries
 from app.DB import events as events_queries
-from app.DB import forms as form_queries
 from app.DB import logs as log_queries
 from app.DB.schema import (
     EventHistoryAction,
@@ -43,6 +42,7 @@ from app.DB.schema import (
     EventsMeetingUrlVisibility,
     EventsStatus,
     FormRegistrationStatus,
+    Forms,
     FormType,
     Members,
     PipelineTeam,
@@ -97,8 +97,10 @@ def event_for(request: EventRequests, status: str = "draft") -> createEvent_mode
     place = " · ".join(p.strip() for p in (confirmed.venue, confirmed.room) if p and p.strip())
     design = _task(request, PipelineTeam.DESIGN)
     poster = (design.deliverable or {}).get("poster_url") if design else None
-    start_date = confirmed.start_date or request.start_date
-    end_date = confirmed.end_date or request.end_date
+    # The request's dates: Logistics confirming other days moves them too, and a
+    # re-date after the confirmation moves them where the confirmation can't.
+    start_date = request.start_date or confirmed.start_date
+    end_date = request.end_date or confirmed.end_date
     registration = request.registration.value if request.registration else "none"
     return createEvent_model(
         event=Events_model(
@@ -216,7 +218,8 @@ def _sync_points(session: Session, event: Events, data: createEvent_model) -> No
         log_queries.update_log_action_id(session, department_log.id, data.department_action_id)
     if member_log.action_id != data.member_action_id:
         log_queries.update_log_action_id(session, member_log.id, data.member_action_id)
-    days = (event.end_datetime - event.start_datetime).days + 1
+    # Counted by date, never below one: an end time before the start time must not drop the only day.
+    days = max((event.end_datetime.date() - event.start_datetime.date()).days + 1, 1)
     have = log_queries.get_department_logs_count(session, department_log.id)
     if days > have:
         for _ in range(days - have):
@@ -225,14 +228,21 @@ def _sync_points(session: Session, event: Events, data: createEvent_model) -> No
         log_queries.delete_n_department_logs(session, department_log.id, have - days)
 
 
+def _form(session: Session, event: Events) -> Forms | None:
+    return session.scalar(select(Forms).where(Forms.event_id == event.id))
+
+
 def _sync_form(session: Session, event: Events, wanted: FormType) -> None:
-    """Registration or none, from the request. A Google Form attached on the Events page stays."""
-    form = form_queries.get_form_by_event_id(session, event.id)
+    """Registration or none, from the request, as ``PUT /forms/{id}`` switches it."""
+    form = _form(session, event)
     if form is None:
         return
     if wanted == FormType.NONE and form.form_type != FormType.NONE:
         form.form_type = FormType.NONE
         form.registration_status = FormRegistrationStatus.NOT_OPEN
+        # Nobody is accepted without registration: an accepted-only link would stay hidden for good.
+        if event.meeting_url_visibility == EventsMeetingUrlVisibility.ACCEPTED:
+            event.meeting_url_visibility = EventsMeetingUrlVisibility.PUBLIC
     elif wanted != FormType.NONE and form.form_type == FormType.NONE:
         form.form_type = FormType.REGISTRATION
         form.registration_status = FormRegistrationStatus.NOT_OPEN
@@ -240,7 +250,7 @@ def _sync_form(session: Session, event: Events, wanted: FormType) -> None:
 
 def settings(session: Session, event: Events) -> dict:
     """The event's own settings, as the pipeline shows them."""
-    form = form_queries.get_form_by_event_id(session, event.id)
+    form = _form(session, event)
     return {
         "level": event.level.value,
         "meeting_url_visibility": event.meeting_url_visibility.value,
@@ -257,6 +267,11 @@ def save_settings(session: Session, actor: Members, request: EventRequests, chan
     if changes.get("level") is not None:
         event.level = EventsLevel(changes["level"])
     if changes.get("meeting_url_visibility") is not None:
+        if changes["meeting_url_visibility"] == "accepted" and not before["takes_registrations"]:
+            raise PipelineConflict(
+                "accepted_needs_registration",
+                "Only an event that takes registrations can show its link to accepted members",
+            )
         event.meeting_url_visibility = EventsMeetingUrlVisibility(changes["meeting_url_visibility"])
     session.flush()
     after = settings(session, event)
@@ -279,7 +294,7 @@ def publish(session: Session, actor: Members, request: EventRequests, open_regis
     if event.published_at is None:
         event.published_at = event_lifecycle.utc_now()
     event.cancelled_at = None
-    form = form_queries.get_form_by_event_id(session, event.id)
+    form = _form(session, event)
     opened = form is not None and form.form_type != FormType.NONE and open_registration
     if form is not None and form.form_type != FormType.NONE:
         form.registration_status = FormRegistrationStatus.OPEN if opened else FormRegistrationStatus.NOT_OPEN
@@ -347,7 +362,16 @@ def backfill(session: Session) -> int:
             continue
         try:
             with session.begin_nested():
-                ensure(session, request, None)
+                # A publish or cancel may have got there first: lock the row and look again.
+                locked = session.scalar(
+                    select(EventRequests)
+                    .where(EventRequests.id == request.id)
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                )
+                if locked is None or locked.event_id is not None or locked.stage not in HOLDING_STAGES:
+                    continue
+                ensure(session, locked, None)
             made += 1
         except Exception:
             logger.exception("Could not make the draft event of request %s", request.id)

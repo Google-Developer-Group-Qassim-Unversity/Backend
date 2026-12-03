@@ -104,6 +104,9 @@ def _serialize_event_with_meeting_policy(
     allowed_url = event_lifecycle.visible_meeting_url(
         model.meeting_url, model.meeting_url_visibility, is_staff=is_staff, is_accepted=is_accepted
     )
+    if not is_staff and event.status != EventsStatus.PUBLISHED:
+        # A draft (an events-pipeline request's, from submit) is nobody's to join yet.
+        allowed_url = None
     if allowed_url != model.meeting_url:
         return model.model_copy(update={"meeting_url": allowed_url})
     return model
