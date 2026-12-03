@@ -78,6 +78,7 @@ from app.services.permissions.catalogue import Perm
 from app.services.permissions.dependencies import CurrentAccess
 from app.services.permissions.guards import Require, SuperAdmin
 from app.services import event_deletion
+from app.services import pipeline_event
 from app.services.permissions.departments import event_departments
 
 
@@ -192,7 +193,9 @@ def get_event_by_id(event_id: int, session: DB, member: MemberOrGuest, access: C
         and event.meeting_url_visibility == EventsMeetingUrlVisibility.ACCEPTED
     ):
         is_accepted = submission_queries.is_member_accepted_for_event(session, event.id, member.id)
-    return _serialize_event_with_meeting_policy(event, is_staff=is_staff, is_accepted=is_accepted)
+    model = _serialize_event_with_meeting_policy(event, is_staff=is_staff, is_accepted=is_accepted)
+    holder = pipeline_event.held_by(session, event.id) if is_staff else None
+    return model.model_copy(update={"in_pipeline_request_id": holder.id}) if holder else model
 
 
 @router.get("/{event_id:int}/form", status_code=status.HTTP_200_OK, response_model=Form_model)
@@ -368,6 +371,8 @@ def create_event(event_data: createEvent_model, session: DB, member: CurrentMemb
 def update_event(
     event_id: int, event_data: UpdateEventModel, session: DB, member: CurrentMember, background_tasks: BackgroundTasks
 ):
+    # A pipeline draft is changed, published and dropped from its request, not from here.
+    pipeline_event.refuse_if_held(session, event_id)
     try:
         logger.info(f"Updating Event [{event_id}]")
         # Serialize edits, including the first adjustment when no row exists yet.
@@ -556,6 +561,8 @@ def get_event_deletion_resource(
     response_model=DetailResponse,
 )
 def delete_event(event_id: int, session: DB, member: CurrentMember, background_tasks: BackgroundTasks):
+    # A pipeline draft is changed, published and dropped from its request, not from here.
+    pipeline_event.refuse_if_held(session, event_id)
     logger.info(f"Deleting Event [{event_id}]")
 
     event = events_queries.get_event_by_id(session, event_id)
@@ -604,6 +611,8 @@ def update_event_status(
     member: CurrentMember,
     background_tasks: BackgroundTasks,
 ):
+    # A pipeline draft is changed, published and dropped from its request, not from here.
+    pipeline_event.refuse_if_held(session, event_id)
     event = events_queries.get_event_by_id(session, event_id)
     if not event:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
@@ -699,6 +708,8 @@ def update_event_status(
 def update_event_registration(
     event_id: int, reg_data: UpdateEventRegistration_model, session: DB, member: CurrentMember
 ):
+    # A pipeline draft is changed, published and dropped from its request, not from here.
+    pipeline_event.refuse_if_held(session, event_id)
     """Manage an event's registration status (not_open | open | closed)."""
     event = events_queries.get_event_by_id(session, event_id)
     form = form_queries.get_form_by_event_id(session, event_id)
@@ -748,6 +759,8 @@ def update_event_meeting_url(
     member: CurrentMember,
     background_tasks: BackgroundTasks,
 ):
+    # A pipeline draft is changed, published and dropped from its request, not from here.
+    pipeline_event.refuse_if_held(session, event_id)
     """Set or clear the join link (and its visibility policy) on a remote event."""
     existing_event = events_queries.get_event_by_id(session, event_id)
     if existing_event is None:

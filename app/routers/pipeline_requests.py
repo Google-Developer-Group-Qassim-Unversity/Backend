@@ -24,6 +24,9 @@ from app.routers.upload import get_extension
 
 from app.leaderboard_cache import reset_leaderboard_cache
 from app.routers.pipeline_models import (
+    EventSettingsRequest,
+    PublishRequest,
+    RequestEvent,
     BookRequest,
     EventDetails,
     EventRequestDetail,
@@ -49,6 +52,7 @@ from app.services import event_pipeline as service
 from app.services import event_pipeline_clock as clock
 from app.services import google_meet
 from app.services import pipeline_calendar
+from app.services import pipeline_event
 from app.services import pipeline_history
 from app.services import pipeline_notifications as notifications
 from app.services import pipeline_notion as notion
@@ -104,6 +108,27 @@ def _actions(session, caller: Caller, request: EventRequests) -> RequestActions:
         can_generate_meet=service.can_generate_meet(session, caller, request),
         can_cancel=service.can_cancel(caller, request),
         can_delete=service.can_delete(caller, request),
+        can_edit_event=service.can_edit_event(caller, request),
+    )
+
+
+def request_event(session, request: EventRequests) -> RequestEvent | None:
+    event = pipeline_event.get_event(session, request)
+    if event is None:
+        return None
+    return RequestEvent(
+        id=event.id,
+        status=event.status.value,
+        name=event.name,
+        description=event.description,
+        location_type=event.location_type.value,
+        location=event.location,
+        start_datetime=event.start_datetime,
+        end_datetime=event.end_datetime,
+        image_url=event.image_url,
+        meeting_url=event.meeting_url,
+        is_official=bool(event.is_official),
+        **pipeline_event.settings(session, event),
     )
 
 
@@ -169,6 +194,7 @@ def detail(session, caller: Caller, request: EventRequests) -> EventRequestDetai
         submitted_at=request.submitted_at,
         updated_at=request.updated_at,
         event_id=request.event_id,
+        event=request_event(session, request),
         can_edit=service.can_edit(caller, request),
         tasks=[task_response(request, task, caller) for task in request.tasks],
         missing=event_briefs.missing_fields(request)
@@ -290,6 +316,18 @@ def update_event_request_details(
     session.commit()
     notion.sync_after_commit(background_tasks, request)
     pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    return detail(session, caller, request)
+
+
+@router.put("/{request_id}/event", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
+def update_event_request_event(request_id: str, body: EventSettingsRequest, session: DB, caller: CurrentCaller):
+    """Set the draft event's own settings: its level and who sees the meeting link.
+
+    Everything else on the event comes from the request and the teams. Only the fields sent change.
+    """
+    request = service.get_request_for(session, caller, request_id, lock=True)
+    service.save_event_settings(session, caller, request, body.model_dump(exclude_unset=True))
+    session.commit()
     return detail(session, caller, request)
 
 
@@ -485,10 +523,16 @@ def complete_event_request_task(
 
 
 @router.post("/{request_id}/publish", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
-def publish_event_request(request_id: str, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks):
-    """Turn a ready request into a real, open event in /events, from what the teams handed over."""
+def publish_event_request(
+    request_id: str,
+    session: DB,
+    caller: CurrentCaller,
+    background_tasks: BackgroundTasks,
+    body: PublishRequest | None = None,
+):
+    """Publish a ready request's draft event in /events, opening registration with it unless told not to."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.publish(session, caller, request)
+    service.publish(session, caller, request, body.open_registration if body else True)
     session.commit()
     notion.sync_after_commit(background_tasks, request)
     pipeline_calendar.sync_after_commit(background_tasks, request.id)

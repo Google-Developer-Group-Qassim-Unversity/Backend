@@ -1,6 +1,6 @@
 """Events pipeline API contracts."""
 
-from datetime import date, time
+from datetime import date, datetime, time
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -239,6 +239,46 @@ class RequestActions(BaseModel):
     # The requesting department drops it at any stage before publish, then deletes it for good.
     can_cancel: bool = False
     can_delete: bool = False
+    # The requesting department sets its draft event's own settings, from submit until publish.
+    can_edit_event: bool = False
+
+
+class RequestEvent(BaseModel):
+    """The event the request becomes: a draft from submit on, the same event once published.
+
+    Until publish the pipeline writes every field but the settings at the end
+    (``app/services/pipeline_event.py``). Times are wall-clock Riyadh times, as on events.
+    """
+
+    id: int
+    status: Literal["draft", "published", "cancelled"]
+    name: str
+    description: str | None
+    location_type: str
+    location: str
+    start_datetime: datetime
+    end_datetime: datetime
+    image_url: str | None
+    meeting_url: str | None
+    is_official: bool
+    # The event's own settings, set from the request until it is published.
+    level: Literal["beginner", "intermediate", "advanced"]
+    meeting_url_visibility: Literal["public", "accepted", "hidden"]
+    # Whether the event takes registrations at all (the request's registration is not "none").
+    takes_registrations: bool
+
+
+class EventSettingsRequest(BaseModel):
+    """Any of the draft event's own settings; only the fields sent change."""
+
+    level: Literal["beginner", "intermediate", "advanced"] | None = None
+    meeting_url_visibility: Literal["public", "accepted", "hidden"] | None = None
+
+
+class PublishRequest(BaseModel):
+    """How to publish. Optional: without a body (shipped app builds), registration opens with the event."""
+
+    open_registration: bool = True
 
 
 class HistoryItem(BaseModel):
@@ -266,6 +306,8 @@ class EventRequestDetail(EventRequestSummary):
     submitted_at: UtcDateTime | None
     updated_at: UtcDateTime
     event_id: int | None
+    # The event, from submit on (``event_id`` is set then too); null before the first submit.
+    event: RequestEvent | None = None
     can_edit: bool
     tasks: list[TaskResponse]
     # What submit still needs: "details.title", "design.idea", "logistics.venue", ...
@@ -326,6 +368,7 @@ class SweepResponse(BaseModel):
     ran: bool
     expired_holds: int = 0
     penalties_grown: int = 0
+    draft_events_made: int = 0
     notion_synced: int = 0
     calendar_synced: int = 0
 

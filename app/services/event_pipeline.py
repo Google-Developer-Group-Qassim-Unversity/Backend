@@ -28,7 +28,6 @@ from app.DB.schema import (
     BookingBlocks,
     BumpOutcome,
     Departments,
-    EventsLocationType,
     EventRequests,
     EventRequestStage,
     EventRequestTasks,
@@ -41,19 +40,18 @@ from app.DB.schema import (
 )
 from app.config import config
 from app.exceptions import DepartmentForbidden, IncompleteRequest, NotFound, PipelineConflict
-from app.routers.models import Events_model, createEvent_model
 from app.services import event_briefs
 from app.services import event_deliverables
 from app.services import event_pipeline_clock as clock
 from app.services import google_meet
 from app.services import pipeline_history as history
 from app.services import pipeline_calendar
+from app.services import pipeline_event
 from app.services import pipeline_notion as notion
 from app.services import pipeline_notifications as notifications
 from app.services.pipeline_notifications import PendingEmail
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.dependencies import Caller
-from app.services.events import create_full_event
 from app.semesters import current_semester
 
 logger = logging.getLogger(__name__)
@@ -258,7 +256,7 @@ def _undate_requests_on(session: Session, caller: Caller, days: list[date], reas
                 {**lost, "reason": reason},
             )
             notion.mark(session, request)
-            pipeline_calendar.mark(session, request)
+            _changed(session, request)
             undated.append(request)
     return undated
 
@@ -321,6 +319,12 @@ def remove_block(session: Session, caller: Caller, block: BookingBlocks) -> int:
     )
     logger.info("Block %s: reopened %d day(s)", block.id, removed)
     return removed
+
+
+def _changed(session: Session, request: EventRequests) -> None:
+    """After any change to a request: its calendar entry is due a write, and its draft event follows it."""
+    pipeline_calendar.mark(session, request)
+    pipeline_event.sync(session, request)
 
 
 def _undate(request: EventRequests, reason: EventRequestUndatedReason) -> None:
@@ -413,7 +417,7 @@ def bump(
     details = {**lost, "outcome": outcome.value, "by_request_id": by.id, "by_department_id": by.department_id}
     history.record(session, PipelineHistoryAction.OVERRIDDEN, caller.member, request, details)
     notion.mark(session, request)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     if outcome == BumpOutcome.CANCEL:
         request.stage = EventRequestStage.CANCELLED
         # A cancelled request holds no dates; the lost ones are in its history.
@@ -424,6 +428,7 @@ def bump(
         request.return_due_at = None
         request.cancelled_at = clock.now()
         request.cancelled_by = caller.member.id
+        pipeline_event.drop(session, request)
     else:
         request.stage = EventRequestStage.DRAFT
         request.return_due_at = None
@@ -507,7 +512,7 @@ def book(
         request,
         {"start_date": start.isoformat(), "end_date": end.isoformat()},
     )
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     logger.info("Request %s booked %s..%s for department %s", request.id, start, end, department_id)
     emails = [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
     return request, bumped, emails
@@ -554,7 +559,7 @@ def redate(
     if request.day_modes:
         kept = {d.isoformat() for d in days_between(start, end)}
         request.day_modes = {k: v for k, v in request.day_modes.items() if k in kept} or None
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
     logger.info("Request %s re-dated to %s..%s", request.id, start, end)
     return bumped, [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
@@ -612,6 +617,8 @@ def cancel(session: Session, caller: Caller, request: EventRequests) -> list[Pen
             )
     notion.mark(session, request)
     pipeline_calendar.mark(session, request)
+    # A cancelled request never publishes: its draft event goes.
+    pipeline_event.drop(session, request)
     session.flush()
     logger.info("Request %s cancelled at %s by member %s", request.id, was.value, caller.member.id)
     return emails
@@ -634,7 +641,7 @@ def delete(session: Session, caller: Caller, request: EventRequests) -> str | No
     page_id = design.notion_page_id if design else None
     history.record(session, PipelineHistoryAction.REQUEST_DELETED, caller.member, request)
     # Cancelling took its entry off already; this only matters if that write is still pending.
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     queries.delete_request(session, request)
     logger.info("Request %s deleted by member %s", request.id, caller.member.id)
     return page_id
@@ -686,7 +693,7 @@ def update_details(session: Session, caller: Caller, request: EventRequests, fie
             raise PipelineConflict("partner_not_this_semester", "A partner must be a department of this semester", 422)
         queries.set_partners(session, request, partners)
     history.record(session, PipelineHistoryAction.DETAILS_EDITED, caller.member, request)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
 
 
@@ -794,7 +801,7 @@ def save_brief(session: Session, caller: Caller, request: EventRequests, team: P
     task.brief = event_briefs.clean_brief(team, brief)
     task.brief_version = event_briefs.BRIEF_VERSION
     history.record(session, PipelineHistoryAction.BRIEF_EDITED, caller.member, request, {"team": team.value})
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
 
 
@@ -825,8 +832,10 @@ def submit(session: Session, caller: Caller, request: EventRequests) -> list[Pen
         task = ensure_task(session, request, team)
         task.status = EventRequestTaskStatus.OPEN
         task.opened_at = now
+    # The request becomes its event now, as a draft; a request sent back to draft keeps the one it had.
+    pipeline_event.ensure(session, request, caller.member)
     notion.mark(session, request, reopened=True)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
     logger.info("Request %s submitted to Design and Logistics", request.id)
     return [
@@ -892,7 +901,7 @@ def return_request(session: Session, caller: Caller, request: EventRequests, not
     task.status = EventRequestTaskStatus.RETURNED  # type: ignore[union-attr]
     notifications.notify(session, request.department_id, request, PipelineNotificationKind.RETURNED, {"notes": notes})
     notion.mark(session, request)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
     logger.info("Request %s returned by Design", request.id)
     return notifications.department_email(
@@ -962,7 +971,7 @@ def resubmit(session: Session, caller: Caller, request: EventRequests) -> Pendin
     task.status = EventRequestTaskStatus.OPEN
     task.opened_at = now
     notion.mark(session, request, reopened=True)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
     logger.info("Request %s resubmitted to Design", request.id)
     return reach_team(session, caller, request, PipelineTeam.DESIGN, PipelineNotificationKind.REQUEST_RECEIVED)
@@ -1131,7 +1140,7 @@ def set_poster(session: Session, caller: Caller, request: EventRequests, url: st
     task.deliverable = {"poster_url": url}  # type: ignore[union-attr]
     task.deliverable_version = event_deliverables.DELIVERABLE_VERSION  # type: ignore[union-attr]
     notion.mark(session, request)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
     logger.info("Request %s: Design uploaded the poster %s", request.id, url)
 
@@ -1241,7 +1250,7 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
             )
         )
     notion.mark(session, request)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
     logger.info("Request %s: %s done", request.id, team.value)
     return emails
@@ -1266,6 +1275,30 @@ def inbox(session: Session, caller: Caller, team: PipelineTeam | None) -> list[t
     return [(r, t) for r, t in rows]
 
 
+# --------------------------------------------------------------------------- the event
+
+
+def can_edit_event(caller: Caller, request: EventRequests) -> bool:
+    """The requesting department (and a super admin) sets its event's own settings, from submit until publish.
+
+    Settings are no team's job, so saving them never reopens or resets anyone's part.
+    """
+    return can_request_for(caller, request.department_id) and pipeline_event.holds(request)
+
+
+def save_event_settings(session: Session, caller: Caller, request: EventRequests, changes: dict) -> None:
+    """Set the draft event's level and who sees its meeting link."""
+    require_request_for(caller, request.department_id)
+    if not can_edit_event(caller, request):
+        if request.event_id is None:
+            raise PipelineConflict("no_event_yet", "The event is made when the request is submitted")
+        raise PipelineConflict("event_not_editable", f"A {request.stage.value} request's event is set from /events")
+    changed = pipeline_event.save_settings(session, caller.member, request, changes)
+    if changed:
+        history.record(session, PipelineHistoryAction.DETAILS_EDITED, caller.member, request, {"event": changed})
+    session.flush()
+
+
 # --------------------------------------------------------------------------- publish
 
 
@@ -1274,55 +1307,16 @@ def can_publish(caller: Caller, request: EventRequests) -> bool:
     return can_request_for(caller, request.department_id) and request.stage == EventRequestStage.READY
 
 
-def event_for(request: EventRequests) -> createEvent_model:
-    """The ``POST /events/`` payload a ready request becomes.
+def publish(session: Session, caller: Caller, request: EventRequests, open_registration: bool = True) -> int:
+    """Publish the request's event: the draft it has had since submit goes public, open, as it is.
 
-    Nothing is typed again at publish. The when, where and what come from Logistics' confirmation,
-    and the image is Design's poster. Times are wall-clock Riyadh
-    times, the way the event form stores them. A mix of on-site and online days
-    is published as on-site at the venue, with the Meet link for the online days.
-    The event opens straight away: publishing is the team's decision, with no
-    admin review after it.
-    """
-    confirmed = event_deliverables.logistics_confirmation(request, get_task(request, PipelineTeam.LOGISTICS))
-    # A ready request has every task done, Logistics' confirmation included.
-    assert confirmed is not None
-    modes = set((confirmed.day_modes or {}).values())
-    on_site = "on_site" in modes or not modes
-    place = " · ".join(p.strip() for p in (confirmed.venue, confirmed.room) if p and p.strip())
-    design = get_task(request, PipelineTeam.DESIGN)
-    poster = (design.deliverable or {}).get("poster_url") if design else None
-    registration = request.registration.value if request.registration else "none"
-    return createEvent_model(
-        event=Events_model(
-            name=request.title or f"Event request {request.id}",
-            description=confirmed.description,
-            location_type=EventsLocationType.ON_SITE if on_site else EventsLocationType.ONLINE,
-            location=(place or "-")[:100] if on_site else "Online",
-            start_datetime=datetime.combine(confirmed.start_date, confirmed.daily_start_time or time(0, 0)),  # type: ignore[arg-type]
-            end_datetime=datetime.combine(confirmed.end_date, confirmed.daily_end_time or time(23, 59)),  # type: ignore[arg-type]
-            status="published",
-            image_url=poster,
-            meeting_url=confirmed.meet_link if "online" in modes else None,
-            is_official=int(bool(request.is_official)),
-        ),
-        form_type="none" if registration == "none" else "registration",
-        registration_status="open" if registration != "none" else "not_open",
-        # publish refuses a request without its points tier before getting here.
-        department_action_id=request.department_action_id,  # type: ignore[arg-type]
-        member_action_id=request.member_action_id,  # type: ignore[arg-type]
-        department_id=request.department_id,
-    )
-
-
-def publish(session: Session, caller: Caller, request: EventRequests) -> int:
-    """Create the real event, open, in the same transaction, the same way ``POST /events/`` does.
-
-    Everything comes from the request and what the teams handed over
-    (``event_for``). The member who requested it is responsible for it.
+    Everything on it came from the request and what the teams handed over
+    (``pipeline_event``), plus the settings the department chose. Registration
+    opens with it unless ``open_registration`` is false. The member who
+    requested it is responsible for it.
 
     Any late penalty is taken off the department once, on a log of its own for
-    the new event, the way custom points are: the event's department log has a
+    the event, the way custom points are: the event's department log has a
     row per event day, so a discount on it would count once per day (bug #4).
     Returns the event id.
     """
@@ -1334,9 +1328,7 @@ def publish(session: Session, caller: Caller, request: EventRequests) -> int:
     if request.department_action_id is None or request.member_action_id is None:
         raise PipelineConflict("no_points_tier", "Pick the points tier in the request's details first")
     check_points_tier(session, request.department_action_id, request.member_action_id)
-    event, _department_log = create_full_event(
-        session, event_for(request), responsible_member_id=request.requested_by, created_by=caller.member.id
-    )
+    event = pipeline_event.publish(session, caller.member, request, open_registration)
     penalty = get_penalty(session, request)
     if penalty is not None and penalty.applied_bonus_grant_id is None and penalty.points > 0:
         from app.DB import bonuses as bonuses_queries
@@ -1370,7 +1362,7 @@ def publish(session: Session, caller: Caller, request: EventRequests) -> int:
     request.published_by = caller.member.id
     history.record(session, PipelineHistoryAction.PUBLISHED, caller.member, request, {"event_id": event.id})
     notion.mark(session, request)
-    pipeline_calendar.mark(session, request)
+    _changed(session, request)
     session.flush()
     logger.info("Request %s published as event %s by member %s", request.id, event.id, caller.member.id)
     return event.id
