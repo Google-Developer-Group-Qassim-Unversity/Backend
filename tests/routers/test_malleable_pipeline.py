@@ -428,6 +428,134 @@ def test_review_regressions_last_change_shape_redate_hybrid_and_cancel(pipeline,
     assert cal["days"][0]["status"] == "open"
 
 
+def publish_ready(pipeline, world) -> Events:
+    submit(pipeline, world["request_id"])
+    as_admin(pipeline, world)
+    for team in ("design", "logistics", "media"):
+        assert finish(pipeline, world["request_id"], team).status_code == 200
+    assert pipeline.client.post(f"{world['url']}/publish").status_code == 200
+    return event_of(pipeline, world["request_id"])
+
+
+def put_event(pipeline, ev: Events, department_id: int, **changes):
+    details = pipeline.client.get(f"/events/{ev.id}/details").json()
+    event = {
+        "name": ev.name,
+        "description": ev.description,
+        "location_type": ev.location_type.value,
+        "location": ev.location,
+        "start_datetime": ev.start_datetime.isoformat(),
+        "end_datetime": ev.end_datetime.isoformat(),
+        "status": ev.status.value,
+        "image_url": ev.image_url,
+        "meeting_url": ev.meeting_url,
+        "is_official": ev.is_official,
+        **changes,
+    }
+    actions = [
+        {
+            "action_id": details["actions"][0]["action_id"],
+            "ar_action_name": details["actions"][0]["ar_action_name"],
+            "department_id": department_id,
+        },
+        {"action_id": details["actions"][1]["action_id"], "ar_action_name": details["actions"][1]["ar_action_name"]},
+    ]
+    return pipeline.client.put(f"/events/{ev.id}", json={"event": event, "actions": actions})
+
+
+def test_events_page_moves_a_published_pipeline_event_inside_the_lockout(pipeline, world):
+    ev = publish_ready(pipeline, world)
+    # A department editor, not a super admin: the lockout is a booking rule, not an edit rule.
+    pipeline.session.add(DepartmentPermissions(department_id=world["ai"].id, permission="events.edit"))
+    pipeline.session.flush()
+    pipeline.sign_in(world["leader"])
+    # Today is 2026-07-10: tomorrow is well inside the 4-day lockout.
+    res = put_event(
+        pipeline, ev, world["ai"].id, start_datetime="2026-07-11T10:00:00", end_datetime="2026-07-11T12:00:00"
+    )
+    assert res.status_code == 200, res.text
+    assert pipeline.client.get(world["url"]).json()["start_date"] == "2026-07-11"
+
+    # Another request's days still refuse the move.
+    as_admin(pipeline, world)
+    other = book_complete(pipeline, world["web"], start="2026-07-20", end="2026-07-21")
+    assert submit(pipeline, other).status_code == 200
+    pipeline.sign_in(world["leader"])
+    ev = event_of(pipeline, world["request_id"])
+    taken = put_event(
+        pipeline, ev, world["ai"].id, start_datetime="2026-07-20T10:00:00", end_datetime="2026-07-20T12:00:00"
+    )
+    assert taken.status_code == 409
+    assert "taken" in taken.text
+
+
+def test_amending_a_published_request_keeps_events_page_edits_it_did_not_touch(pipeline, world):
+    ev = publish_ready(pipeline, world)
+    # An Events page edit from before the two-way sync existed: the request never heard of it.
+    ev.location = "Hall 9"
+    ev.start_datetime = datetime(2026, 7, 23, 16, 0)
+    ev.end_datetime = datetime(2026, 7, 24, 18, 0)
+    ev.meeting_url = None
+    pipeline.session.flush()
+
+    res = pipeline.client.post(f"{world['url']}/amend", json={"title": "Renamed Only", "reason": "Typo"})
+    assert res.status_code == 200, res.text
+    ev = event_of(pipeline, world["request_id"])
+    assert ev.name == "Renamed Only"
+    assert ev.location == "Hall 9"
+    assert ev.start_datetime == datetime(2026, 7, 23, 16, 0)
+    assert ev.end_datetime == datetime(2026, 7, 24, 18, 0)
+    # The request starts from what members see, so the calendar holds the live days.
+    body = res.json()
+    assert body["start_date"] == "2026-07-23"
+    assert [
+        c["field"] for c in next(h for h in reversed(body["history"]) if h["action"] == "amended")["details"]["changes"]
+    ] == ["title"]
+
+    # A room-only change keeps the live venue.
+    res = pipeline.client.post(f"{world['url']}/amend", json={"room": "B2", "reason": "Room moved"})
+    assert res.status_code == 200, res.text
+    ev = event_of(pipeline, world["request_id"])
+    assert ev.location == "Hall 9 · B2"
+    assert ev.start_datetime == datetime(2026, 7, 23, 16, 0)
+
+
+def test_reopening_logistics_or_media_takes_a_ready_request_back_to_media_only(pipeline, world):
+    submit(pipeline, world["request_id"])
+    as_admin(pipeline, world)
+    for team in ("design", "logistics", "media"):
+        assert finish(pipeline, world["request_id"], team).status_code == 200
+    assert pipeline.client.get(world["url"]).json()["stage"] == "ready"
+
+    res = pipeline.client.post(f"{world['url']}/tasks/logistics/reopen", json={"reason": "Check the hall"})
+    assert res.status_code == 200, res.text
+    assert res.json()["stage"] == "media"
+    assert finish(pipeline, world["request_id"], "logistics").status_code == 200
+    assert pipeline.client.get(world["url"]).json()["stage"] == "ready"
+
+    res = pipeline.client.post(
+        f"{world['url']}/amend",
+        json={"description": "New blurb", "team_actions": {"logistics": "reopen"}, "reason": "Re-verify"},
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["stage"] == "media"
+
+    res = pipeline.client.post(f"{world['url']}/tasks/design/reopen", json={"reason": "New poster"})
+    assert res.json()["stage"] == "in_review"
+
+
+def test_an_amendment_that_changes_nothing_records_nothing(pipeline, world):
+    submit(pipeline, world["request_id"])
+    as_admin(pipeline, world)
+    before = [h for h in pipeline.client.get(world["url"]).json()["history"] if h["action"] == "amended"]
+    res = pipeline.client.post(
+        f"{world['url']}/amend",
+        json={"team_actions": {"design": "none", "logistics": "none", "media": "none"}, "reason": "Nothing"},
+    )
+    assert res.status_code == 200, res.text
+    assert [h for h in res.json()["history"] if h["action"] == "amended"] == before
+
+
 def test_migration_seeds_edit_event_settings_and_downgrades_cleanly(monkeypatch):
     from sqlalchemy.engine import make_url
 

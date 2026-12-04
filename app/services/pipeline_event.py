@@ -14,8 +14,10 @@ Publishing flips that same event to ``published``, opening registration with it
 or not: the department decides at the publish button, as on the Events page. Cancelling the request
 deletes the draft: it was never public and never took a registration. While a
 request holds its event, the Events page shows it read-only (``refuse_if_held``)
-so nothing is edited in two places. After publish the pipeline stops writing,
-and the Events page owns the event.
+so nothing is edited in two places. After publish both pages edit the event:
+an amendment from the pipeline writes only the parts it changed
+(``sync_published``), and an Events page edit is copied back onto the request
+(``pipeline_amendment.sync_from_event_edit``).
 
 A draft is invisible outside the admin: points, the leaderboard and the public
 lists count published events only, and the website and the app hide drafts.
@@ -179,35 +181,78 @@ def ensure(session: Session, request: EventRequests, actor: Members | None) -> E
     return event
 
 
-def _apply_projected_fields(session: Session, event: Events, data: createEvent_model) -> None:
+# The parts of an event the pipeline projects. A draft gets all of them on every
+# change; a published event gets only the parts a change touched, so whatever was
+# edited on the Events page and is not part of the change stays as it is.
+PARTS = frozenset({"name", "description", "when", "place", "meeting_url", "image", "is_official", "points", "form"})
+
+# Which parts each amended request field (``pipeline_amendment``'s diff keys) writes.
+FIELD_PARTS: dict[str, frozenset[str]] = {
+    "title": frozenset({"name"}),
+    "description": frozenset({"description"}),
+    "start_date": frozenset({"when"}),
+    "end_date": frozenset({"when"}),
+    "daily_start_time": frozenset({"when"}),
+    "daily_end_time": frozenset({"when"}),
+    "day_modes": frozenset({"place", "meeting_url"}),
+    "venue": frozenset({"place"}),
+    "room": frozenset({"place"}),
+    "meet_link": frozenset({"meeting_url"}),
+    "is_official": frozenset({"is_official"}),
+    "points_tier": frozenset({"points"}),
+    "registration": frozenset({"form"}),
+}
+
+# What a Logistics confirmation carries, for a post-publish revision Logistics finishes.
+CONFIRMATION_PARTS = frozenset({"description", "when", "place", "meeting_url"})
+
+
+def parts_for(fields) -> set[str]:
+    """The event parts the given changed request fields write."""
+    return set().union(*(FIELD_PARTS.get(field, frozenset()) for field in fields))
+
+
+def _apply_projected_fields(
+    session: Session, event: Events, data: createEvent_model, parts: frozenset[str] | set[str] = PARTS
+) -> None:
     from sqlalchemy import update
 
     from app.DB.schema import Bonuses
 
     fields = data.event
     bonus_updates: dict[str, object] = {}
-    if fields.end_datetime.date() != event.end_datetime.date():
-        new_sem_id = semester_for_event(session, fields.end_datetime, None).id
-        if new_sem_id != event.semester_id:
-            event.semester_id = new_sem_id
-            bonus_updates["semester_id"] = new_sem_id
-    if fields.name != event.name:
+    if "when" in parts:
+        if fields.end_datetime.date() != event.end_datetime.date():
+            new_sem_id = semester_for_event(session, fields.end_datetime, None).id
+            if new_sem_id != event.semester_id:
+                event.semester_id = new_sem_id
+                bonus_updates["semester_id"] = new_sem_id
+        if fields.start_datetime != event.start_datetime:
+            bonus_updates["given_at"] = fields.start_datetime
+    if "name" in parts and fields.name != event.name:
         bonus_updates["title"] = fields.name
-    if fields.start_datetime != event.start_datetime:
-        bonus_updates["given_at"] = fields.start_datetime
     if bonus_updates:
         session.execute(update(Bonuses).where(Bonuses.event_id == event.id).values(**bonus_updates))
-    event.name = fields.name
-    event.description = fields.description
-    event.location_type = EventsLocationType(fields.location_type)
-    event.location = fields.location
-    event.start_datetime = fields.start_datetime
-    event.end_datetime = fields.end_datetime
-    event.image_url = fields.image_url
-    event.meeting_url = fields.meeting_url
-    event.is_official = fields.is_official
-    _sync_points(session, event, data)
-    _sync_form(session, event, FormType(data.form_type))
+    if "name" in parts:
+        event.name = fields.name
+    if "description" in parts:
+        event.description = fields.description
+    if "place" in parts:
+        event.location_type = EventsLocationType(fields.location_type)
+        event.location = fields.location
+    if "when" in parts:
+        event.start_datetime = fields.start_datetime
+        event.end_datetime = fields.end_datetime
+    if "image" in parts:
+        event.image_url = fields.image_url
+    if "meeting_url" in parts:
+        event.meeting_url = fields.meeting_url
+    if "is_official" in parts:
+        event.is_official = fields.is_official
+    if "points" in parts or "when" in parts:
+        _sync_points(session, event, data, tier="points" in parts)
+    if "form" in parts:
+        _sync_form(session, event, FormType(data.form_type))
 
 
 def sync(session: Session, request: EventRequests) -> None:
@@ -228,13 +273,15 @@ def sync(session: Session, request: EventRequests) -> None:
     session.flush()
 
 
-def sync_published(session: Session, request: EventRequests, actor: Members | None) -> bool:
-    """Sync an amended published request onto its live event without unpublishing it.
+def sync_published(session: Session, request: EventRequests, actor: Members | None, parts: set[str]) -> bool:
+    """Sync the ``parts`` an amendment changed onto the published event, without unpublishing it.
 
-    Records ``EventHistoryAction.EDITED`` and queues registrant push notifications
-    when watched fields changed. Returns True when push delivery should be kicked.
+    Only those parts are written: the rest of the live event belongs to the
+    Events page. Records ``EventHistoryAction.EDITED`` and queues registrant
+    push notifications when watched fields changed. Returns True when push
+    delivery should be kicked.
     """
-    if request.stage != EventRequestStage.PUBLISHED or request.event_id is None:
+    if request.stage != EventRequestStage.PUBLISHED or request.event_id is None or not parts:
         return False
     event = session.scalar(select(Events).where(Events.id == request.event_id).with_for_update())
     if event is None or not can_build(request):
@@ -243,7 +290,7 @@ def sync_published(session: Session, request: EventRequests, actor: Members | No
     before = event_history.snapshot(event, fields=watched_fields)
     push_before = push_cases.event_state(event)
     data = event_for(request, status=event.status.value)
-    _apply_projected_fields(session, event, data)
+    _apply_projected_fields(session, event, data, parts)
     session.flush()
     changed = event_history.changes(before, event_history.snapshot(event, fields=watched_fields))
     recorded = event_history.record(session, event, EventHistoryAction.EDITED, actor, changed) if changed else None
@@ -267,8 +314,9 @@ def sync_poster_to_published(session: Session, request: EventRequests, actor: Me
     session.flush()
 
 
-def _sync_points(session: Session, event: Events, data: createEvent_model) -> None:
-    """The points tier on the two logs, and a department log row per day, as ``PUT /events/{id}`` keeps them."""
+def _sync_points(session: Session, event: Events, data: createEvent_model, tier: bool = True) -> None:
+    """The points tier on the two logs (unless ``tier`` is false), and a department log row per day,
+    as ``PUT /events/{id}`` keeps them."""
     department_log = member_log = None
     for log in log_queries.get_logs_by_event_id(session, event.id):
         if log_queries.get_department_id_from_log(session, log.id) is not None:
@@ -278,9 +326,9 @@ def _sync_points(session: Session, event: Events, data: createEvent_model) -> No
     if department_log is None or member_log is None:
         logger.warning("Draft event %s is missing its logs; its points tier was not updated", event.id)
         return
-    if department_log.action_id != data.department_action_id:
+    if tier and department_log.action_id != data.department_action_id:
         log_queries.update_log_action_id(session, department_log.id, data.department_action_id)
-    if member_log.action_id != data.member_action_id:
+    if tier and member_log.action_id != data.member_action_id:
         log_queries.update_log_action_id(session, member_log.id, data.member_action_id)
     # Counted by date, never below one: an end time before the start time must not drop the only day.
     days = max((event.end_datetime.date() - event.start_datetime.date()).days + 1, 1)

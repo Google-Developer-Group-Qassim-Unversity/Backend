@@ -290,6 +290,20 @@ def _utc_iso(dt) -> str:
     return text if text.endswith("Z") or "+" in text else f"{text}Z"
 
 
+def _stage_after_reopen(stage: EventRequestStage, reopened: set[PipelineTeam]) -> EventRequestStage:
+    """Where a not-yet-published request stands after ``reopened`` teams go back to work.
+
+    Design reopening sends it back to review (Media waits on Design's poster).
+    Logistics or Media reopening only takes a ready request back to ``media``,
+    the stage in which Logistics and Media may still be working.
+    """
+    if PipelineTeam.DESIGN in reopened and stage in (EventRequestStage.MEDIA, EventRequestStage.READY):
+        return EventRequestStage.IN_REVIEW
+    if reopened and stage == EventRequestStage.READY:
+        return EventRequestStage.MEDIA
+    return stage
+
+
 # --------------------------------------------------------------------------- amend
 
 
@@ -366,6 +380,8 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
             if not can_amend(caller, request):
                 raise DepartmentForbidden(request.department_id)
 
+    if is_published:
+        _pull_live_event(session, request)
     before = _canonical_snapshot(request)
     stage_before = request.stage
     now = clock.now()
@@ -532,7 +548,8 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     after = _canonical_snapshot(request)
     changes = _diff_snapshots(before, after)
 
-    if not changes and not settings_changes and not requested_actions:
+    asked_for_action = bool(requested_actions) and any(a != "none" for a in requested_actions.values())
+    if not changes and not settings_changes and not asked_for_action:
         return AmendResult()
 
     # 9. Smart impact defaults + optional caller overrides
@@ -625,13 +642,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
 
     # 11. Stage update (published NEVER unpublishes!)
     if not is_published:
-        if ("design" in reopened_teams or "logistics" in reopened_teams) and request.stage in (
-            EventRequestStage.MEDIA,
-            EventRequestStage.READY,
-        ):
-            request.stage = EventRequestStage.IN_REVIEW
-        elif "media" in reopened_teams and request.stage == EventRequestStage.READY:
-            request.stage = EventRequestStage.MEDIA
+        request.stage = _stage_after_reopen(request.stage, {PipelineTeam(t) for t in reopened_teams})
 
     # 12. Notify requesting department if an external editor/admin changed their request
     if changes and not caller.access.holds(Perm.PIPELINE_REQUEST, request.department_id):
@@ -661,7 +672,9 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     # 14. Sync event (draft or published) + record immutable non-collapsed history + Notion + Calendar
     push_kicked = False
     if is_published:
-        push_kicked = pipeline_event.sync_published(session, request, caller.member)
+        push_kicked = pipeline_event.sync_published(
+            session, request, caller.member, pipeline_event.parts_for(c["field"] for c in changes)
+        )
     else:
         pipeline_event.sync(session, request)
 
@@ -702,7 +715,10 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
         reopened_teams,
         notified_teams,
     )
-    points_cache_refresh = is_published and any(c["field"] in {"points_tier", "end_date"} for c in changes)
+    # Department points count the event's days, so either end of the range moves them.
+    points_cache_refresh = is_published and any(
+        c["field"] in {"points_tier", "start_date", "end_date"} for c in changes
+    )
     return AmendResult(
         bumped=bumped,
         emails=emails,
@@ -746,13 +762,9 @@ def reopen_task(
         "action": "reopen",
     }
     if request.stage != EventRequestStage.PUBLISHED:
-        if team in (PipelineTeam.DESIGN, PipelineTeam.LOGISTICS) and request.stage in (
-            EventRequestStage.MEDIA,
-            EventRequestStage.READY,
-        ):
-            request.stage = EventRequestStage.IN_REVIEW
-        elif team == PipelineTeam.MEDIA and request.stage == EventRequestStage.READY:
-            request.stage = EventRequestStage.MEDIA
+        request.stage = _stage_after_reopen(request.stage, {team})
+    else:
+        _pull_live_event(session, request)
 
     history.record(
         session, PipelineHistoryAction.TASK_REOPENED, caller.member, request, {"team": team.value, "reason": reason}
@@ -778,34 +790,11 @@ def reopen_task(
 # --------------------------------------------------------------------------- sync back from /events edits
 
 
-@dataclass
-class EventSyncBackResult:
-    request: EventRequests
-    emails: list[PendingEmail | None] = field(default_factory=list)
-    meet_sync: tuple[str, dict, str, str | None] | None = None
+def _pull_from_event(request: EventRequests, event: Events) -> bool:
+    """Copy a published event's facts back onto its request, Logistics' confirmation and Design's poster.
 
-
-def sync_from_event_edit(
-    session: Session,
-    actor: Members,
-    event: Events,
-    *,
-    department_action_id: int | None = None,
-    member_action_id: int | None = None,
-) -> EventSyncBackResult | None:
-    """Mirror a post-publish edit made on ``/events/{id}`` back onto its pipeline request.
-
-    Updates ``event_requests`` dates/title/description/day_modes, Logistics'
-    confirmation/brief, and Design's poster so the booking calendar immediately
-    frees old days and reserves the new ones, updates Design's Notion card,
-    writes ``EVENT_SYNCED_BACK`` to ``pipeline_history``, sets ``last_change``
-    on affected teams, and notifies them when facts changed.
+    Returns whether the poster changed.
     """
-    request = queries.get_request_for_event(session, event.id)
-    if request is None or request.stage != EventRequestStage.PUBLISHED:
-        return None
-
-    before = _canonical_snapshot(request)
     new_start = event.start_datetime.date()
     new_end = event.end_datetime.date()
     new_mode = "online" if event.location_type == EventsLocationType.ONLINE else "on_site"
@@ -817,10 +806,6 @@ def sync_from_event_edit(
     request.daily_start_time = event.start_datetime.time()
     request.daily_end_time = event.end_datetime.time()
     request.is_official = int(bool(event.is_official))
-    if department_action_id is not None:
-        request.department_action_id = department_action_id
-    if member_action_id is not None:
-        request.member_action_id = member_action_id
 
     # Preserve existing day modes on overlapping days for hybrid events when staying on-site.
     prev_modes = dict(request.day_modes or {})
@@ -867,6 +852,56 @@ def sync_from_event_edit(
             design.deliverable = {"poster_url": event.image_url}
             design.deliverable_version = event_deliverables.DELIVERABLE_VERSION
             poster_changed = True
+
+    return poster_changed
+
+
+def _pull_live_event(session: Session, request: EventRequests) -> None:
+    """Before a published request changes, take what members see as its starting point.
+
+    Edits made on the Events page before the two-way sync existed never reached
+    the request, so it may hold its publish-time facts. Pulling the live event
+    first means an amendment changes only what it names.
+    """
+    event = pipeline_event.get_event(session, request)
+    if event is not None:
+        _pull_from_event(request, event)
+
+
+@dataclass
+class EventSyncBackResult:
+    request: EventRequests
+    emails: list[PendingEmail | None] = field(default_factory=list)
+    meet_sync: tuple[str, dict, str, str | None] | None = None
+
+
+def sync_from_event_edit(
+    session: Session,
+    actor: Members,
+    event: Events,
+    *,
+    department_action_id: int | None = None,
+    member_action_id: int | None = None,
+) -> EventSyncBackResult | None:
+    """Mirror a post-publish edit made on ``/events/{id}`` back onto its pipeline request.
+
+    Updates ``event_requests`` dates/title/description/day_modes, Logistics'
+    confirmation/brief, and Design's poster so the booking calendar immediately
+    frees old days and reserves the new ones, updates Design's Notion card,
+    writes ``EVENT_SYNCED_BACK`` to ``pipeline_history``, sets ``last_change``
+    on affected teams, and notifies them when facts changed.
+    """
+    request = queries.get_request_for_event(session, event.id)
+    if request is None or request.stage != EventRequestStage.PUBLISHED:
+        return None
+
+    before = _canonical_snapshot(request)
+    if department_action_id is not None:
+        request.department_action_id = department_action_id
+    if member_action_id is not None:
+        request.member_action_id = member_action_id
+    poster_changed = _pull_from_event(request, event)
+    logistics = pipeline.get_task(request, PipelineTeam.LOGISTICS)
 
     after = _canonical_snapshot(request)
     changes = _diff_snapshots(before, after)

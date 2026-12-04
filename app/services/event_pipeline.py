@@ -403,8 +403,14 @@ def _check_bookable(
     end: date,
     ignore_id: str | None,
     bumps: dict[str, BumpOutcome] | None = None,
+    *,
+    booking_rules: bool = True,
 ) -> list[EventRequests]:
     """Whether ``start``..``end`` can be booked; returns the requests to bump off them.
+
+    ``booking_rules=False`` (an edit on the Events page) checks only that no
+    other request holds those days: the length, the lockout and the bans are
+    rules for booking a request, not for moving an event that already exists.
 
     The length binds everyone. ``pipeline.override_lockout`` bypasses the 4-day
     lockout. ``pipeline.override_bookings`` lets the caller book a banned day or
@@ -413,13 +419,14 @@ def _check_bookable(
     ``keep`` leaves an existing request untouched, allowing both bookings to
     coexist. A published event may only be kept.
     """
-    check_range(start, end, MAX_BOOKING_DAYS)
-    if start < first_bookable_day() and not caller.access.can(Perm.PIPELINE_OVERRIDE_LOCKOUT):
+    if booking_rules:
+        check_range(start, end, MAX_BOOKING_DAYS)
+    if booking_rules and start < first_bookable_day() and not caller.access.can(Perm.PIPELINE_OVERRIDE_LOCKOUT):
         raise PipelineConflict(
             "day_locked", f"The first day you can book is {first_bookable_day().isoformat()}", status_code=409
         )
     can_override = caller.access.can(Perm.PIPELINE_OVERRIDE_BOOKINGS)
-    if not can_override and queries.get_bans(session, start, end, lock=True):
+    if booking_rules and not can_override and queries.get_bans(session, start, end, lock=True):
         raise PipelineConflict("day_banned", "Logistics closed one of these days")
     taking = overlapping(session, start, end, ignore_id, lock=True)
     if not taking:
@@ -1155,7 +1162,7 @@ def set_meet_link(
     )
     push_kicked = False
     if request.stage == EventRequestStage.PUBLISHED:
-        push_kicked = pipeline_event.sync_published(session, request, caller.member)
+        push_kicked = pipeline_event.sync_published(session, request, caller.member, {"meeting_url"})
         pipeline_calendar.mark(session, request)
     elif task.status == EventRequestTaskStatus.DONE or task.reopened_at is not None:
         _changed(session, request)
@@ -1345,7 +1352,7 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
     if request.stage == EventRequestStage.PUBLISHED:
         # Post-publish revision finished: sync updated Logistics confirmation/Design poster to the live event.
         if team == PipelineTeam.LOGISTICS:
-            pipeline_event.sync_published(session, request, caller.member)
+            pipeline_event.sync_published(session, request, caller.member, set(pipeline_event.CONFIRMATION_PARTS))
     else:
         if team == PipelineTeam.DESIGN:
             media = ensure_task(session, request, PipelineTeam.MEDIA)

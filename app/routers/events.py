@@ -422,7 +422,10 @@ def update_event(
         # Acquire booking lock and validate calendar availability when moving dates of a linked event.
         if dates_moving:
             with event_pipeline.booking_lock(session):
-                event_pipeline._check_bookable(session, caller, new_start_date, new_end_date, linked_request.id)
+                # Only another request on those days refuses the move; the lockout and bans bind bookings, not edits.
+                event_pipeline._check_bookable(
+                    session, caller, new_start_date, new_end_date, linked_request.id, booking_rules=False
+                )
                 existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
                 before = event_history.snapshot(existing) if existing else {}
                 push_before = push_cases.event_state(existing) if existing else {}
@@ -783,9 +786,9 @@ def update_event_status(
 def update_event_registration(
     event_id: int, reg_data: UpdateEventRegistration_model, session: DB, member: CurrentMember
 ):
+    """Manage an event's registration status (not_open | open | closed)."""
     # A pipeline draft is changed, published and dropped from its request, not from here.
     pipeline_event.refuse_if_held(session, event_id)
-    """Manage an event's registration status (not_open | open | closed)."""
     event = events_queries.get_event_by_id(session, event_id)
     form = form_queries.get_form_by_event_id(session, event_id)
     if form.form_type == FormType.NONE:
@@ -834,9 +837,9 @@ def update_event_meeting_url(
     member: CurrentMember,
     background_tasks: BackgroundTasks,
 ):
+    """Set or clear the join link (and its visibility policy) on a remote event."""
     # A pipeline draft is changed, published and dropped from its request, not from here.
     pipeline_event.refuse_if_held(session, event_id)
-    """Set or clear the join link (and its visibility policy) on a remote event."""
     existing_event = events_queries.get_event_by_id(session, event_id)
     if existing_event is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
