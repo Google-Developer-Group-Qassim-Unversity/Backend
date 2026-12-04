@@ -246,8 +246,8 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
 
 
 def _logistics(request: EventRequests, task: EventRequestTasks | None) -> event_deliverables.LogisticsDeliverableV1:
-    """Logistics' confirmation once it is done; before that, the request as asked."""
-    if task is not None and task.status == EventRequestTaskStatus.DONE:
+    """Logistics' confirmation once done (or amended after confirmation); before that, the request as asked."""
+    if task is not None and (task.status == EventRequestTaskStatus.DONE or task.reopened_at is not None):
         confirmed = event_deliverables.logistics_confirmation(request, task)
         if confirmed is not None:
             return confirmed

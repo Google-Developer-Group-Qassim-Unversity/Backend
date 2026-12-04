@@ -1610,6 +1610,9 @@ class EventRequestTasks(Base):
     # Who marked this team's part done, and when.
     done_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     done_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    # Set when an amendment reopens or notifies this team after submit.
+    reopened_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    last_change: Mapped[Optional[dict]] = mapped_column(JSON)
     # Design's card on the team's Notion board (app/services/pipeline_notion.py).
     # ``notion_sync_pending`` is set in the same transaction as every change the
     # card should show; the sync after commit (or the sweep) clears it.
@@ -1635,6 +1638,10 @@ class PipelineNotificationKind(str, enum.Enum):
     CANCELLED = "cancelled"
     # Logistics confirmed the event with another time, place or detail than the one requested, but the same dates.
     CONFIRMATION_CHANGED = "confirmation_changed"
+    # An editor amended the request after submit (or after publish) and notified this team.
+    REQUEST_AMENDED = "request_amended"
+    # An editor reopened this team's finished task after a change.
+    TASK_REOPENED = "task_reopened"
 
 
 class PipelineNotifications(Base):
@@ -1712,6 +1719,9 @@ class PipelineHistoryAction(str, enum.Enum):
     OVERRIDDEN = "overridden"
     REQUEST_DELETED = "request_deleted"
     BLOCK_EDITED = "block_edited"
+    AMENDED = "amended"
+    TASK_REOPENED = "task_reopened"
+    EVENT_SYNCED_BACK = "event_synced_back"
 
 
 class PipelineHistory(Base):

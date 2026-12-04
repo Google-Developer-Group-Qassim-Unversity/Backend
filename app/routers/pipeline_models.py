@@ -211,6 +211,9 @@ class TaskResponse(BaseModel):
     # Who marked this team's part done, and when.
     done_at: UtcDateTime | None
     done_by: PersonRef | None
+    # Set when an amendment reopens or notifies this team after submit.
+    reopened_at: UtcDateTime | None = None
+    last_change: dict | None = None
     # Design only: its card on the team's Notion board (app/services/pipeline_notion.py).
     # ``notion_pending`` while a change is still to be written there; the error is shown to super admins.
     notion_url: str | None = None
@@ -239,8 +242,18 @@ class RequestActions(BaseModel):
     # The requesting department drops it at any stage before publish, then deletes it for good.
     can_cancel: bool = False
     can_delete: bool = False
-    # The requesting department sets its draft event's own settings, from submit until publish.
+    # Anyone holding ``pipeline.edit_event_settings`` sets its draft event's own settings.
     can_edit_event: bool = False
+    # Malleable pipeline capabilities, each tied to its own catalogue permission.
+    can_amend: bool = False
+    can_edit_submitted: bool = False
+    can_redate: bool = False
+    can_override_lockout: bool = False
+    can_override_bookings: bool = False
+    can_edit_confirmation: bool = False
+    can_reopen_tasks: bool = False
+    can_edit_published: bool = False
+    can_publish_early: bool = False
 
 
 class RequestEvent(BaseModel):
@@ -279,6 +292,31 @@ class PublishRequest(BaseModel):
     """How to publish. Optional: without a body (shipped app builds), registration opens with the event."""
 
     open_registration: bool = True
+
+
+TeamAction = Literal["reopen", "notify", "none"]
+
+
+class AmendRequest(UpdateDetailsRequest):
+    """Amend any subset of a submitted or published request's facts in one atomic step."""
+
+    start_date: date | None = None
+    end_date: date | None = None
+    bumps: dict[str, BumpOutcome] = Field(default_factory=dict)
+    venue: str | None = Field(default=None, max_length=200)
+    room: str | None = Field(default=None, max_length=100)
+    meet_link: str | None = Field(default=None, max_length=500)
+    meet_event_id: str | None = Field(default=None, max_length=200)
+    level: Literal["beginner", "intermediate", "advanced"] | None = None
+    meeting_url_visibility: Literal["public", "accepted", "hidden"] | None = None
+    team_actions: dict[PipelineTeam, TeamAction] | None = None
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class ReopenTaskRequest(BaseModel):
+    """Reopen a finished team's task with a reason."""
+
+    reason: str = Field(min_length=1, max_length=1000)
 
 
 class HistoryItem(BaseModel):

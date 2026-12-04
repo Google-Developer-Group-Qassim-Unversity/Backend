@@ -50,6 +50,11 @@ uv run pytest -o addopts="" -q -k name          # one test
 - **Auth** is a dependency and comes from our database, never Clerk metadata. Admin routes take a guard
   from `app/services/permissions/guards.py` (`Staff`, `Require(Perm.X)`, `SuperAdmin`);
   `tests/test_route_auth.py` pins every route's permission. See `docs/PERMISSIONS.md`.
+- **Every "who can do X" gets its own permission** in `app/services/permissions/catalogue.py` (`Perm` +
+  `CATALOGUE`), grantable to and revocable from any department on `/permissions`. Never piggy-back a
+  new capability onto an existing permission (such as `pipeline.request`) or gate it with a hardcoded
+  role or `is_super_admin` check. Super admins hold every catalogue permission automatically through
+  `Access.can()`.
 - **Every route declares a `response_model`.** It silently drops undeclared keys, so
   `tests/test_response_models.py` checks each model against what its handler returns.
 - **Logging** is `logger = logging.getLogger(__name__)`; `print()`, `write_log` and `LogFile` fail the suite.

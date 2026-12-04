@@ -168,6 +168,26 @@ TEAM_PERMS = {
     PipelineTeam.MEDIA: Perm.PIPELINE_MEDIA,
 }
 
+# Club-wide permissions that let a holder see and act across all departments' requests.
+CLUB_OVERSIGHT_PERMS = (
+    Perm.PIPELINE_VIEW_ALL,
+    Perm.PIPELINE_EDIT_ANY_REQUEST,
+    Perm.PIPELINE_REDATE_ANY,
+    Perm.PIPELINE_OVERRIDE_BOOKINGS,
+    Perm.PIPELINE_EDIT_CONFIRMATION,
+    Perm.PIPELINE_REOPEN_TASKS,
+    Perm.PIPELINE_PUBLISH_EARLY,
+)
+
+# Department-scoped pipeline permissions.
+DEPT_PIPELINE_PERMS = (
+    Perm.PIPELINE_REQUEST,
+    Perm.PIPELINE_EDIT_SUBMITTED,
+    Perm.PIPELINE_REDATE,
+    Perm.PIPELINE_EDIT_EVENT_SETTINGS,
+    Perm.PIPELINE_EDIT_PUBLISHED,
+)
+
 
 def can_request_for(caller: Caller, department_id: int) -> bool:
     """Whether the caller books, fills in and publishes this department's requests."""
@@ -179,9 +199,20 @@ def require_request_for(caller: Caller, department_id: int) -> None:
         raise DepartmentForbidden(department_id)
 
 
+def can_redate_held(caller: Caller, request: EventRequests) -> bool:
+    """Whether the caller can move dates on a request that still holds its days."""
+    return caller.access.can(Perm.PIPELINE_REDATE, request.department_id) or caller.access.can(Perm.PIPELINE_REDATE_ANY)
+
+
 def has_pipeline_access(caller: Caller) -> bool:
-    """Whether the pipeline has anything for the caller: requesting for a department, or working a team."""
-    return caller.access.can(Perm.PIPELINE_REQUEST) or any(caller.access.can(p) for p in TEAM_PERMS.values())
+    """Whether the pipeline has anything for the caller: requesting, editing, overseeing, or working a team."""
+    return (
+        any(caller.access.can(p) for p in DEPT_PIPELINE_PERMS)
+        or any(caller.access.can(p) for p in TEAM_PERMS.values())
+        or any(caller.access.can(p) for p in CLUB_OVERSIGHT_PERMS)
+        or caller.access.can(Perm.PIPELINE_BANS)
+        or caller.access.can(Perm.PIPELINE_OVERRIDE_LOCKOUT)
+    )
 
 
 def require_team(session: Session, caller: Caller, team: PipelineTeam) -> int:
@@ -372,27 +403,35 @@ def _check_bookable(
     end: date,
     ignore_id: str | None,
     bumps: dict[str, BumpOutcome] | None = None,
+    *,
+    booking_rules: bool = True,
 ) -> list[EventRequests]:
     """Whether ``start``..``end`` can be booked; returns the requests to bump off them.
 
-    The length and the lockout bind everyone. A super admin may book a banned
-    day, and may book over other requests when ``bumps`` says what happens to
-    each one of them (``None``: this change cannot bump, so a taken day is
-    refused). ``keep`` leaves an existing request untouched, allowing both
-    bookings to coexist. A published event may only be kept.
+    ``booking_rules=False`` (an edit on the Events page) checks only that no
+    other request holds those days: the length, the lockout and the bans are
+    rules for booking a request, not for moving an event that already exists.
+
+    The length binds everyone. ``pipeline.override_lockout`` bypasses the 4-day
+    lockout. ``pipeline.override_bookings`` lets the caller book a banned day or
+    book over other requests when ``bumps`` says what happens to each one of
+    them (``None``: this change cannot bump, so a taken day is refused).
+    ``keep`` leaves an existing request untouched, allowing both bookings to
+    coexist. A published event may only be kept.
     """
-    check_range(start, end, MAX_BOOKING_DAYS)
-    if start < first_bookable_day():
+    if booking_rules:
+        check_range(start, end, MAX_BOOKING_DAYS)
+    if booking_rules and start < first_bookable_day() and not caller.access.can(Perm.PIPELINE_OVERRIDE_LOCKOUT):
         raise PipelineConflict(
             "day_locked", f"The first day you can book is {first_bookable_day().isoformat()}", status_code=409
         )
-    super_admin = caller.access.is_super_admin
-    if not super_admin and queries.get_bans(session, start, end, lock=True):
+    can_override = caller.access.can(Perm.PIPELINE_OVERRIDE_BOOKINGS)
+    if booking_rules and not can_override and queries.get_bans(session, start, end, lock=True):
         raise PipelineConflict("day_banned", "Logistics closed one of these days")
     taking = overlapping(session, start, end, ignore_id, lock=True)
     if not taking:
         return []
-    if not super_admin or bumps is None:
+    if not can_override or bumps is None:
         raise PipelineConflict("day_taken", "One of these days is already taken")
     if set(bumps) != {r.id for r in taking}:
         raise PipelineConflict(
@@ -528,17 +567,24 @@ def redate(
     end: date,
     bumps: dict[str, BumpOutcome] | None = None,
 ) -> tuple[list[EventRequests], list[PendingEmail | None]]:
-    """Give a request that lost its dates new ones. Call inside ``booking_lock``.
+    """Give a request new dates. Call inside ``booking_lock``.
 
-    A draft gets a fresh 24-hour hold. A submitted request that lost its days
-    to a ban takes the new ones outright, as its old ones were. Returns the
-    requests it bumped (see ``bump``) and their emails.
+    A draft gets a fresh 24-hour hold. A request that lost its dates can be
+    re-dated by anyone holding ``pipeline.request`` for its department; moving
+    dates on a request that still holds them requires ``pipeline.redate`` (dept)
+    or ``pipeline.redate_any`` (club). Returns the requests it bumped and their
+    emails.
     """
-    require_request_for(caller, request.department_id)
     if request.stage in (EventRequestStage.PUBLISHED, EventRequestStage.CANCELLED):
         raise PipelineConflict("not_redatable", "This request can no longer change its dates")
-    if takes_its_days(request, clock.now()) and not caller.access.is_super_admin:
-        raise PipelineConflict("still_held", "This request still holds its dates")
+    holds_dates = takes_its_days(request, clock.now())
+    if holds_dates:
+        if not can_redate_held(caller, request):
+            if not can_request_for(caller, request.department_id):
+                raise DepartmentForbidden(request.department_id)
+            raise PipelineConflict("still_held", "This request still holds its dates")
+    elif not (can_request_for(caller, request.department_id) or can_redate_held(caller, request)):
+        raise DepartmentForbidden(request.department_id)
     is_draft = request.stage == EventRequestStage.DRAFT
     if is_draft:
         _check_one_live_hold(session, request.department_id, ignore_id=request.id)
@@ -553,14 +599,31 @@ def redate(
             "to": [start.isoformat(), end.isoformat()],
         },
     )
+    old_modes = dict(request.day_modes or {})
     request.start_date = start
     request.end_date = end
     request.hold_expires_at = clock.now() + HOLD if is_draft else None
     request.undated_reason = None
-    # Keep the modes of the days that are still in the range.
-    if request.day_modes:
-        kept = {d.isoformat() for d in days_between(start, end)}
-        request.day_modes = {k: v for k, v in request.day_modes.items() if k in kept} or None
+    # Keep modes for overlapping days; on a submitted request fill newly added days with the prior mode pattern.
+    if old_modes:
+        new_days = [d.isoformat() for d in days_between(start, end)]
+        kept = {k: v for k, v in old_modes.items() if k in new_days}
+        if not is_draft:
+            distinct = set(old_modes.values())
+            fallback = next(iter(distinct)) if len(distinct) == 1 else "on_site"
+            for day_key in new_days:
+                kept.setdefault(day_key, fallback)
+        request.day_modes = kept or None
+    # Keep Logistics' saved confirmation dates aligned so draft/event projection never drifts.
+    logistics = get_task(request, PipelineTeam.LOGISTICS)
+    if logistics is not None and logistics.deliverable is not None:
+        conf = event_deliverables.LogisticsDeliverableV1.model_validate(logistics.deliverable)
+        conf.start_date = start
+        conf.end_date = end
+        if request.day_modes:
+            conf.day_modes = {date.fromisoformat(k): v for k, v in request.day_modes.items()}
+        logistics.deliverable = conf.model_dump(mode="json")
+    notion.mark(session, request)
     _changed(session, request)
     session.flush()
     logger.info("Request %s re-dated to %s..%s", request.id, start, end)
@@ -730,8 +793,10 @@ def get_request_for(session: Session, caller: Caller, request_id: str, lock: boo
 
 
 def can_view(session: Session, caller: Caller, request: EventRequests) -> bool:
-    """The requesting department, and every team the request has reached."""
-    if can_request_for(caller, request.department_id):
+    """The requesting department, anyone with club-wide pipeline oversight, and every team the request has reached."""
+    if any(caller.access.can(p) for p in CLUB_OVERSIGHT_PERMS):
+        return True
+    if any(caller.access.can(p, request.department_id) for p in DEPT_PIPELINE_PERMS):
         return True
     return any(
         task.status != EventRequestTaskStatus.BRIEF and caller.access.can(TEAM_PERMS[task.team])
@@ -740,13 +805,17 @@ def can_view(session: Session, caller: Caller, request: EventRequests) -> bool:
 
 
 def visible_department_ids(session: Session, caller: Caller) -> set[int] | None:
-    """Whose requests and notifications the caller sees: the departments they request for,
-    and the department of every team they work. ``None`` means every department."""
-    requesting = caller.access.departments_for(Perm.PIPELINE_REQUEST)
-    if requesting is None:
+    """Whose requests and notifications the caller sees. ``None`` means every department."""
+    if any(caller.access.can(p) for p in CLUB_OVERSIGHT_PERMS):
         return None
+    visible: set[int] = set()
+    for perm in DEPT_PIPELINE_PERMS:
+        depts = caller.access.departments_for(perm)
+        if depts is None:
+            return None
+        visible |= set(depts)
     teams = {d.id for team, d in team_queries.get_teams(session).items() if caller.access.can(TEAM_PERMS[team])}
-    return set(requesting) | teams
+    return visible | teams
 
 
 def own_department_ids(caller: Caller) -> set[int]:
@@ -765,11 +834,15 @@ def own_teams(caller: Caller) -> list[PipelineTeam]:
 
 
 def notified_department_ids(session: Session, caller: Caller) -> set[int] | None:
-    """Whose notifications are the caller's: what they see, except that a super admin
-    gets only their own departments' and teams'. Every department's notifications
-    reach a super admin only when they ask for the whole club."""
-    if not caller.access.is_super_admin:
-        return visible_department_ids(session, caller)
+    """Whose notifications belong in the caller's personal bell (``scope='mine'``).
+
+    Holders of club-wide oversight permissions (including super admins) only get
+    their own departments' and teams' notifications in ``mine``; the whole club
+    reaches them when they explicitly switch to ``scope='club'``.
+    """
+    visible = visible_department_ids(session, caller)
+    if visible is not None:
+        return visible
     teams = team_queries.get_teams(session)
     return own_department_ids(caller) | {teams[team].id for team in own_teams(caller) if team in teams}
 
@@ -979,25 +1052,24 @@ def resubmit(session: Session, caller: Caller, request: EventRequests) -> Pendin
     return reach_team(session, caller, request, PipelineTeam.DESIGN, PipelineNotificationKind.REQUEST_RECEIVED)
 
 
-# While the teams are working on it.
+# While the teams are working on it (plus post-publish revisions when a task was reopened).
 WORKING_STAGES = {EventRequestStage.IN_REVIEW, EventRequestStage.RETURNED, EventRequestStage.MEDIA}
+COMPLETABLE_STAGES = WORKING_STAGES | {EventRequestStage.PUBLISHED}
 
 
 def can_complete(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam) -> bool:
-    if request.stage not in WORKING_STAGES:
+    if request.stage not in COMPLETABLE_STAGES:
         return False
     task = get_task(request, team)
     if task is None or task.status != EventRequestTaskStatus.OPEN:
         return False
-    if caller.access.is_super_admin:
-        return True
     return caller.access.can(TEAM_PERMS[team])
 
 
 def _require_open_task(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam) -> None:
     if not can_complete(session, caller, request, team):
         require_team(session, caller, team)
-        if request.stage not in WORKING_STAGES:
+        if request.stage not in COMPLETABLE_STAGES:
             raise PipelineConflict(
                 "cannot_complete", f"The request is {request.stage.value}; there is nothing to mark done"
             )
@@ -1028,8 +1100,12 @@ def save_deliverable(
 
 
 def can_generate_meet(session: Session, caller: Caller, request: EventRequests) -> bool:
-    """Logistics can have a Meet link made while it is confirming, when the organizer account is set up."""
-    return config.meet_enabled and can_complete(session, caller, request, PipelineTeam.LOGISTICS)
+    """Logistics can have a Meet link made while confirming, or an editor holding ``pipeline.edit_confirmation``."""
+    if not config.meet_enabled or request.stage == EventRequestStage.CANCELLED:
+        return False
+    if can_complete(session, caller, request, PipelineTeam.LOGISTICS):
+        return True
+    return caller.access.can(Perm.PIPELINE_EDIT_CONFIRMATION) and request.stage != EventRequestStage.DRAFT
 
 
 def meet_schedule(request: EventRequests, task: EventRequestTasks) -> google_meet.Schedule:
@@ -1048,11 +1124,13 @@ def meet_schedule(request: EventRequests, task: EventRequestTasks) -> google_mee
 
 
 def check_meet_generation(session: Session, caller: Caller, request: EventRequests) -> google_meet.Schedule:
-    """Refuse before anything is created on the calendar: Logistics, an open part, a schedule to put it on."""
+    """Refuse before anything is created on the calendar: Logistics or ``pipeline.edit_confirmation``."""
     if not config.meet_enabled:
         raise PipelineConflict("meet_not_configured", "Generating Meet links is not set up on this server", 422)
-    _require_open_task(session, caller, request, PipelineTeam.LOGISTICS)
-    return meet_schedule(request, get_task(request, PipelineTeam.LOGISTICS))  # type: ignore[arg-type]
+    if not can_generate_meet(session, caller, request):
+        _require_open_task(session, caller, request, PipelineTeam.LOGISTICS)
+    task = ensure_task(session, request, PipelineTeam.LOGISTICS)
+    return meet_schedule(request, task)
 
 
 def meet_title(request: EventRequests, task: EventRequestTasks | None) -> tuple[str, str | None]:
@@ -1063,8 +1141,13 @@ def meet_title(request: EventRequests, task: EventRequestTasks | None) -> tuple[
     return title, description
 
 
-def set_meet_link(session: Session, caller: Caller, request: EventRequests, meeting: google_meet.Meeting) -> str:
-    """Keep the generated link on the confirmation. Returns the calendar event the link replaced, if any."""
+def set_meet_link(
+    session: Session, caller: Caller, request: EventRequests, meeting: google_meet.Meeting
+) -> tuple[str, bool]:
+    """Keep the generated link on the confirmation and sync the event.
+
+    Returns ``(replaced_meet_event_id, push_kicked)``.
+    """
     check_meet_generation(session, caller, request)
     task = get_task(request, PipelineTeam.LOGISTICS)
     confirmation = event_deliverables.logistics_confirmation(request, task)
@@ -1077,9 +1160,15 @@ def set_meet_link(session: Session, caller: Caller, request: EventRequests, meet
     history.record(
         session, PipelineHistoryAction.CONFIRMATION_EDITED, caller.member, request, {"meet_link": meeting.meet_url}
     )
+    push_kicked = False
+    if request.stage == EventRequestStage.PUBLISHED:
+        push_kicked = pipeline_event.sync_published(session, request, caller.member, {"meeting_url"})
+        pipeline_calendar.mark(session, request)
+    elif task.status == EventRequestTaskStatus.DONE or task.reopened_at is not None:
+        _changed(session, request)
     session.flush()
-    logger.info("Request %s: Meet link %s generated by Logistics", request.id, meeting.meet_url)
-    return replaced
+    logger.info("Request %s: Meet link %s generated", request.id, meeting.meet_url)
+    return replaced, push_kicked
 
 
 def sync_meeting(request_id: str, task_deliverable: dict, title: str, description: str | None) -> None:
@@ -1107,8 +1196,8 @@ def sync_meeting(request_id: str, task_deliverable: dict, title: str, descriptio
         )
 
 
-# Design can replace the poster until the request is published.
-POSTER_STAGES = WORKING_STAGES | {EventRequestStage.READY}
+# Design can replace the poster from review onward, including after publish.
+POSTER_STAGES = WORKING_STAGES | {EventRequestStage.READY, EventRequestStage.PUBLISHED}
 
 
 def can_upload_poster(caller: Caller, request: EventRequests) -> bool:
@@ -1117,21 +1206,22 @@ def can_upload_poster(caller: Caller, request: EventRequests) -> bool:
     task = get_task(request, PipelineTeam.DESIGN)
     if task is None or task.status == EventRequestTaskStatus.BRIEF:
         return False
-    return caller.access.is_super_admin or caller.access.can(Perm.PIPELINE_DESIGN)
+    return caller.access.can(Perm.PIPELINE_DESIGN)
 
 
 def check_poster_upload(session: Session, caller: Caller, request: EventRequests) -> None:
-    """Refuse before anything is uploaded: Design, while the request is on its way to publish."""
+    """Refuse before anything is uploaded: Design, while the request is active or published."""
     if not can_upload_poster(caller, request):
         require_team(session, caller, PipelineTeam.DESIGN)
         raise PipelineConflict("cannot_upload_poster", f"The request is {request.stage.value}; its poster is final")
 
 
-def set_poster(session: Session, caller: Caller, request: EventRequests, url: str) -> None:
-    """Design's deliverable: the poster, already stored. It becomes the event's image at publish."""
+def set_poster(session: Session, caller: Caller, request: EventRequests, url: str) -> list[PendingEmail | None]:
+    """Design's deliverable: the poster, already stored. Syncs the draft or live event immediately."""
     check_poster_upload(session, caller, request)
     task = get_task(request, PipelineTeam.DESIGN)
     replaced = (task.deliverable or {}).get("poster_url")  # type: ignore[union-attr]
+    was_done_or_live = task.status == EventRequestTaskStatus.DONE or request.stage == EventRequestStage.PUBLISHED  # type: ignore[union-attr]
     history.record(
         session,
         PipelineHistoryAction.POSTER_UPLOADED,
@@ -1141,10 +1231,34 @@ def set_poster(session: Session, caller: Caller, request: EventRequests, url: st
     )
     task.deliverable = {"poster_url": url}  # type: ignore[union-attr]
     task.deliverable_version = event_deliverables.DELIVERABLE_VERSION  # type: ignore[union-attr]
+    if request.stage == EventRequestStage.PUBLISHED:
+        pipeline_event.sync_poster_to_published(session, request, caller.member, url)
+    emails: list[PendingEmail | None] = []
+    if replaced and was_done_or_live:
+        payload = {"changes": [{"field": "poster", "from": "old", "to": "updated"}]}
+        notifications.notify(session, request.department_id, request, PipelineNotificationKind.REQUEST_AMENDED, payload)
+        emails.append(
+            notifications.department_email(
+                session, request.department_id, request, PipelineNotificationKind.REQUEST_AMENDED, caller.member
+            )
+        )
+        media_task = get_task(request, PipelineTeam.MEDIA)
+        if media_task is not None and media_task.status != EventRequestTaskStatus.BRIEF:
+            media_dept = team_queries.get_teams(session).get(PipelineTeam.MEDIA)
+            if media_dept is not None:
+                notifications.notify(
+                    session, media_dept.id, request, PipelineNotificationKind.REQUEST_AMENDED, {"team": "media"}
+                )
+                emails.append(
+                    notifications.department_email(
+                        session, media_dept.id, request, PipelineNotificationKind.REQUEST_AMENDED, caller.member
+                    )
+                )
     notion.mark(session, request)
     _changed(session, request)
     session.flush()
     logger.info("Request %s: Design uploaded the poster %s", request.id, url)
+    return emails
 
 
 def _apply_confirmation(
@@ -1219,6 +1333,8 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
     task.status = EventRequestTaskStatus.DONE  # type: ignore[union-attr]
     task.done_at = now  # type: ignore[union-attr]
     task.done_by = caller.member.id  # type: ignore[union-attr]
+    task.reopened_at = None  # type: ignore[union-attr]
+    task.last_change = None  # type: ignore[union-attr]
     done: dict = {"team": team.value}
     if team == PipelineTeam.LOGISTICS:
         # The history keeps what Logistics changed from the request, and why, next to its finishing.
@@ -1233,24 +1349,33 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
         session, request.department_id, request, PipelineNotificationKind.TASK_DONE, {"team": team.value}
     )
 
-    if team == PipelineTeam.DESIGN:
-        media = ensure_task(session, request, PipelineTeam.MEDIA)
-        media.status = EventRequestTaskStatus.OPEN
-        media.opened_at = now
-        if request.stage == EventRequestStage.IN_REVIEW:
-            request.stage = EventRequestStage.MEDIA
-        emails.append(reach_team(session, caller, request, PipelineTeam.MEDIA, PipelineNotificationKind.MEDIA_RECEIVED))
+    if request.stage == EventRequestStage.PUBLISHED:
+        # Post-publish revision finished: sync updated Logistics confirmation/Design poster to the live event.
+        if team == PipelineTeam.LOGISTICS:
+            pipeline_event.sync_published(session, request, caller.member, set(pipeline_event.CONFIRMATION_PARTS))
+    else:
+        if team == PipelineTeam.DESIGN:
+            media = ensure_task(session, request, PipelineTeam.MEDIA)
+            if media.status == EventRequestTaskStatus.BRIEF:
+                media.status = EventRequestTaskStatus.OPEN
+                media.opened_at = now
+                emails.append(
+                    reach_team(session, caller, request, PipelineTeam.MEDIA, PipelineNotificationKind.MEDIA_RECEIVED)
+                )
+            if request.stage == EventRequestStage.IN_REVIEW:
+                request.stage = EventRequestStage.MEDIA
 
-    if all(
-        (t := get_task(request, team_)) is not None and t.status == EventRequestTaskStatus.DONE for team_ in ALL_TEAMS
-    ):
-        request.stage = EventRequestStage.READY
-        notifications.notify(session, request.department_id, request, PipelineNotificationKind.READY_TO_PUBLISH)
-        emails.append(
-            notifications.department_email(
-                session, request.department_id, request, PipelineNotificationKind.READY_TO_PUBLISH, caller.member
+        if all(
+            (t := get_task(request, team_)) is not None and t.status == EventRequestTaskStatus.DONE
+            for team_ in ALL_TEAMS
+        ):
+            request.stage = EventRequestStage.READY
+            notifications.notify(session, request.department_id, request, PipelineNotificationKind.READY_TO_PUBLISH)
+            emails.append(
+                notifications.department_email(
+                    session, request.department_id, request, PipelineNotificationKind.READY_TO_PUBLISH, caller.member
+                )
             )
-        )
     notion.mark(session, request)
     _changed(session, request)
     session.flush()
@@ -1259,7 +1384,7 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
 
 
 def inbox(session: Session, caller: Caller, team: PipelineTeam | None) -> list[tuple[EventRequests, EventRequestTasks]]:
-    """Open tasks for the teams the caller can act for (every team for a super admin)."""
+    """Open tasks for the teams the caller can act for (including post-publish revisions)."""
     teams = [t for t in ALL_TEAMS if (team is None or t == team) and caller.access.can(TEAM_PERMS[t])]
     if not teams:
         return []
@@ -1269,7 +1394,7 @@ def inbox(session: Session, caller: Caller, team: PipelineTeam | None) -> list[t
         .where(
             EventRequestTasks.team.in_(teams),
             EventRequestTasks.status.in_([EventRequestTaskStatus.OPEN, EventRequestTaskStatus.RETURNED]),
-            EventRequests.stage.not_in([EventRequestStage.CANCELLED, EventRequestStage.PUBLISHED]),
+            EventRequests.stage != EventRequestStage.CANCELLED,
         )
         .options(selectinload(EventRequests.department), selectinload(EventRequests.tasks))
         .order_by(EventRequestTasks.opened_at)
@@ -1281,16 +1406,13 @@ def inbox(session: Session, caller: Caller, team: PipelineTeam | None) -> list[t
 
 
 def can_edit_event(caller: Caller, request: EventRequests) -> bool:
-    """The requesting department (and a super admin) sets its event's own settings, from submit until publish.
-
-    Settings are no team's job, so saving them never reopens or resets anyone's part.
-    """
-    return can_request_for(caller, request.department_id) and pipeline_event.holds(request)
+    """Anyone holding ``pipeline.edit_event_settings`` for the department sets the draft event's settings."""
+    return caller.access.can(Perm.PIPELINE_EDIT_EVENT_SETTINGS, request.department_id) and pipeline_event.holds(request)
 
 
 def save_event_settings(session: Session, caller: Caller, request: EventRequests, changes: dict) -> None:
     """Set the draft event's level and who sees its meeting link."""
-    require_request_for(caller, request.department_id)
+    caller.access.require(Perm.PIPELINE_EDIT_EVENT_SETTINGS, request.department_id)
     if not can_edit_event(caller, request):
         if request.event_id is None:
             raise PipelineConflict("no_event_yet", "The event is made when the request is submitted")
@@ -1303,10 +1425,19 @@ def save_event_settings(session: Session, caller: Caller, request: EventRequests
 
 # --------------------------------------------------------------------------- publish
 
+EARLY_PUBLISH_STAGES = {EventRequestStage.IN_REVIEW, EventRequestStage.RETURNED, EventRequestStage.MEDIA}
+
+
+def can_publish_early(caller: Caller, request: EventRequests) -> bool:
+    """Holders of ``pipeline.publish_early`` can publish before all three teams finish."""
+    return caller.access.can(Perm.PIPELINE_PUBLISH_EARLY) and request.stage in EARLY_PUBLISH_STAGES
+
 
 def can_publish(caller: Caller, request: EventRequests) -> bool:
-    """Only once every team has finished, for a super admin too: the event is what the teams handed over."""
-    return can_request_for(caller, request.department_id) and request.stage == EventRequestStage.READY
+    """Ready requests for the requesting department, or earlier for holders of ``pipeline.publish_early``."""
+    if can_request_for(caller, request.department_id) and request.stage == EventRequestStage.READY:
+        return True
+    return can_publish_early(caller, request)
 
 
 def publish(session: Session, caller: Caller, request: EventRequests, open_registration: bool = True) -> int:
@@ -1323,6 +1454,9 @@ def publish(session: Session, caller: Caller, request: EventRequests, open_regis
     Returns the event id.
     """
     if not can_publish(caller, request):
+        if request.stage in EARLY_PUBLISH_STAGES and not caller.access.can(Perm.PIPELINE_PUBLISH_EARLY):
+            require_request_for(caller, request.department_id)
+            raise PipelineConflict("not_ready", "Only a request every team has finished can be published")
         require_request_for(caller, request.department_id)
         raise PipelineConflict("not_ready", "Only a request every team has finished can be published")
     if request.start_date is None:
@@ -1330,6 +1464,7 @@ def publish(session: Session, caller: Caller, request: EventRequests, open_regis
     if request.department_action_id is None or request.member_action_id is None:
         raise PipelineConflict("no_points_tier", "Pick the points tier in the request's details first")
     check_points_tier(session, request.department_action_id, request.member_action_id)
+    early = request.stage != EventRequestStage.READY
     event = pipeline_event.publish(session, caller.member, request, open_registration)
     penalty = get_penalty(session, request)
     if penalty is not None and penalty.applied_bonus_grant_id is None and penalty.points > 0:
@@ -1362,9 +1497,14 @@ def publish(session: Session, caller: Caller, request: EventRequests, open_regis
     request.stage = EventRequestStage.PUBLISHED
     request.published_at = clock.now()
     request.published_by = caller.member.id
-    history.record(session, PipelineHistoryAction.PUBLISHED, caller.member, request, {"event_id": event.id})
+    publish_details: dict = {"event_id": event.id}
+    if early:
+        publish_details["early"] = True
+    history.record(session, PipelineHistoryAction.PUBLISHED, caller.member, request, publish_details)
     notion.mark(session, request)
     _changed(session, request)
     session.flush()
-    logger.info("Request %s published as event %s by member %s", request.id, event.id, caller.member.id)
+    logger.info(
+        "Request %s published as event %s by member %s (early=%s)", request.id, event.id, caller.member.id, early
+    )
     return event.id

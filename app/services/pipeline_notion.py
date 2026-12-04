@@ -639,6 +639,20 @@ def history_line(row: PipelineHistory) -> str | None:
         what = "عدّل طلب التصميم بعد الإرسال · edited the Design brief after submit"
     elif action == PipelineHistoryAction.EVENT_DELETED:
         what = "حُذفت الفعالية المنشورة · the published event was deleted"
+    elif action == PipelineHistoryAction.AMENDED:
+        reason = d.get("reason")
+        what = (
+            f"عدّل بيانات الفعالية · amended the event ({reason})"
+            if reason
+            else "عدّل بيانات الفعالية · amended the event"
+        )
+    elif action == PipelineHistoryAction.TASK_REOPENED:
+        team = d.get("team", "")
+        reason = d.get("reason")
+        base = f"أعاد فتح مهمة {TEAMS.get(team, team)} · reopened {team}"
+        what = f"{base} ({reason})" if reason else base
+    elif action == PipelineHistoryAction.EVENT_SYNCED_BACK:
+        what = "عدّل الفعالية من صفحة الفعاليات · updated from Events and synced back"
     else:
         return None
     return f"{_when(row.at)} · {who} · {what}"

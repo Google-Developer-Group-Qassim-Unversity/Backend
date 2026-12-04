@@ -155,16 +155,21 @@ def test_another_department_cannot_publish(pipeline, world):
     assert publish(pipeline, world).status_code == 403
 
 
-def test_a_super_admin_cannot_publish_before_every_team_is_done(pipeline, world):
-    pipeline.sign_in(world["admin"], super_admin=True)
+def test_a_department_cannot_publish_before_every_team_is_done(pipeline, world):
     url = f"/pipeline/requests/{world['request_id']}"
     for team in ("design", "logistics"):
+        pipeline.sign_in(world["leader"])
         assert publish_is_refused(pipeline, world)
+        assert pipeline.client.get(url).json()["actions"]["can_publish"] is False
+        pipeline.sign_in(world["admin"], super_admin=True)
         assert finish(pipeline, world["request_id"], team).status_code == 200
+    pipeline.sign_in(world["leader"])
     assert publish_is_refused(pipeline, world)
     assert pipeline.client.get(url).json()["actions"]["can_publish"] is False
 
+    pipeline.sign_in(world["admin"], super_admin=True)
     assert finish(pipeline, world["request_id"], "media").status_code == 200
+    pipeline.sign_in(world["leader"])
     assert pipeline.client.get(url).json()["actions"]["can_publish"] is True
     assert publish(pipeline, world).status_code == 200
     assert publish(pipeline, world).status_code == 409
