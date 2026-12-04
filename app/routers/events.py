@@ -60,6 +60,7 @@ from app.DB import event_pipeline as pipeline_queries
 from app.DB.schema import (
     Events,
     EventHistoryAction,
+    EventRequestStage,
     EventsLocationType,
     EventsMeetingUrlVisibility,
     EventsStatus,
@@ -69,13 +70,22 @@ from app.DB.schema import (
     Members,
     PipelineHistoryAction,
 )
-from app.services import event_history, event_lifecycle, pipeline_calendar, pipeline_history
+from app.services import (
+    event_history,
+    event_lifecycle,
+    event_pipeline,
+    pipeline_amendment,
+    pipeline_calendar,
+    pipeline_history,
+    pipeline_notifications,
+    pipeline_notion,
+)
 from app.services.push import cases as push_cases
 from app.services.push import delivery as push_delivery
 
 from app.routers.responses import DetailResponse
 from app.services.permissions.catalogue import Perm
-from app.services.permissions.dependencies import CurrentAccess
+from app.services.permissions.dependencies import CurrentAccess, CurrentCaller
 from app.services.permissions.guards import Require, SuperAdmin
 from app.services import event_deletion
 from app.services import pipeline_event
@@ -197,8 +207,14 @@ def get_event_by_id(event_id: int, session: DB, member: MemberOrGuest, access: C
     ):
         is_accepted = submission_queries.is_member_accepted_for_event(session, event.id, member.id)
     model = _serialize_event_with_meeting_policy(event, is_staff=is_staff, is_accepted=is_accepted)
-    holder = pipeline_event.held_by(session, event.id) if is_staff else None
-    return model.model_copy(update={"in_pipeline_request_id": holder.id}) if holder else model
+    if is_staff:
+        linked = pipeline_queries.get_request_for_event(session, event.id)
+        if linked is not None:
+            updates: dict[str, str] = {"pipeline_request_id": linked.id}
+            if pipeline_event.holds(linked):
+                updates["in_pipeline_request_id"] = linked.id
+            return model.model_copy(update=updates)
+    return model
 
 
 @router.get("/{event_id:int}/form", status_code=status.HTTP_200_OK, response_model=Form_model)
@@ -372,30 +388,66 @@ def create_event(event_data: createEvent_model, session: DB, member: CurrentMemb
     dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
 )
 def update_event(
-    event_id: int, event_data: UpdateEventModel, session: DB, member: CurrentMember, background_tasks: BackgroundTasks
+    event_id: int, event_data: UpdateEventModel, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks
 ):
+    member = caller.member
     # A pipeline draft is changed, published and dropped from its request, not from here.
     pipeline_event.refuse_if_held(session, event_id)
     try:
         logger.info(f"Updating Event [{event_id}]")
-        # Serialize edits, including the first adjustment when no row exists yet.
-        existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
-        before = event_history.snapshot(existing) if existing else {}
-        push_before = push_cases.event_state(existing) if existing else {}
-        points_before: dict = {}
-        attendance_log = log_queries.get_attendable_logs(session, event_id)
-        attendance_before = log_queries.get_log_points(session, attendance_log.id) if attendance_log else None
-
-        # 1. Validate event exists and update event fields
+        # 1. Validate event dates early before locking
         if event_data.event.end_datetime < event_data.event.start_datetime:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="End datetime must be after start datetime. For overnight events, the end date should be the next day.",
             )
-        if event_data.legacy_status is not None and existing is not None:
-            # An old app build sent the old status back: keep the event's own.
-            event_data.event.status = existing.status.value
-        updated_event = events_queries.update_event(session, event_id, event_data.event)
+
+        linked_request = pipeline_queries.get_request_for_event(session, event_id)
+        is_linked_published = linked_request is not None and linked_request.stage == EventRequestStage.PUBLISHED
+        new_start_date = event_data.event.start_datetime.date()
+        new_end_date = event_data.event.end_datetime.date()
+        dates_moving = is_linked_published and (
+            linked_request.start_date != new_start_date or linked_request.end_date != new_end_date
+        )
+
+        # Preserve Meet link on hybrid pipeline events when staying on the same dates (editing title/venue/etc.).
+        # Moving dates via the plain /events form (which has no per-day mode picker) resets it to plain on-site.
+        keep_meeting_url = bool(
+            is_linked_published
+            and not dates_moving
+            and event_data.event.location_type == EventsLocationType.ON_SITE
+            and "online" in (linked_request.day_modes or {}).values()
+        )
+
+        # Acquire booking lock and validate calendar availability when moving dates of a linked event.
+        if dates_moving:
+            with event_pipeline.booking_lock(session):
+                event_pipeline._check_bookable(session, caller, new_start_date, new_end_date, linked_request.id)
+                existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
+                before = event_history.snapshot(existing) if existing else {}
+                push_before = push_cases.event_state(existing) if existing else {}
+                points_before: dict = {}
+                attendance_log = log_queries.get_attendable_logs(session, event_id)
+                attendance_before = log_queries.get_log_points(session, attendance_log.id) if attendance_log else None
+                if event_data.legacy_status is not None and existing is not None:
+                    event_data.event.status = existing.status.value
+                updated_event = events_queries.update_event(
+                    session, event_id, event_data.event, keep_meeting_url=keep_meeting_url
+                )
+        else:
+            # Serialize edits, including the first adjustment when no row exists yet.
+            existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
+            before = event_history.snapshot(existing) if existing else {}
+            push_before = push_cases.event_state(existing) if existing else {}
+            points_before = {}
+            attendance_log = log_queries.get_attendable_logs(session, event_id)
+            attendance_before = log_queries.get_log_points(session, attendance_log.id) if attendance_log else None
+            if event_data.legacy_status is not None and existing is not None:
+                # An old app build sent the old status back: keep the event's own.
+                event_data.event.status = existing.status.value
+            updated_event = events_queries.update_event(
+                session, event_id, event_data.event, keep_meeting_url=keep_meeting_url
+            )
         assert updated_event != -1, f"Event with id [{event_id}] hit an IntegrityError while updating."
 
         if updated_event is None:
@@ -514,9 +566,21 @@ def update_event(
             else None
         )
         pushed = push_cases.event_changed(session, updated_event, push_before, recorded.id if recorded else None)
+        synced = pipeline_amendment.sync_from_event_edit(
+            session,
+            member,
+            updated_event,
+            department_action_id=department_action.action_id,
+            member_action_id=member_action.action_id,
+        )
         calendar_request = pipeline_calendar.mark_event(session, event_id)
         session.commit()
         pipeline_calendar.sync_after_commit(background_tasks, calendar_request)
+        if synced is not None:
+            pipeline_notifications.send_after_commit(session, background_tasks, synced.emails)
+            pipeline_notion.sync_after_commit(background_tasks, synced.request)
+            if synced.meet_sync is not None:
+                background_tasks.add_task(event_pipeline.sync_meeting, *synced.meet_sync)
         if event_data.attendance_points is not None or "semester_id" in changed:
             refresh_attendance_points_cache()
         if pushed:
@@ -686,7 +750,15 @@ def update_event_status(
             {"registration_status": [old_reg_status.value, form.registration_status.value]},
         )
     pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
+    cancelled_request = (
+        pipeline_amendment.sync_from_event_cancelled(session, member, event)
+        if event.status == EventsStatus.CANCELLED and old_status != EventsStatus.CANCELLED
+        else None
+    )
     session.commit()
+    if cancelled_request is not None:
+        pipeline_notion.sync_after_commit(background_tasks, cancelled_request)
+        pipeline_calendar.sync_after_commit(background_tasks, cancelled_request.id)
     if pushed:
         background_tasks.add_task(push_delivery.kick)
     session.refresh(event)
@@ -799,9 +871,15 @@ def update_event_meeting_url(
     if history_diff:
         recorded = event_history.record(session, event, EventHistoryAction.MEETING_URL_CHANGED, member, history_diff)
     pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
+    synced = pipeline_amendment.sync_from_event_edit(session, member, event)
     calendar_request = pipeline_calendar.mark_event(session, event_id)
     session.commit()
     pipeline_calendar.sync_after_commit(background_tasks, calendar_request)
+    if synced is not None:
+        pipeline_notifications.send_after_commit(session, background_tasks, synced.emails)
+        pipeline_notion.sync_after_commit(background_tasks, synced.request)
+        if synced.meet_sync is not None:
+            background_tasks.add_task(event_pipeline.sync_meeting, *synced.meet_sync)
     if pushed:
         background_tasks.add_task(push_delivery.kick)
     session.refresh(event)

@@ -1,7 +1,15 @@
 # Malleable events pipeline
 
-Status: design note for review, built on `feat/gdg-56-pipeline-event-bridge` (Backend PR #59, Admin PR #42).
+Status: decided and built as **Direction A** on `docs/malleable-pipeline-design` (stacked on `feat/gdg-56-pipeline-event-bridge` in Backend and Admin).
 Mocks: `~/code/projects/gdg-q/mocks/malleable-pipeline/index.html`.
+
+## Decisions settled by Albrrak773
+
+1. **Direction A** wins, with the UI critic's fixes folded in (localized course-of-bricks booking calendar with overlap resolution, per-day online/on-site rows, reopened diffs inside `DoorPanel` with one action per `Door`, 5-column mobile station rail, 44px targets, Najdi Arabic copy).
+2. **The draft event stays at submit** (GDG-56 decision 1 kept).
+3. **Permissions:** `pipeline.edit_event_settings` (`dept`) is seeded in the migration to every department holding `pipeline.request` today (including `shared_permissions` when `pipeline.request` is shared). Every other new key starts super-admin-only.
+4. **Published events are editable from both `/pipeline/requests/{id}` (with team reopen in the same sheet) and `/events/{id}`.** Both flow through one canonical write path so the request, live event, booking calendar, Google Calendar, Notion, Meet, and teams stay in sync.
+5. **Early publish is wired up** via `pipeline.publish_early` (`club`, super-admin-only by default), keeping the existing `publish-panel.tsx` copy.
 
 ## Goal
 

@@ -271,15 +271,19 @@ def test_a_super_admin_can_book_a_banned_day(pipeline, world):
     assert book(pipeline, world["ai"]).status_code == 201
 
 
-@pytest.mark.parametrize(
-    ("start", "end", "code"),
-    [("2026-07-16", "2026-07-17", "day_locked"), ("2026-07-20", "2026-07-26", "range_too_long")],
-)
-def test_the_lockout_and_the_length_bind_a_super_admin_too(pipeline, world, start, end, code):
+def test_the_length_binds_a_super_admin_and_lockout_binds_without_override(pipeline, world):
+    # A leader without pipeline.override_lockout is still blocked by the lockout window.
+    pipeline.sign_in(world["ai_leader"])
+    locked = book(pipeline, world["ai"], "2026-07-16", "2026-07-17")
+    assert locked.status_code in (409, 422)
+    assert locked.json()["code"] == "day_locked"
+
+    # A super admin holds pipeline.override_lockout, so lockout passes while the 4-day cap still binds.
     pipeline.sign_in(pipeline.person("Admin"), super_admin=True)
-    response = book(pipeline, world["ai"], start, end)
-    assert response.status_code in (409, 422)
-    assert response.json()["code"] == code
+    too_long = book(pipeline, world["ai"], "2026-07-20", "2026-07-26")
+    assert too_long.status_code in (409, 422)
+    assert too_long.json()["code"] == "range_too_long"
+    assert book(pipeline, world["ai"], "2026-07-16", "2026-07-17").status_code == 201
 
 
 def test_a_super_admin_keeps_one_live_hold_per_department(pipeline, world):

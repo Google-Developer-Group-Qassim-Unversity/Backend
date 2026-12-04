@@ -52,6 +52,7 @@ from app.routers.models import Events_model, createEvent_model
 from app.semesters import semester_for_event
 from app.services import event_deliverables, event_history, event_lifecycle
 from app.services.events import create_full_event
+from app.services.push import cases as push_cases
 
 logger = logging.getLogger(__name__)
 
@@ -73,12 +74,18 @@ def _task(request: EventRequests, team: PipelineTeam):
 
 
 def confirmed_event(request: EventRequests) -> event_deliverables.LogisticsDeliverableV1:
-    """When, where and what: as the department asked, or as Logistics confirmed once it is done.
+    """When, where and what: as the department asked, or as Logistics confirmed (or an amendment set).
 
-    Logistics' saved but unconfirmed draft never reaches the event.
+    Logistics' saved but unconfirmed first draft never reaches the event; once
+    confirmed (or amended after confirmation), the saved confirmation wins even
+    while Logistics is reopened to re-verify it.
     """
     task = _task(request, PipelineTeam.LOGISTICS)
-    if task is not None and task.status == EventRequestTaskStatus.DONE and task.deliverable is not None:
+    if (
+        task is not None
+        and task.deliverable is not None
+        and (task.status == EventRequestTaskStatus.DONE or task.reopened_at is not None)
+    ):
         return event_deliverables.LogisticsDeliverableV1.model_validate(task.deliverable)
     return event_deliverables.logistics_prefill(request, task.brief if task else None)
 
@@ -172,6 +179,37 @@ def ensure(session: Session, request: EventRequests, actor: Members | None) -> E
     return event
 
 
+def _apply_projected_fields(session: Session, event: Events, data: createEvent_model) -> None:
+    from sqlalchemy import update
+
+    from app.DB.schema import Bonuses
+
+    fields = data.event
+    bonus_updates: dict[str, object] = {}
+    if fields.end_datetime.date() != event.end_datetime.date():
+        new_sem_id = semester_for_event(session, fields.end_datetime, None).id
+        if new_sem_id != event.semester_id:
+            event.semester_id = new_sem_id
+            bonus_updates["semester_id"] = new_sem_id
+    if fields.name != event.name:
+        bonus_updates["title"] = fields.name
+    if fields.start_datetime != event.start_datetime:
+        bonus_updates["given_at"] = fields.start_datetime
+    if bonus_updates:
+        session.execute(update(Bonuses).where(Bonuses.event_id == event.id).values(**bonus_updates))
+    event.name = fields.name
+    event.description = fields.description
+    event.location_type = EventsLocationType(fields.location_type)
+    event.location = fields.location
+    event.start_datetime = fields.start_datetime
+    event.end_datetime = fields.end_datetime
+    event.image_url = fields.image_url
+    event.meeting_url = fields.meeting_url
+    event.is_official = fields.is_official
+    _sync_points(session, event, data)
+    _sync_form(session, event, FormType(data.form_type))
+
+
 def sync(session: Session, request: EventRequests) -> None:
     """Copy what the pipeline owns onto the request's draft event. Does nothing once it is published."""
     if not holds(request):
@@ -186,20 +224,46 @@ def sync(session: Session, request: EventRequests) -> None:
         event.is_official = int(bool(request.is_official))
         session.flush()
         return
-    fields = data.event
-    if fields.end_datetime.date() != event.end_datetime.date():
-        event.semester_id = semester_for_event(session, fields.end_datetime, None).id
-    event.name = fields.name
-    event.description = fields.description
-    event.location_type = EventsLocationType(fields.location_type)
-    event.location = fields.location
-    event.start_datetime = fields.start_datetime
-    event.end_datetime = fields.end_datetime
-    event.image_url = fields.image_url
-    event.meeting_url = fields.meeting_url
-    event.is_official = fields.is_official
-    _sync_points(session, event, data)
-    _sync_form(session, event, FormType(data.form_type))
+    _apply_projected_fields(session, event, data)
+    session.flush()
+
+
+def sync_published(session: Session, request: EventRequests, actor: Members | None) -> bool:
+    """Sync an amended published request onto its live event without unpublishing it.
+
+    Records ``EventHistoryAction.EDITED`` and queues registrant push notifications
+    when watched fields changed. Returns True when push delivery should be kicked.
+    """
+    if request.stage != EventRequestStage.PUBLISHED or request.event_id is None:
+        return False
+    event = session.scalar(select(Events).where(Events.id == request.event_id).with_for_update())
+    if event is None or not can_build(request):
+        return False
+    watched_fields = (*event_history.EDITED_FIELDS, "meeting_url")
+    before = event_history.snapshot(event, fields=watched_fields)
+    push_before = push_cases.event_state(event)
+    data = event_for(request, status=event.status.value)
+    _apply_projected_fields(session, event, data)
+    session.flush()
+    changed = event_history.changes(before, event_history.snapshot(event, fields=watched_fields))
+    recorded = event_history.record(session, event, EventHistoryAction.EDITED, actor, changed) if changed else None
+    pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
+    session.flush()
+    return pushed > 0
+
+
+def sync_poster_to_published(session: Session, request: EventRequests, actor: Members | None, url: str) -> None:
+    """Update a published event's poster immediately when Design replaces it after publish."""
+    if request.stage != EventRequestStage.PUBLISHED or request.event_id is None:
+        return
+    event = session.scalar(select(Events).where(Events.id == request.event_id).with_for_update())
+    if event is None:
+        return
+    old = event.image_url
+    if old == url:
+        return
+    event.image_url = url
+    event_history.record(session, event, EventHistoryAction.EDITED, actor, {"image_url": [old, url]})
     session.flush()
 
 

@@ -131,11 +131,22 @@ _COPY = {
         "حجز مشرف عام تواريخ فعاليتكم لفعالية أخرى",
         "A super admin booked your event's dates for another event",
     ),
+    PipelineNotificationKind.REQUEST_AMENDED: (
+        "تحدّثت بيانات فعالية · An event request was updated",
+        "تعدّلت بيانات هذه الفعالية بعد إرسالها",
+        "This event's details were updated while in the pipeline",
+    ),
+    PipelineNotificationKind.TASK_REOPENED: (
+        "أُعيد فتح مهمتكم لفعالية · Your task was reopened",
+        "تعدّلت بيانات الفعالية وأُعيد فتح مهمتكم للمراجعة",
+        "This event changed and your team's task was reopened for review",
+    ),
 }
 
 
-# What Logistics can confirm differently (app/services/event_deliverables.CONFIRMED_FIELDS), Arabic then English.
+# What Logistics can confirm differently or an amendment can change, Arabic then English.
 _FIELD_LABELS = {
+    "title": ("اسم الفعالية", "Title"),
     "start_date": ("اليوم الأول", "First day"),
     "end_date": ("اليوم الأخير", "Last day"),
     "day_modes": ("نوع كل يوم", "Each day's mode"),
@@ -143,8 +154,15 @@ _FIELD_LABELS = {
     "daily_end_time": ("وقت النهاية", "End time"),
     "venue": ("المكان", "Venue"),
     "room": ("القاعة", "Room"),
+    "meet_link": ("رابط اللقاء", "Meeting link"),
     "event_type": ("نوع الفعالية", "Event type"),
     "description": ("الوصف", "Description"),
+    "presenter_name": ("المقدّم", "Presenter"),
+    "registration": ("التسجيل", "Registration"),
+    "audience": ("الجمهور", "Audience"),
+    "is_official": ("فعالية رسمية", "Official event"),
+    "points_tier": ("فئة النقاط", "Points tier"),
+    "partners": ("الأقسام المشاركة", "Partner departments"),
 }
 _MODE_LABELS = {"on_site": ("حضوري", "On site"), "online": ("عن بُعد", "Online")}
 
