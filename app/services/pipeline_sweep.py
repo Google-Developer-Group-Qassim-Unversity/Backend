@@ -34,6 +34,7 @@ from app.DB.schema import (
     PipelineNotificationKind,
 )
 from app.services import event_pipeline
+from app.services import pipeline_event
 from app.services import event_pipeline_clock as clock
 from app.services import pipeline_calendar
 from app.services import pipeline_history as history
@@ -56,6 +57,8 @@ LOCK_NAME = "sweep"
 class SweepResult:
     expired_holds: int = 0
     penalties_grown: int = 0
+    # Submitted requests that had no draft event yet (from before events were made at submit).
+    draft_events_made: int = 0
     emails: list[PendingEmail] = field(default_factory=list)
     # Requests whose Notion card still has to be written; pushed after the commit.
     notion_requests: list[str] = field(default_factory=list)
@@ -76,6 +79,7 @@ class SweepResult:
         return {
             "expired_holds": self.expired_holds,
             "penalties_grown": self.penalties_grown,
+            "draft_events_made": self.draft_events_made,
             "notion_synced": self.notion_synced,
             "calendar_synced": self.calendar_synced,
             "push_reminders": self.push_reminders,
@@ -147,6 +151,11 @@ def grow_penalties(session: Session, now: datetime, result: SweepResult) -> None
             result.penalties_grown += 1
 
 
+def make_draft_events(session: Session, now: datetime, result: SweepResult) -> None:
+    """Every submitted request has its draft event; requests from before that get theirs here."""
+    result.draft_events_made = pipeline_event.backfill(session)
+
+
 def collect_notion_cards(session: Session, now: datetime, result: SweepResult) -> None:
     """A Notion card whose last write failed, or that never got written: retried after the commit."""
     result.notion_requests = notion.pending_request_ids(session)
@@ -160,6 +169,7 @@ def collect_calendar_entries(session: Session, now: datetime, result: SweepResul
 RULES = [
     expire_holds,
     grow_penalties,
+    make_draft_events,
     collect_notion_cards,
     collect_calendar_entries,
     *push_triggers.SWEEP_RULES,

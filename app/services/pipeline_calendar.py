@@ -201,7 +201,9 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
     """The whole entry as Google takes it, or None when the request should not be on the calendar."""
     if request.stage == EventRequestStage.CANCELLED:
         return None
-    event = session.get(Events, request.event_id) if request.event_id else None
+    # Once published the entry follows the event; before that, the request (its draft event copies it).
+    published = request.stage == EventRequestStage.PUBLISHED
+    event = session.get(Events, request.event_id) if request.event_id and published else None
     tasks = {task.team: task for task in request.tasks}
     if event is not None:
         title = event.name
