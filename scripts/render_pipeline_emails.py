@@ -1,0 +1,147 @@
+"""Render every pipeline email kind with sample content, to review the layout.
+
+Writes one HTML file per kind plus an ``index.html`` that shows them all:
+
+    uv run python scripts/render_pipeline_emails.py --out /tmp/pipeline-emails
+
+``--send`` also sends each kind as a real email through the blast endpoint.
+It refuses to run in production; on staging and local dev the redirect in
+``app/services/email_redirect.py`` sends them to ``EMAIL_REDIRECT_FALLBACK``.
+On the VPS, against the staging release:
+
+    infisical run --env=staging --path=/admin-backend -- \\
+        uv run python scripts/render_pipeline_emails.py --out /tmp/pipeline-emails --send
+"""
+
+import argparse
+import asyncio
+import datetime
+import html
+import logging
+import sys
+from pathlib import Path
+
+script_dir = Path(__file__).resolve().parent
+sys.path.insert(0, str(script_dir.parent))
+
+from app.config import config  # noqa: E402
+from app.DB.schema import EmailProvider  # noqa: E402
+from app.DB.schema import PipelineNotificationKind as Kind  # noqa: E402
+from app.logging_config import configure_logging  # noqa: E402
+from app.services import pipeline_email  # noqa: E402
+from app.services.email_gateway import call_blast_api  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+_START = datetime.date(2026, 12, 14)
+_LINK = f"{config.ADMIN_APP_URL}/pipeline/requests/sample"
+_DATE_CHANGES = (
+    {"field": "start_date", "from": "2026-12-14", "to": "2026-12-21"},
+    {"field": "end_date", "from": "2026-12-15", "to": "2026-12-22"},
+)
+
+
+def samples() -> list[pipeline_email.Content]:
+    """One email per kind, filled the way the pipeline fills it."""
+
+    def content(kind: Kind, recipient: str, **extra) -> pipeline_email.Content:
+        base = {
+            "kind": kind,
+            "title": "ورشة Flutter للمبتدئين",
+            "requester": "الفعاليات",
+            "recipient": recipient,
+            "start": _START,
+            "end": _START + datetime.timedelta(days=1),
+            "link": _LINK,
+            "by": "سارة القحطاني",
+        }
+        return pipeline_email.Content(**(base | extra))
+
+    return [
+        content(Kind.REQUEST_RECEIVED, "التصميم"),
+        content(Kind.MEDIA_RECEIVED, "الإعلام"),
+        content(
+            Kind.RETURNED,
+            "الفعاليات",
+            note="اسم المقدّم ناقص، ونحتاج صورة له بدقة عالية عشان البوستر.\nالوصف طويل، اختصروه لسطرين.",
+        ),
+        content(Kind.READY_TO_PUBLISH, "الفعاليات"),
+        content(
+            Kind.DATES_CHANGED,
+            "الفعاليات",
+            start=datetime.date(2026, 12, 21),
+            end=datetime.date(2026, 12, 22),
+            changes=_DATE_CHANGES,
+            reason="المسرح محجوز ذاك الأسبوع.",
+        ),
+        content(
+            Kind.CONFIRMATION_CHANGED,
+            "الفعاليات",
+            changes=({"field": "room", "from": "المسرح الرئيسي", "to": "قاعة 104"},),
+            reason="المسرح تحت الصيانة.",
+        ),
+        content(Kind.CANCELLED, "التصميم"),
+        content(Kind.HOLD_EXPIRED, "الفعاليات", start=None, end=None, by=None),
+        content(Kind.OVERRIDDEN, "الفعاليات"),
+        content(Kind.REQUEST_AMENDED, "الإعلام", changes=({"field": "poster", "from": "old", "to": "updated"},)),
+        content(
+            Kind.TASK_REOPENED,
+            "اللوجستيات",
+            start=datetime.date(2026, 12, 21),
+            end=datetime.date(2026, 12, 22),
+            changes=(*_DATE_CHANGES, {"field": "room", "from": "قاعة 104", "to": "المسرح الرئيسي"}),
+            reason="المقدّم عنده سفر الأسبوع الجاي، فأجلناها أسبوع.",
+        ),
+    ]
+
+
+def write(out: Path) -> list[tuple[pipeline_email.Content, str]]:
+    out.mkdir(parents=True, exist_ok=True)
+    rendered = [(c, pipeline_email.render(c)) for c in samples()]
+    frames = []
+    for c, body in rendered:
+        (out / f"{c.kind.value}.html").write_text(body, encoding="utf-8")
+        frames.append(
+            f"<h3>{c.kind.value} · {html.escape(pipeline_email.subject(c.kind, c.title))}</h3>"
+            f'<iframe src="{c.kind.value}.html" style="width:640px;height:900px;border:1px solid #ccc"></iframe>'
+        )
+    (out / "index.html").write_text(
+        '<meta charset="utf-8"><body style="font-family:sans-serif">' + "".join(frames), encoding="utf-8"
+    )
+    logger.info("Wrote %d emails to %s", len(rendered), out)
+    return rendered
+
+
+async def send(rendered: list[tuple[pipeline_email.Content, str]]) -> None:
+    for c, body in rendered:
+        await call_blast_api(
+            ["pipeline-email-preview@example.com"],
+            f"[{config.ENV}] " + pipeline_email.subject(c.kind, c.title),
+            body,
+            EmailProvider.GOOGLE,
+            None,
+            None,
+            [],
+            on_behalf_of=None,
+        )
+        logger.info("Sent %s", c.kind.value)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Render every pipeline email kind for review.")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--send", action="store_true", help="also send each one (never in production)")
+    args = parser.parse_args()
+    configure_logging()
+
+    rendered = write(args.out)
+    if args.send:
+        if not config.redirects_email:
+            logger.error("Refusing to send: ENV=%s does not redirect email", config.ENV)
+            return 1
+        asyncio.run(send(rendered))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
