@@ -125,7 +125,7 @@ def test_confirming_other_dates_moves_the_request_and_tells_the_department(pipel
         "reason": REASON,
     }
     subjects = [b.params["subject"] for b in pipeline.outbound.to("/blasts")]
-    assert any("dates changed" in s.lower() for s in subjects)
+    assert any(s.startswith("تغيّرت تواريخ فعاليتكم") for s in subjects)
 
 
 def test_logistics_cannot_move_a_request_onto_a_taken_day(pipeline, world):
@@ -201,7 +201,9 @@ def test_the_department_hears_what_changed_and_why(pipeline, world):
             PipelineNotifications.request_id == world["request_id"], PipelineNotifications.kind == "dates_changed"
         )
     )
-    blast = next(b for b in pipeline.outbound.to("/blasts") if "details changed" in b.params["subject"].lower())
+    blast = next(
+        b for b in pipeline.outbound.to("/blasts") if b.params["subject"].startswith("تأكدت فعاليتكم بتفاصيل مختلفة")
+    )
     html = blast.text
     assert REASON in html
     assert "Start time" in html and "10:00" in html and "11:00" in html
