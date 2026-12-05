@@ -247,6 +247,7 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "PUT /events/{event_id:int}/status": "events.edit for event",
     "PUT /forms/{form_id:int}": "forms.manage for form",
     "PUT /semesters/{semester_id}": "semesters.manage",
+    "PUT /submissions/reset-email-sent/{event_id:int}": "submissions.review for event",
     "PUT /submissions/accept": "submissions.review",
     "PUT /wallet/me": "authenticated_guard",
     # Apple's PassKit web service (docs/WALLET.md); see the module docstring.
