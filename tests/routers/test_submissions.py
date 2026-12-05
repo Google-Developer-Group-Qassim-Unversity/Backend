@@ -205,3 +205,72 @@ def test_lookups_skip_a_cancelled_registration_unless_asked(clerk_client: TestCl
     assert submission_queries.get_submission_by_form_and_member(db_session, form.id, member.id) is None
     found = submission_queries.get_submission_by_form_and_member(db_session, form.id, member.id, include_cancelled=True)
     assert found is not None and found.cancelled_at is not None
+
+
+# Resetting email status is independent of the acceptance decision.
+@pytest.mark.parametrize("job_status", [None, "succeeded", "partial", "failed"])
+def test_reset_email_sent_only_changes_selected_rows(admin_client, db_session, member, seed_refs, job_status):
+    form = make_form(db_session)
+    selected = register(db_session, form, member.id, is_accepted=1)
+    untouched = register(db_session, form, seed_refs.sara.id, is_accepted=1)
+    selected.is_invited = untouched.is_invited = 1
+    if job_status is not None:
+        from app.DB.schema import EmailJobs
+
+        db_session.add(
+            EmailJobs(job_type="acceptance", status=job_status, created_by=member.id, event_id=form.event_id, total=1)
+        )
+    db_session.commit()
+    response = admin_client.put(f"/submissions/reset-email-sent/{form.event_id}", json=[selected.id, selected.id])
+    assert_2xx(response)
+    db_session.expire_all()
+    assert selected.is_accepted == 1
+    assert selected.is_invited == 0
+    assert untouched.is_invited == 1
+    eligible = submission_queries.get_accepted_not_invited_by_event(db_session, form.event_id)
+    assert [row.submission_id for row in eligible] == [selected.id]
+    assert_2xx(admin_client.put(f"/submissions/reset-email-sent/{form.event_id}", json=[selected.id]))
+
+
+def test_reset_email_sent_rejects_cross_event_batch_atomically(admin_client, db_session, member, seed_refs):
+    form = make_form(db_session)
+    other_form = make_form(db_session)
+    selected = register(db_session, form, member.id, is_accepted=1)
+    other = register(db_session, other_form, seed_refs.sara.id, is_accepted=1)
+    selected.is_invited = other.is_invited = 1
+    db_session.commit()
+    assert_bad_request(admin_client.put(f"/submissions/reset-email-sent/{form.event_id}", json=[selected.id, other.id]))
+    db_session.expire_all()
+    assert selected.is_invited == other.is_invited == 1
+
+
+@pytest.mark.parametrize("job_status", ["queued", "running"])
+def test_reset_email_sent_waits_for_active_send(admin_client, db_session, member, job_status):
+    from app.DB.schema import EmailJobs
+
+    form = make_form(db_session)
+    selected = register(db_session, form, member.id, is_accepted=1)
+    selected.is_invited = 1
+    db_session.add(
+        EmailJobs(job_type="acceptance", status=job_status, created_by=member.id, event_id=form.event_id, total=1)
+    )
+    db_session.commit()
+    assert_conflict(admin_client.put(f"/submissions/reset-email-sent/{form.event_id}", json=[selected.id]))
+    db_session.expire_all()
+    assert selected.is_invited == 1
+
+
+def test_reset_email_sent_rejects_cancelled_registration(admin_client, db_session, member):
+    form = make_form(db_session)
+    selected = register(db_session, form, member.id, is_accepted=1)
+    selected.is_invited = 1
+    selected.cancelled_at = datetime(2026, 2, 19)
+    db_session.commit()
+    assert_bad_request(admin_client.put(f"/submissions/reset-email-sent/{form.event_id}", json=[selected.id]))
+
+
+def test_reset_email_sent_requires_reviewer(clerk_client, db_session, member):
+    form = make_form(db_session)
+    selected = register(db_session, form, member.id, is_accepted=1)
+    response = clerk_client.put(f"/submissions/reset-email-sent/{form.event_id}", json=[selected.id])
+    assert response.status_code == 403
