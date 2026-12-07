@@ -70,6 +70,7 @@ def get_events(session: Session):
     statement = statement.order_by(Events.start_datetime.desc())
     events = list(session.scalars(statement).all())
     attach_published_content_links_of_all_events(session, events)
+    _attach_departments(session, events)
     _attach_forms_and_lifecycle(session, events)
     return events
 
@@ -105,6 +106,7 @@ def get_events_by_semester(session: Session, semester_id: str):
     statement = select(Events).where(Events.semester_id == semester_id).order_by(Events.start_datetime.desc())
     events = list(session.scalars(statement).all())
     attach_published_content_links_of_semester(session, events, semester_id)
+    _attach_departments(session, events)
     _attach_forms_and_lifecycle(session, events)
     return events
 
@@ -229,13 +231,14 @@ def get_events_paginated(
     return events
 
 
-def _attach_department_and_attendance(session: Session, events: list[Events]) -> list[Events]:
-    """Annotate one page's worth of events with their department and distinct
-    attendee count. Two grouped queries for the whole page - no N+1."""
-    event_ids = [event.id for event in events if event.id is not None]
+def _attach_departments(session: Session, events: list[Events]) -> list[Events]:
+    """Annotate events with their department (first department log) in one grouped query."""
+    if not events:
+        return events
+    by_id = {event.id: event for event in events if event.id is not None}
+    if not by_id:
+        return events
 
-    # Event department: the event's department log (first action is always the
-    # department action). Tie to the per-day department_logs row ids.
     dept_stmt = (
         select(
             Logs.event_id,
@@ -246,26 +249,37 @@ def _attach_department_and_attendance(session: Session, events: list[Events]) ->
         .select_from(Logs)
         .join(DepartmentsLogs, DepartmentsLogs.log_id == Logs.id)
         .join(Departments, Departments.id == DepartmentsLogs.department_id)
-        .where(Logs.event_id.in_(event_ids))
+        .where(Logs.event_id.in_(by_id))
         .group_by(Logs.event_id, Departments.id)
     )
     for row in session.execute(dept_stmt).all():
-        event = next((e for e in events if e.id == row.event_id), None)
+        event = by_id.get(row.event_id)
         if event and getattr(event, "department_id", None) is None:
             event.department_id = row.department_id
             event.department_name = row.department_name
             event.department_ar_name = row.department_ar_name
+
+    return events
+
+
+def _attach_department_and_attendance(session: Session, events: list[Events]) -> list[Events]:
+    """Annotate one page's worth of events with their department and distinct
+    attendee count. Two grouped queries for the whole page - no N+1."""
+    _attach_departments(session, events)
+    by_id = {event.id: event for event in events if event.id is not None}
+    if not by_id:
+        return events
 
     # Distinct members who attended any day of the event.
     att_stmt = (
         select(Logs.event_id, func.count(func.distinct(MembersLogs.member_id)).label("attendance_count"))
         .select_from(Logs)
         .join(MembersLogs, MembersLogs.log_id == Logs.id)
-        .where(Logs.event_id.in_(event_ids))
+        .where(Logs.event_id.in_(by_id))
         .group_by(Logs.event_id)
     )
     for row in session.execute(att_stmt).all():
-        event = next((e for e in events if e.id == row.event_id), None)
+        event = by_id.get(row.event_id)
         if event:
             event.attendance_count = row.attendance_count
 

@@ -335,3 +335,33 @@ def test_end_time_before_start_keeps_the_one_day(pipeline, world):
         select(DepartmentsLogs).join(Logs, Logs.id == DepartmentsLogs.log_id).where(Logs.event_id == event.id)
     ).all()
     assert len(department_logs) == 1
+
+
+def test_events_list_exposes_department_and_staff_pipeline_link(pipeline, world):
+    submit(pipeline, world["request_id"])
+    event = event_of(pipeline, world)
+    assert event is not None
+
+    # Staff sees department info and that the draft is held by its pipeline request.
+    as_admin(pipeline, world)
+    listed = next(e for e in pipeline.client.get("/events/").json() if e["id"] == event.id)
+    assert listed["department_id"] == world["ai"].id
+    assert listed["department_name"] == "AI"
+    assert listed["pipeline_request_id"] == world["request_id"]
+    assert listed["in_pipeline_request_id"] == world["request_id"]
+
+    # After publish, pipeline_request_id stays but in_pipeline_request_id clears.
+    finish_all(pipeline, world)
+    assert pipeline.client.post(f"{world['url']}/publish").status_code == 200
+    as_admin(pipeline, world)
+    published = next(e for e in pipeline.client.get("/events/").json() if e["id"] == event.id)
+    assert published["pipeline_request_id"] == world["request_id"]
+    assert published["in_pipeline_request_id"] is None
+
+    # A guest (no staff permission) still gets the public event + department, without pipeline ids.
+    outsider = pipeline.person("Outsider")
+    pipeline.sign_in(outsider)
+    public = next(e for e in pipeline.client.get("/events/").json() if e["id"] == event.id)
+    assert public["department_id"] == world["ai"].id
+    assert public["pipeline_request_id"] is None
+    assert public["in_pipeline_request_id"] is None
