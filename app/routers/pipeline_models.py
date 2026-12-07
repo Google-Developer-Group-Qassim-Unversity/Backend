@@ -219,6 +219,56 @@ class TaskResponse(BaseModel):
     notion_url: str | None = None
     notion_pending: bool = False
     notion_error: str | None = None
+    # What the team ticks on the request (hospitality, bus, organised, campaign,
+    # coverage), for everyone who sees it; points are only in ``EventRequestDetail.kpi``.
+    extras: list["TaskExtra"] = []
+
+
+class TaskExtra(BaseModel):
+    """One item the team ticks on the request (app/services/pipeline_kpi.py)."""
+
+    item: str
+    done: bool
+    done_by: PersonRef | None = None
+    done_at: UtcDateTime | None = None
+    # Ticked at or after the event: it opens on the event's last day.
+    opens_on: date | None = None
+    # The last day it can change.
+    closes_on: date | None = None
+
+
+TaskResponse.model_rebuild()
+
+
+class KpiItem(BaseModel):
+    item: str
+    points: int
+    # required: needed to finish. form: from the team's own form. tick: the team ticks it. on_time: decided at first finish.
+    kind: Literal["required", "form", "tick", "on_time"]
+    # on: earned. open: can still be earned. waiting: decided later. later: opens on the event's last day.
+    # missed: can no longer be earned. na: doesn't apply to this event.
+    state: Literal["on", "open", "waiting", "later", "missed", "na"]
+
+
+class KpiTeam(BaseModel):
+    team: PipelineTeam
+    earned: int
+    max: int
+    items: list[KpiItem]
+
+
+class RequestKpi(BaseModel):
+    """Each team's delivery points on the request. Only for ``kpi.view`` holders."""
+
+    teams: list[KpiTeam]
+    # The day after which nothing changes; null while the request has no dates.
+    locks_on: date | None
+    # The points count in the department totals once the event is published.
+    counted: bool
+
+
+class TickRequest(BaseModel):
+    done: bool
 
 
 class PenaltyResponse(BaseModel):
@@ -254,6 +304,10 @@ class RequestActions(BaseModel):
     can_reopen_tasks: bool = False
     can_edit_published: bool = False
     can_publish_early: bool = False
+    # Design hands over or removes the presentation template (until the event's last day).
+    can_upload_template: bool = False
+    # The teams whose extras (``TaskResponse.extras``) the caller can tick now.
+    can_tick: list[PipelineTeam] = []
 
 
 class RequestEvent(BaseModel):
@@ -361,6 +415,8 @@ class EventRequestDetail(EventRequestSummary):
     # Everything that happened to the request, oldest first.
     history: list[HistoryItem]
     now: UtcDateTime
+    # Delivery points (GDG-59); null unless the caller holds ``kpi.view``.
+    kpi: RequestKpi | None = None
 
 
 class PaginatedEventRequests(BaseModel):

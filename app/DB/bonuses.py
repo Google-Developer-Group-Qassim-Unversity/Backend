@@ -49,11 +49,15 @@ def get_bonus_grant_by_id(session: Session, grant_id: str) -> BonusGrants | None
 
 
 def get_bonus_by_event_id(session: Session, event_id: int) -> Bonuses | None:
-    """Return the primary bonus container attached to a real event, if any."""
+    """Return the event's primary (public) bonus container, if any.
+
+    The teams' delivery points live in a hidden container of their own
+    (app/services/pipeline_kpi.py), which is never the primary one.
+    """
     stmt = (
         select(Bonuses)
         .options(selectinload(Bonuses.grants).selectinload(BonusGrants.recipients))
-        .where(Bonuses.event_id == event_id)
+        .where(Bonuses.event_id == event_id, Bonuses.is_public == 1)
         .order_by(Bonuses.created_at.asc(), Bonuses.id.asc())
         .execution_options(populate_existing=True)
     )

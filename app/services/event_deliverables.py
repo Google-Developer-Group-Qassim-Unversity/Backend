@@ -11,10 +11,12 @@ team's task row with ``deliverable_version``, the way briefs are.
   the confirmed version is the one that goes on the event. Whatever Logistics
   changed from what was asked (``changes``) needs a reason, which goes to
   the requesting department with the change.
-- **Design uploads the poster.** It becomes the event's image.
-- **Media says where it shared the event**: X, Instagram, TikTok, or
-  somewhere else it names, each with the post's link if it has one. Nothing
-  is required; a link that is given must be a link, and "somewhere else"
+- **Design uploads the poster.** It becomes the event's image. Design can
+  also hand over a presentation template (a file or a link) until the event
+  day; it is optional and stays on the request.
+- **Media says where it shared the event**: WhatsApp and Telegram (required),
+  X, Instagram, TikTok, or somewhere else it names, each with the post's link
+  if it has one. A link that is given must be a link, and "somewhere else"
   needs its name.
 
 Drafts are saved as they are, however incomplete; ``missing`` says what
@@ -76,9 +78,15 @@ CONFIRMED_FIELDS = (
 
 class DesignDeliverableV1(BaseModel):
     poster_url: str | None = Field(default=None, max_length=500)
+    # The presentation template: an uploaded PPTX/PDF or a Google Slides link. Optional.
+    template_url: str | None = Field(default=None, max_length=500)
+    # The uploaded file's name, shown instead of the URL; empty for a link.
+    template_name: str | None = Field(default=None, max_length=200)
 
 
 class MediaPlatform(str, enum.Enum):
+    # The club's WhatsApp and Telegram channels, posted together. Required to finish.
+    WHATSAPP_TELEGRAM = "whatsapp_telegram"
     X = "x"
     INSTAGRAM = "instagram"
     TIKTOK = "tiktok"
@@ -87,7 +95,7 @@ class MediaPlatform(str, enum.Enum):
 
 
 class MediaDeliverableV1(BaseModel):
-    """Where Media shared the event. Every part is optional."""
+    """Where Media shared the event. WhatsApp and Telegram are required; the rest is optional."""
 
     platforms: list[MediaPlatform] = Field(default_factory=list)
     # The platform's name when ``platforms`` has ``other``.
@@ -216,6 +224,8 @@ def missing(team: PipelineTeam, deliverable: dict | BaseModel | None, changed: l
 
     if isinstance(parsed, MediaDeliverableV1):
         result = []
+        if MediaPlatform.WHATSAPP_TELEGRAM not in parsed.platforms:
+            result.append(prefix + "whatsapp_telegram")
         if MediaPlatform.OTHER in parsed.platforms and not (parsed.other_platform and parsed.other_platform.strip()):
             result.append(prefix + "other_platform")
         result += [prefix + f"links.{p.value}" for p, link in parsed.links.items() if not is_web_link(link)]

@@ -72,7 +72,8 @@ All new tables use time-ordered UUIDv7 primary keys (`UUID_CHAR`, `new_id`).
 - Renaming or moving an event renames or moves only its bonuses that still carry the event's old name or start (`follow_event_bonuses`).
 - `DELETE /bonuses/{bonus_id}` — delete bonus and cascade grants/recipients
 - `GET /bonuses/by-event/{event_id}` — read event-attached bonus grants (`/points/full`)
-- `PUT /bonuses/by-event/{event_id}` — atomically upsert/clear event-attached bonus grants
+- `PUT /bonuses/by-event/{event_id}` — atomically upsert/clear event-attached bonus grants. New grants go to the event's public bonus; the teams' delivery points (`docs/EVENTS_PIPELINE.md`, "Delivery points") sit on a hidden one, which `get_bonus_by_event_id` never returns.
+- Monthly targets (`/kpi/targets`) are department grants on one hidden standalone bonus per month, linked from `monthly_targets`.
 
 ### Compatibility shims (Phase 1 only)
 - `app/routers/custom.py` (`/custom/*`) stays mounted as a thin shim backed by `bonuses` (never creates fake events or logs) so shipped TestFlight iOS admin builds calling `POST /custom/members` and `GET /custom/members/{event_id}` continue working.

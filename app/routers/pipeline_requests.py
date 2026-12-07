@@ -5,7 +5,8 @@ from typing import Annotated, Literal
 
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Query, UploadFile, status
+from sqlalchemy.orm import object_session
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile, status
 
 from app.DB import event_pipeline as queries
 from app.DB.schema import (
@@ -38,7 +39,12 @@ from app.routers.pipeline_models import (
     EventRequestDetail,
     EventRequestSummary,
     HistoryItem,
+    KpiItem,
+    KpiTeam,
     PenaltyResponse,
+    RequestKpi,
+    TaskExtra,
+    TickRequest,
     RequestActions,
     ReturnRequest,
     PaginatedEventRequests,
@@ -61,6 +67,7 @@ from app.services import pipeline_amendment
 from app.services import pipeline_calendar
 from app.services import pipeline_event
 from app.services import pipeline_history
+from app.services import pipeline_kpi
 from app.services import pipeline_notifications as notifications
 from app.services import pipeline_notion as notion
 from app.services.pipeline_notifications import PendingEmail
@@ -126,7 +133,59 @@ def _actions(session, caller: Caller, request: EventRequests) -> RequestActions:
         can_reopen_tasks=pipeline_amendment.can_reopen_tasks(caller, request),
         can_edit_published=pipeline_amendment.can_edit_published(caller, request),
         can_publish_early=service.can_publish_early(caller, request),
+        can_upload_template=service.can_upload_template(caller, request),
+        can_tick=[t for t in service.ALL_TEAMS if service.can_tick(caller, request, t)],
     )
+
+
+def _kpi(caller: Caller, request: EventRequests) -> RequestKpi | None:
+    """Each team's delivery points, for whoever holds ``kpi.view``."""
+    if not caller.access.can(Perm.KPI_VIEW):
+        return None
+    return RequestKpi(
+        teams=[
+            KpiTeam(
+                team=t.team,
+                earned=t.earned,
+                max=t.max,
+                items=[KpiItem(item=i.id, points=i.points, kind=i.kind, state=state) for i, state in t.items],
+            )
+            for t in pipeline_kpi.breakdown(request)
+        ],
+        locks_on=pipeline_kpi.lock_date(request),
+        counted=request.stage == EventRequestStage.PUBLISHED,
+    )
+
+
+def _extras(request: EventRequests, task: EventRequestTasks) -> list[TaskExtra]:
+    """What the team ticks on the request, if it has the request; items that don't apply are left out."""
+    if task.status == EventRequestTaskStatus.BRIEF:
+        return []
+    ticked = pipeline_kpi.ticks(task)
+    result = []
+    for item in pipeline_kpi.tickable(task.team):
+        if not pipeline_kpi.applies(item, request):
+            continue
+        tick = ticked.get(item.id)
+        opens, closes = pipeline_kpi.tick_window(item, request)
+        result.append(
+            TaskExtra(
+                item=item.id,
+                done=tick is not None,
+                done_by=_tick_person(request, task, tick),
+                done_at=tick["at"] if tick else None,
+                opens_on=opens,
+                closes_on=closes,
+            )
+        )
+    return result
+
+
+def _tick_person(request: EventRequests, task: EventRequestTasks, tick: dict | None) -> PersonRef | None:
+    if not tick:
+        return None
+    member = object_session(task).get(Members, tick["by"])  # type: ignore[union-attr]
+    return person(member)
 
 
 def request_event(session, request: EventRequests) -> RequestEvent | None:
@@ -177,6 +236,7 @@ def task_response(request: EventRequests, task: EventRequestTasks, caller: Calle
         notion_url=task.notion_page_url,
         notion_pending=bool(task.notion_sync_pending) and config.notion_enabled,
         notion_error=task.notion_error if show_error else None,
+        extras=_extras(request, task),
     )
 
 
@@ -231,6 +291,7 @@ def detail(session, caller: Caller, request: EventRequests) -> EventRequestDetai
             for row in pipeline_history.for_request(session, request.id)
         ],
         now=clock.now(),
+        kpi=_kpi(caller, request),
     )
 
 
@@ -545,6 +606,77 @@ def upload_event_request_poster(
     pipeline_calendar.sync_after_commit(background_tasks, request.id)
     if is_published:
         reset_leaderboard_cache_best_effort()
+    return detail(session, caller, request)
+
+
+TEMPLATE_TYPES = {
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+    "application/vnd.ms-powerpoint": ".ppt",
+    "application/vnd.oasis.opendocument.presentation": ".odp",
+}
+MAX_TEMPLATE_BYTES = 30 * 1024 * 1024
+
+
+@router.post("/{request_id}/template", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
+def upload_event_request_template(
+    request_id: str,
+    session: DB,
+    caller: CurrentCaller,
+    client: R2Client,
+    file: Annotated[UploadFile | None, File()] = None,
+    url: Annotated[str | None, Form()] = None,
+):
+    """Design hands over the presentation template: a PDF or PowerPoint file, or a link (Google Slides)."""
+    request = service.get_request_for(session, caller, request_id, lock=True)
+    service.check_template_upload(session, caller, request)
+    if file is not None:
+        extension = TEMPLATE_TYPES.get(file.content_type or "")
+        if extension is None:
+            raise PipelineConflict("not_a_presentation", "The template must be a PDF or a PowerPoint file", 422)
+        content = file.file.read(MAX_TEMPLATE_BYTES + 1)
+        if len(content) > MAX_TEMPLATE_BYTES:
+            raise PipelineConflict("too_large", "The template must be 30 MB or smaller", 422)
+        key = f"event-templates/{uuid.uuid4()}{extension}"
+        client.put_object(Bucket=config.R2_BUCKET_NAME, Key=key, Body=content, ContentType=file.content_type)
+        name = (file.filename or f"template{extension}")[:200]
+        service.set_template(session, caller, request, f"{config.R2_PUBLIC_URL.rstrip('/')}/{key}", name)
+    elif url and event_deliverables.is_web_link(url):
+        service.set_template(session, caller, request, url.strip()[:500], None)
+    else:
+        raise PipelineConflict("no_template", "Send a file or a web link", 422)
+    is_published = request.stage == EventRequestStage.PUBLISHED
+    session.commit()
+    if is_published:
+        refresh_attendance_points_cache()
+    return detail(session, caller, request)
+
+
+@router.delete("/{request_id}/template", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
+def remove_event_request_template(request_id: str, session: DB, caller: CurrentCaller):
+    """Design takes the template back. The stored file stays in R2, like a replaced poster."""
+    request = service.get_request_for(session, caller, request_id, lock=True)
+    service.set_template(session, caller, request, None, None)
+    is_published = request.stage == EventRequestStage.PUBLISHED
+    session.commit()
+    if is_published:
+        refresh_attendance_points_cache()
+    return detail(session, caller, request)
+
+
+@router.put(
+    "/{request_id}/tasks/{team}/extras/{item}", status_code=status.HTTP_200_OK, response_model=EventRequestDetail
+)
+def tick_event_request_extra(
+    request_id: str, team: PipelineTeam, item: str, body: TickRequest, session: DB, caller: CurrentCaller
+):
+    """The team ticks or unticks one of its extras: hospitality, bus, organised, campaign, coverage."""
+    request = service.get_request_for(session, caller, request_id, lock=True)
+    service.tick(session, caller, request, team, item, body.done)
+    is_published = request.stage == EventRequestStage.PUBLISHED
+    session.commit()
+    if is_published:
+        refresh_attendance_points_cache()
     return detail(session, caller, request)
 
 

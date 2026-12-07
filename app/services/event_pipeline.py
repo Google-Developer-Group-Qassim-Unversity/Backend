@@ -45,6 +45,7 @@ from app.services import event_deliverables
 from app.services import event_pipeline_clock as clock
 from app.services import google_meet
 from app.services import pipeline_history as history
+from app.services import pipeline_kpi
 from app.services import pipeline_calendar
 from app.services import pipeline_event
 from app.services import pipeline_notion as notion
@@ -1229,7 +1230,8 @@ def set_poster(session: Session, caller: Caller, request: EventRequests, url: st
         request,
         {"poster_url": url, "replaced": replaced} if replaced else {"poster_url": url},
     )
-    task.deliverable = {"poster_url": url}  # type: ignore[union-attr]
+    # The template, if any, stays: only the poster is replaced.
+    task.deliverable = {**(task.deliverable or {}), "poster_url": url}  # type: ignore[union-attr]
     task.deliverable_version = event_deliverables.DELIVERABLE_VERSION  # type: ignore[union-attr]
     if request.stage == EventRequestStage.PUBLISHED:
         pipeline_event.sync_poster_to_published(session, request, caller.member, url)
@@ -1259,6 +1261,48 @@ def set_poster(session: Session, caller: Caller, request: EventRequests, url: st
     session.flush()
     logger.info("Request %s: Design uploaded the poster %s", request.id, url)
     return emails
+
+
+def can_upload_template(caller: Caller, request: EventRequests) -> bool:
+    """Design hands over the presentation template while it has the request, until the event's last day."""
+    if not can_upload_poster(caller, request):
+        return False
+    return request.end_date is None or clock.today() <= request.end_date
+
+
+def check_template_upload(session: Session, caller: Caller, request: EventRequests) -> None:
+    if not can_upload_template(caller, request):
+        require_team(session, caller, PipelineTeam.DESIGN)
+        raise PipelineConflict("cannot_upload_template", "The template can't change any more")
+
+
+def set_template(session: Session, caller: Caller, request: EventRequests, url: str | None, name: str | None) -> None:
+    """Design's presentation template: a stored file (with its name) or a link; ``None`` removes it."""
+    check_template_upload(session, caller, request)
+    task = get_task(request, PipelineTeam.DESIGN)
+    deliverable = dict(task.deliverable or {})  # type: ignore[union-attr]
+    deliverable["template_url"] = url
+    deliverable["template_name"] = name if url else None
+    task.deliverable = deliverable  # type: ignore[union-attr]
+    task.deliverable_version = event_deliverables.DELIVERABLE_VERSION  # type: ignore[union-attr]
+    pipeline_kpi.sync_if_published(session, request, caller.member)
+    _changed(session, request)
+    session.flush()
+    logger.info("Request %s: Design %s the template", request.id, "set" if url else "removed")
+
+
+def can_tick(caller: Caller, request: EventRequests, team: PipelineTeam) -> bool:
+    return caller.access.can(TEAM_PERMS[team]) and pipeline_kpi.can_tick(request, team)
+
+
+def tick(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, item: str, done: bool) -> None:
+    """The team ticks (or unticks) one of its extras; a published event's points follow."""
+    require_team(session, caller, team)
+    pipeline_kpi.set_tick(request, team, item, done, caller.member)
+    pipeline_kpi.sync_if_published(session, request, caller.member)
+    _changed(session, request)
+    session.flush()
+    logger.info("Request %s: %s %s '%s'", request.id, team.value, "ticked" if done else "unticked", item)
 
 
 def _apply_confirmation(
@@ -1315,8 +1359,9 @@ def _apply_confirmation(
 def complete(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam) -> list[PendingEmail | None]:
     """A team finishes its part. Design done sends the request to Media; all three done makes it ready.
 
-    Design finishes once it has uploaded the poster; Media's shares, all
-    optional, must be whole (a link is a link). Logistics finishes by
+    Design finishes once it has uploaded the poster; Media's shares must
+    include WhatsApp and Telegram and be whole (a link is a link). The first
+    finish decides whether the team was on time for its delivery points. Logistics finishes by
     confirming the event (``event_deliverables``); if it confirmed other dates,
     call this inside ``booking_lock``.
     """
@@ -1333,6 +1378,7 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
     task.status = EventRequestTaskStatus.DONE  # type: ignore[union-attr]
     task.done_at = now  # type: ignore[union-attr]
     task.done_by = caller.member.id  # type: ignore[union-attr]
+    pipeline_kpi.record_first_finish(task, request)  # type: ignore[arg-type]
     task.reopened_at = None  # type: ignore[union-attr]
     task.last_change = None  # type: ignore[union-attr]
     done: dict = {"team": team.value}
@@ -1353,6 +1399,7 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
         # Post-publish revision finished: sync updated Logistics confirmation/Design poster to the live event.
         if team == PipelineTeam.LOGISTICS:
             pipeline_event.sync_published(session, request, caller.member, set(pipeline_event.CONFIRMATION_PARTS))
+        pipeline_kpi.sync_if_published(session, request, caller.member)
     else:
         if team == PipelineTeam.DESIGN:
             media = ensure_task(session, request, PipelineTeam.MEDIA)
@@ -1494,6 +1541,8 @@ def publish(session: Session, caller: Caller, request: EventRequests, open_regis
         bonuses_queries.set_grant_recipients(session, penalty_grant, [request.department_id])
         penalty.applied_bonus_grant_id = penalty_grant.id
     request.event_id = event.id
+    # The teams' delivery points start counting now, on the event (app/services/pipeline_kpi.py).
+    pipeline_kpi.sync_awards(session, request, event, caller.member)
     request.stage = EventRequestStage.PUBLISHED
     request.published_at = clock.now()
     request.published_by = caller.member.id

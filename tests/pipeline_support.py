@@ -171,7 +171,8 @@ MEET_LINK = "https://meet.google.com/abc-defg-hij"
 def finish(pipeline, request_id: str, team: str):
     """Finish ``team``'s part as the signed-in person.
 
-    Design uploads a poster first; Logistics confirms its prefilled form, plus the Meet link.
+    Design uploads a poster first; Logistics confirms its prefilled form, plus the Meet link;
+    Media ticks the WhatsApp and Telegram post it needs.
     """
     url = f"/pipeline/requests/{request_id}"
     if team == "design":
@@ -184,7 +185,19 @@ def finish(pipeline, request_id: str, team: str):
             f"{url}/deliverables/logistics", json={"deliverable": {**confirmation, "meet_link": MEET_LINK}}
         )
         assert saved.status_code == 200, saved.text
+    if team == "media":
+        share_on_whatsapp(pipeline, request_id)
     return pipeline.client.post(f"{url}/tasks/{team}/complete")
+
+
+def share_on_whatsapp(pipeline, request_id: str, *platforms: str):
+    """Media ticks WhatsApp and Telegram, which it needs to finish, plus any ``platforms``."""
+    saved = pipeline.client.put(
+        f"/pipeline/requests/{request_id}/deliverables/media",
+        json={"deliverable": {"platforms": ["whatsapp_telegram", *platforms]}},
+    )
+    assert saved.status_code == 200, saved.text
+    return saved
 
 
 def upload_poster(pipeline, request_id: str, content: bytes = PNG, content_type: str = "image/png"):
