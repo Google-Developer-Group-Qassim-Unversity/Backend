@@ -71,6 +71,9 @@ class Perm(StrEnum):
     PIPELINE_EDIT_EVENT_SETTINGS = "pipeline.edit_event_settings"
     PIPELINE_EDIT_PUBLISHED = "pipeline.edit_published"
     PIPELINE_PUBLISH_EARLY = "pipeline.publish_early"
+    # Department KPI points (GDG-59)
+    KPI_VIEW = "kpi.view"
+    KPI_TARGETS = "kpi.targets"
     # System
     UPLOADS = "uploads"
     CACHE_RESET = "cache.reset"
@@ -151,6 +154,8 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.PIPELINE_PUBLISH_EARLY: PermInfo(
         "club", "Publish a request before all teams finish", "نشر طلب قبل إنهاء كل الفرق"
     ),
+    Perm.KPI_VIEW: PermInfo("club", "See the teams' delivery points", "عرض نقاط تسليم الفرق"),
+    Perm.KPI_TARGETS: PermInfo("club", "Set departments' monthly target points", "تحديد نقاط الهدف الشهري للأقسام"),
     Perm.UPLOADS: PermInfo("club", "Upload images and files", "رفع الصور والملفات"),
     Perm.CACHE_RESET: PermInfo("club", "Reset the leaderboard's cache", "تحديث ذاكرة لوحة الصدارة"),
     Perm.FORMS_ADMIN: PermInfo("club", "Maintain Google Forms syncing", "صيانة مزامنة نماذج Google"),

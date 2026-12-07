@@ -365,7 +365,8 @@ def get_event_bonuses(event_id: int, session: DB):
         event_name=event.name,
         start_datetime=event.start_datetime,
         end_datetime=event.end_datetime,
-        bonus_id=bonuses[0].id if bonuses else None,
+        # The public container; a hidden one holds the teams' delivery points.
+        bonus_id=next((b.id for b in bonuses if b.is_public), bonuses[0].id if bonuses else None),
         grants=[BonusGrantResponse.model_validate(g) for g in grants],
     )
 
@@ -376,18 +377,20 @@ def upsert_event_bonuses(
 ):
     event = events_queries.get_event_by_id(session, event_id, for_update=True)
     containers = bonuses_queries.get_bonuses_by_event_id(session, event_id)
-    if body.grants and not containers:
-        containers = [
-            bonuses_queries.create_bonus(
-                session,
-                title=event.name,
-                semester_id=event.semester_id,
-                given_at=event.start_datetime,
-                is_public=True,
-                event_id=event.id,
-                created_by=member.id,
-            )
-        ]
+    # New grants go in the event's public container. The teams' delivery points
+    # (app/services/pipeline_kpi.py) sit in a hidden one, which must not take them.
+    public = next((bonus for bonus in containers if bonus.is_public), None)
+    if public is None and any(item.id is None for item in body.grants):
+        public = bonuses_queries.create_bonus(
+            session,
+            title=event.name,
+            semester_id=event.semester_id,
+            given_at=event.start_datetime,
+            is_public=True,
+            event_id=event.id,
+            created_by=member.id,
+        )
+        containers = [*containers, public]
 
     # Keep each grant in its original container. Moving grants and deleting
     # their containers would cascade-delete push history.
@@ -396,7 +399,7 @@ def upsert_event_bonuses(
     for item in body.grants:
         if item.id is not None and item.id not in container_by_grant:
             raise HTTPException(status_code=422, detail="Invalid grant ID for this event")
-        container_id = container_by_grant[item.id] if item.id is not None else containers[0].id
+        container_id = container_by_grant[item.id] if item.id is not None else public.id  # type: ignore[union-attr]
         inputs_by_container[container_id].append(item)
 
     pushed = False

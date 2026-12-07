@@ -297,6 +297,12 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "PUT /pipeline/requests/{request_id}/deliverables/{team}": "admin.access",
     "POST /pipeline/requests/{request_id}/deliverables/logistics/meet": "admin.access",
     "POST /pipeline/requests/{request_id}/poster": "admin.access",
+    "POST /pipeline/requests/{request_id}/template": "admin.access",
+    "DELETE /pipeline/requests/{request_id}/template": "admin.access",
+    "PUT /pipeline/requests/{request_id}/tasks/{team}/extras/{item}": "admin.access",
+    # Monthly targets for the departments (GDG-59).
+    "GET /kpi/targets": "kpi.targets",
+    "PUT /kpi/targets/{month}": "kpi.targets",
     "POST /pipeline/requests/{request_id}/submit": "admin.access",
     "GET /pipeline/notifications": "admin.access",
     "POST /pipeline/notifications/{notification_id}/read": "admin.access",

@@ -41,6 +41,7 @@ from app.routers import (
     permissions,
     pipeline,
     pipeline_requests,
+    kpi,
     notifications,
     soob_draw,
 )
@@ -142,5 +143,6 @@ app.include_router(access.router)
 app.include_router(permissions.router)
 app.include_router(pipeline.router)
 app.include_router(pipeline_requests.router)
+app.include_router(kpi.router)
 app.include_router(notifications.router)
 app.include_router(soob_draw.router)
