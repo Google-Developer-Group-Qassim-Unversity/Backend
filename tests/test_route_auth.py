@@ -134,7 +134,7 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "GET /emails/sends/{id:int}/certificate-sample": "emails.logs",
     "GET /emails/stats": "emails.logs",
     "GET /emails/stats/dashboard": "admin.access",
-    "GET /events/": None,
+    "GET /events/": "optional_clerk_guard",
     "GET /events/me": "authenticated_guard",
     "GET /events/paginated": "events.view",
     "GET /events/open": None,

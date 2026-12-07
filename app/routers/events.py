@@ -123,7 +123,7 @@ def _serialize_event_with_meeting_policy(
 
 
 @router.get("/", status_code=status.HTTP_200_OK, response_model=list[EventsWithContentLinks_model])
-def get_all_events(session: DB, semester: Annotated[int | str, Query()] = "all"):
+def get_all_events(session: DB, access: CurrentAccess, semester: Annotated[int | str, Query()] = "all"):
     logger.info("Fetching all events")
     start = perf_counter()
     logger.info("Querying events from database")
@@ -131,11 +131,27 @@ def get_all_events(session: DB, semester: Annotated[int | str, Query()] = "all")
         events = events_queries.get_events(session)
     else:
         events = events_queries.get_events_by_semester(session, _semester_id(session, semester))
+    is_staff = access.can(Perm.EVENTS_VIEW)
+    linked_by_event = (
+        pipeline_queries.get_requests_for_events(session, [event.id for event in events if event.id is not None])
+        if is_staff
+        else {}
+    )
     end = perf_counter()
     logger.info(
         f"fetched [{len(events)}] events DB took [{(end - start) * 1000:.2f}]ms to execute (semester={semester})"
     )
-    return [_serialize_event_with_meeting_policy(event) for event in events]
+    out: list[EventsWithContentLinks_model] = []
+    for event in events:
+        model = _serialize_event_with_meeting_policy(event)
+        linked = linked_by_event.get(event.id) if event.id is not None else None
+        if linked is not None:
+            updates: dict[str, str] = {"pipeline_request_id": linked.id}
+            if pipeline_event.holds(linked):
+                updates["in_pipeline_request_id"] = linked.id
+            model = model.model_copy(update=updates)
+        out.append(model)
+    return out
 
 
 @router.get(
