@@ -31,6 +31,7 @@ from app.routers.models import Events_model
 from app.config import config
 from app.helpers import get_effective_date
 from app.semesters import semester_for_event
+from app.DB.bonuses import follow_event_bonuses
 from app.services import event_lifecycle, event_pipeline_clock
 from datetime import datetime, timedelta
 
@@ -603,12 +604,16 @@ def update_event(session: Session, event_id: int, event_data: Events_model, *, k
             if semester_id != existing_event.semester_id:
                 existing_event.semester_id = semester_id
                 bonus_updates["semester_id"] = semester_id
-        if event_data.name != existing_event.name:
-            bonus_updates["title"] = event_data.name
-        if event_data.start_datetime != existing_event.start_datetime:
-            bonus_updates["given_at"] = event_data.start_datetime
         if bonus_updates:
             session.execute(update(Bonuses).where(Bonuses.event_id == event_id).values(**bonus_updates))
+        follow_event_bonuses(
+            session,
+            event_id,
+            existing_event.name,
+            event_data.name,
+            existing_event.start_datetime,
+            event_data.start_datetime,
+        )
         existing_event.name = event_data.name
         existing_event.location_type = event_data.location_type
         existing_event.location = event_data.location

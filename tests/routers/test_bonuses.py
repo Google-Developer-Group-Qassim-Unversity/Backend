@@ -542,3 +542,115 @@ def test_updating_event_syncs_attached_bonus_title_and_given_at(admin_points_cli
     assert bonus is not None
     assert bonus.title == "Renamed Workshop"
     assert bonus.given_at == datetime(2026, 7, 10, 14, 0)
+
+
+def test_linked_bonus_keeps_its_own_title_date_and_follows_event_moves_only_when_named_after_it(
+    admin_points_client, db_session, seed_refs
+):
+    payload = make_create_event_payload(seed_refs=seed_refs)
+    event = admin_points_client.post("/events", json=payload).json()
+    ev = payload["event"]
+
+    def give(title: str, given_at: str) -> dict:
+        res = admin_points_client.post(
+            "/bonuses",
+            json={
+                "title": title,
+                "given_at": given_at,
+                "event_id": event["id"],
+                "is_public": False,
+                "grants": [{"recipient_type": "member", "points": 6, "member_ids": [seed_refs.ahmed.id]}],
+            },
+        )
+        assert_2xx(res)
+        return res.json()
+
+    winners = give("Final Day Winners", "2026-07-20T10:00:00")
+    assert winners["event_id"] == event["id"]
+    assert winners["title"] == "Final Day Winners"
+    assert winners["given_at"] == "2026-07-20T10:00:00"
+    assert winners["is_public"] is False
+    # What shipped app builds send: the event's own name and start.
+    plain = give(ev["name"], ev["start_datetime"])
+
+    listed = admin_points_client.get("/bonuses", params={"event_id": event["id"]}).json()
+    assert {row["id"] for row in listed} == {winners["id"], plain["id"]}
+    assert listed[0]["grants"][0]["member_ids"] == [seed_refs.ahmed.id]
+
+    actions = admin_points_client.get(f"/events/{event['id']}/details").json()["actions"]
+    update_payload = {
+        "event": {
+            "name": "Renamed Workshop",
+            "description": ev["description"],
+            "location_type": ev["location_type"],
+            "location": ev["location"],
+            "start_datetime": "2026-07-10T14:00:00",
+            "end_datetime": "2026-07-10T16:00:00",
+            "status": "draft",
+            "level": "beginner",
+        },
+        "actions": actions,
+    }
+    assert_2xx(admin_points_client.put(f"/events/{event['id']}", json=update_payload))
+
+    db_session.expire_all()
+    kept = db_session.get(Bonuses, winners["id"])
+    followed = db_session.get(Bonuses, plain["id"])
+    assert kept is not None and followed is not None
+    assert (kept.title, kept.given_at) == ("Final Day Winners", datetime(2026, 7, 20, 10, 0))
+    assert (followed.title, followed.given_at) == ("Renamed Workshop", datetime(2026, 7, 10, 14, 0))
+
+
+def test_bonus_can_be_linked_and_unlinked_and_override_action_points(admin_points_client, db_session, seed_refs):
+    template = Actions(action_name="Article", ar_action_name="مقال", action_type=ActionsActionType.BONUS, points=10)
+    db_session.add(template)
+    db_session.commit()
+    event = admin_points_client.post("/events", json=make_create_event_payload(seed_refs=seed_refs)).json()
+
+    created = admin_points_client.post(
+        "/bonuses",
+        json={
+            "title": "Robotics article",
+            "given_at": "2026-07-05T10:00:00",
+            "grants": [
+                {
+                    "recipient_type": "department",
+                    "points": 12,
+                    "points_override": True,
+                    "source_action_id": template.id,
+                    "department_ids": [seed_refs.dept_business.id],
+                }
+            ],
+        },
+    )
+    assert_2xx(created)
+    bonus = created.json()
+    grant = bonus["grants"][0]
+    assert (grant["points"], grant["source_action_id"], grant["label_ar"]) == (12, template.id, "مقال")
+
+    linked = admin_points_client.put(f"/bonuses/{bonus['id']}", json={"event_id": event["id"], "title": "Article 2"})
+    assert_2xx(linked)
+    assert linked.json()["event_id"] == event["id"]
+    assert linked.json()["title"] == "Article 2"
+
+    # Leaving event_id out keeps the link; sending null removes it.
+    kept = admin_points_client.put(f"/bonuses/{bonus['id']}", json={"is_public": False}).json()
+    assert kept["event_id"] == event["id"]
+    unlinked = admin_points_client.put(
+        f"/bonuses/{bonus['id']}",
+        json={
+            "event_id": None,
+            "grants": [
+                {
+                    "id": grant["id"],
+                    "recipient_type": "department",
+                    "points": 999,
+                    "source_action_id": template.id,
+                    "department_ids": [seed_refs.dept_business.id],
+                }
+            ],
+        },
+    ).json()
+    assert unlinked["event_id"] is None
+    # Without points_override an existing grant keeps its points.
+    assert unlinked["grants"][0]["points"] == 12
