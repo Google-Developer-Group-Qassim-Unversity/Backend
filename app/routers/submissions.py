@@ -11,7 +11,7 @@ from fastapi_clerk_auth import HTTPAuthorizationCredentials
 from app.helpers import authenticated_guard, CurrentMember, resolve_member
 from sqlalchemy import select
 
-from app.DB.schema import EventHistoryAction, Forms
+from app.DB.schema import EventHistoryAction, Forms, Submissions, EmailJobs, EmailJobsStatus, EmailJobsType
 from app.services import event_history, event_lifecycle
 from app.exceptions import FormNotFoundById, NotFound, RegistrationClosed, SubmissionNotFound
 from app.routers.models import MySubmission_model, submission_exists_model, submission_accept_model
@@ -22,7 +22,7 @@ from app.dependencies import DB
 from app.routers.responses import FormSyncJobModel, StatusResponse, SubmissionResponse, WebhookAckResponse
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.dependencies import CurrentAccess
-from app.services.permissions.departments import form_departments
+from app.services.permissions.departments import form_departments, event_departments
 from app.services.permissions.guards import Require, Staff
 
 
@@ -145,6 +145,38 @@ def accept_submission(
         return {"status": "success"}
     except Exception:
         raise
+
+
+@router.put(
+    "/reset-email-sent/{event_id:int}",
+    dependencies=[Depends(Require(Perm.SUBMISSIONS_REVIEW, event_departments))],
+    response_model=StatusResponse,
+)
+def reset_email_sent(event_id: int, submission_ids: list[int], session: DB):
+    """Make selected responses eligible for another acceptance email without rejecting them."""
+    ids = set(submission_ids)
+    rows = session.scalars(
+        select(Submissions)
+        .join(Forms, Forms.id == Submissions.form_id)
+        .where(Forms.event_id == event_id, Submissions.id.in_(ids), Submissions.cancelled_at.is_(None))
+    ).all()
+    if len(rows) != len(ids):
+        raise HTTPException(status_code=400, detail="Submission not found for this event")
+    # Invited also means claimed by an in-flight job. Do not release those claims.
+    active_job = session.scalar(
+        select(EmailJobs.id)
+        .where(
+            EmailJobs.event_id == event_id,
+            EmailJobs.job_type == EmailJobsType.ACCEPTANCE,
+            EmailJobs.status.in_([EmailJobsStatus.QUEUED, EmailJobsStatus.RUNNING]),
+        )
+        .limit(1)
+    )
+    if active_job is not None:
+        raise HTTPException(status_code=409, detail="Wait for the current acceptance email send to finish")
+    submission_queries.mark_submissions_as_uninvited(session, list(ids))
+    session.commit()
+    return {"status": "success"}
 
 
 @router.get("/test-google-forms/{google_form_id}", status_code=status.HTTP_200_OK, response_model=dict)
