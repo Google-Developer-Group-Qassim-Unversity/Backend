@@ -64,10 +64,12 @@ All new tables use time-ordered UUIDv7 primary keys (`UUID_CHAR`, `new_id`).
 ## API Endpoints
 
 ### New `/bonuses` router (`Require(Perm.POINTS_CUSTOM)`)
-- `GET /bonuses` — list bonuses (`?semester`, `?standalone_only`, `?event_id`)
-- `POST /bonuses` — atomically create a bonus + all member/department grants
+- `GET /bonuses` — list bonuses (`?semester`, `?standalone_only`, `?event_id`), each with its grants and `created_by`
+- `POST /bonuses` — atomically create a bonus + all member/department grants. With `event_id` the bonus is linked to that event and follows its semester, but keeps its own `title`, `given_at` and `is_public` (shipped app builds send the event's name and start, so they get what they always did).
+- A grant with `source_action_id` takes the action's points, unless it sends `points_override: true`; then its `points` are kept (Admin lets an admin change a reason's amount for one grant).
 - `GET /bonuses/{bonus_id}` — full detail with grants & recipients
-- `PUT /bonuses/{bonus_id}` — atomically update metadata and sync grants (preserving recipient `given_at` and push dedupe keys)
+- `PUT /bonuses/{bonus_id}` — atomically update metadata and sync grants (preserving recipient `given_at` and push dedupe keys). An explicit `event_id` (a number or `null`) links or unlinks the bonus.
+- Renaming or moving an event renames or moves only its bonuses that still carry the event's old name or start (`follow_event_bonuses`).
 - `DELETE /bonuses/{bonus_id}` — delete bonus and cascade grants/recipients
 - `GET /bonuses/by-event/{event_id}` — read event-attached bonus grants (`/points/full`)
 - `PUT /bonuses/by-event/{event_id}` — atomically upsert/clear event-attached bonus grants

@@ -11,7 +11,7 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import func, literal_column, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.DB.schema import Bonuses, BonusGrantRecipients, BonusGrants, BonusRecipientType, Events, EventsStatus
@@ -85,6 +85,26 @@ def list_bonuses(
         stmt = stmt.where(Bonuses.event_id == event_id)
     stmt = stmt.order_by(Bonuses.given_at.desc(), Bonuses.id.desc())
     return list(session.scalars(stmt).all())
+
+
+def follow_event_bonuses(
+    session: Session, event_id: int, old_name: str, new_name: str, old_start: datetime, new_start: datetime
+) -> None:
+    """Keep an event's bonuses in step when the event is renamed or moved.
+
+    Only bonuses still carrying the event's old name or start follow it. A bonus
+    given with its own title or date at the event (``فائزين المسابقة``) keeps them.
+    """
+    if new_name != old_name:
+        session.execute(
+            update(Bonuses).where(Bonuses.event_id == event_id, Bonuses.title == old_name).values(title=new_name)
+        )
+    if new_start != old_start:
+        session.execute(
+            update(Bonuses)
+            .where(Bonuses.event_id == event_id, Bonuses.given_at == old_start)
+            .values(given_at=new_start)
+        )
 
 
 def create_bonus(
@@ -305,6 +325,8 @@ def serialize_bonus_summary(bonus: Bonuses) -> dict[str, Any]:
         "member_count": len(member_ids),
         "department_count": len(department_ids),
         "created_at": bonus.created_at,
+        "created_by": bonus.created_by,
+        "grants": [serialize_grant(g) for g in bonus.grants],
     }
 
 

@@ -217,6 +217,7 @@ def _apply_projected_fields(
 ) -> None:
     from sqlalchemy import update
 
+    from app.DB.bonuses import follow_event_bonuses
     from app.DB.schema import Bonuses
 
     fields = data.event
@@ -227,12 +228,16 @@ def _apply_projected_fields(
             if new_sem_id != event.semester_id:
                 event.semester_id = new_sem_id
                 bonus_updates["semester_id"] = new_sem_id
-        if fields.start_datetime != event.start_datetime:
-            bonus_updates["given_at"] = fields.start_datetime
-    if "name" in parts and fields.name != event.name:
-        bonus_updates["title"] = fields.name
     if bonus_updates:
         session.execute(update(Bonuses).where(Bonuses.event_id == event.id).values(**bonus_updates))
+    follow_event_bonuses(
+        session,
+        event.id,
+        event.name,
+        fields.name if "name" in parts else event.name,
+        event.start_datetime,
+        fields.start_datetime if "when" in parts else event.start_datetime,
+    )
     if "name" in parts:
         event.name = fields.name
     if "description" in parts:
