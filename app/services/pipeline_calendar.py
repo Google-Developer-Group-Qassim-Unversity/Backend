@@ -201,7 +201,9 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
     """The whole entry as Google takes it, or None when the request should not be on the calendar."""
     if request.stage == EventRequestStage.CANCELLED:
         return None
-    event = session.get(Events, request.event_id) if request.event_id else None
+    # Once published the entry follows the event; before that, the request (its draft event copies it).
+    published = request.stage == EventRequestStage.PUBLISHED
+    event = session.get(Events, request.event_id) if request.event_id and published else None
     tasks = {task.team: task for task in request.tasks}
     if event is not None:
         title = event.name
@@ -244,8 +246,8 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
 
 
 def _logistics(request: EventRequests, task: EventRequestTasks | None) -> event_deliverables.LogisticsDeliverableV1:
-    """Logistics' confirmation once it is done; before that, the request as asked."""
-    if task is not None and task.status == EventRequestTaskStatus.DONE:
+    """Logistics' confirmation once done (or amended after confirmation); before that, the request as asked."""
+    if task is not None and (task.status == EventRequestTaskStatus.DONE or task.reopened_at is not None):
         confirmed = event_deliverables.logistics_confirmation(request, task)
         if confirmed is not None:
             return confirmed

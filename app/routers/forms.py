@@ -11,7 +11,7 @@ from app.services.form_responses import FormAccess, FormResponsesClient
 from app.DB import forms as form_queries
 from app.DB.schema import EventHistoryAction, EventsMeetingUrlVisibility, Forms, FormType
 from app.helpers import CurrentMember
-from app.services import event_history, event_lifecycle
+from app.services import event_history, event_lifecycle, pipeline_event
 
 
 from app.exceptions import FormNotFoundById, FormNotAttached
@@ -70,6 +70,10 @@ def _form_snapshot(form: Forms) -> dict:
     dependencies=[Depends(Require(Perm.FORMS_MANAGE, form_departments))],
 )
 def update_form(form_id: int, form: Form_model, session: DB, actor: CurrentMember):
+    # A pipeline draft's form is set up once it is published (GDG-56).
+    held = session.get(Forms, form_id)
+    if held is not None:
+        pipeline_event.refuse_if_held(session, held.event_id)
     try:
         logger.info(f"Updating Form {form_id}")
         existing = form_queries.get_form_by_id(session, form_id)
@@ -120,6 +124,7 @@ def attach_form(event_id: int, body: AttachFormRequest, session: DB, actor: Curr
     for a different email" call), only the sharing step runs - the form is
     never re-copied. See docs/GOOGLE_FORMS.md.
     """
+    pipeline_event.refuse_if_held(session, event_id)
     form = form_queries.get_form_by_event_id(session, event_id)
     credentials = get_google_credentials()
     drive = build("drive", "v3", credentials=credentials)
@@ -208,6 +213,7 @@ def unattach_form(event_id: int, session: DB, actor: CurrentMember):
 
     The form itself stays in the club's Drive - only access to it changes.
     """
+    pipeline_event.refuse_if_held(session, event_id)
     form = form_queries.get_form_by_event_id(session, event_id)
     granted_emails = form_queries.get_form_access_grants(session, form.id)
 

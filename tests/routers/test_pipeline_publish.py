@@ -138,10 +138,14 @@ def test_the_requester_is_responsible_and_the_publisher_is_recorded(pipeline, wo
 
     event = pipeline.session.get(Events, event_id)
     assert event.responsible_member_id == world["leader"].id
-    assert event.created_by == world["admin"].id
+    # The event was made at submit, by whoever submitted; who published it is on the request.
+    assert event.created_by == world["leader"].id
+    request = pipeline.session.get(EventRequests, world["request_id"])
+    pipeline.session.refresh(request)
+    assert request.published_by == world["admin"].id
     details = pipeline.client.get(f"/events/{event_id}/details").json()
     assert details["responsible"] == {"member_id": world["leader"].id, "name": world["leader"].name}
-    assert details["created_by"] == {"member_id": world["admin"].id, "name": world["admin"].name}
+    assert details["created_by"] == {"member_id": world["leader"].id, "name": world["leader"].name}
 
 
 def test_another_department_cannot_publish(pipeline, world):
@@ -151,16 +155,21 @@ def test_another_department_cannot_publish(pipeline, world):
     assert publish(pipeline, world).status_code == 403
 
 
-def test_a_super_admin_cannot_publish_before_every_team_is_done(pipeline, world):
-    pipeline.sign_in(world["admin"], super_admin=True)
+def test_a_department_cannot_publish_before_every_team_is_done(pipeline, world):
     url = f"/pipeline/requests/{world['request_id']}"
     for team in ("design", "logistics"):
+        pipeline.sign_in(world["leader"])
         assert publish_is_refused(pipeline, world)
+        assert pipeline.client.get(url).json()["actions"]["can_publish"] is False
+        pipeline.sign_in(world["admin"], super_admin=True)
         assert finish(pipeline, world["request_id"], team).status_code == 200
+    pipeline.sign_in(world["leader"])
     assert publish_is_refused(pipeline, world)
     assert pipeline.client.get(url).json()["actions"]["can_publish"] is False
 
+    pipeline.sign_in(world["admin"], super_admin=True)
     assert finish(pipeline, world["request_id"], "media").status_code == 200
+    pipeline.sign_in(world["leader"])
     assert pipeline.client.get(url).json()["actions"]["can_publish"] is True
     assert publish(pipeline, world).status_code == 200
     assert publish(pipeline, world).status_code == 409

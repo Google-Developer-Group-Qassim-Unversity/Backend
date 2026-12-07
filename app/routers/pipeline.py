@@ -132,7 +132,10 @@ def get_pipeline_calendar(
 
 
 @router.get(
-    "/overlaps", status_code=status.HTTP_200_OK, response_model=OverlapResponse, dependencies=[Depends(SuperAdmin)]
+    "/overlaps",
+    status_code=status.HTTP_200_OK,
+    response_model=OverlapResponse,
+    dependencies=[Depends(Require(Perm.PIPELINE_OVERRIDE_BOOKINGS))],
 )
 def get_pipeline_overlaps(
     session: DB,

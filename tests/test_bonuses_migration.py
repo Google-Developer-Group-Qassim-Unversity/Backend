@@ -288,6 +288,7 @@ def test_bonuses_migration_preserves_points_pushes_and_penalties(downgrade_drill
         command.upgrade(config, AFTER)
         with engine.connect() as conn:
             assert _current_totals(conn) == before
+        command.upgrade(config, "head")
         command.check(config)
     finally:
         engine.dispose()

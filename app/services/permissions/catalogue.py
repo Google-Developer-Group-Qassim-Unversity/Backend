@@ -59,6 +59,18 @@ class Perm(StrEnum):
     PIPELINE_DESIGN = "pipeline.design"
     PIPELINE_LOGISTICS = "pipeline.logistics"
     PIPELINE_MEDIA = "pipeline.media"
+    PIPELINE_VIEW_ALL = "pipeline.view_all"
+    PIPELINE_EDIT_SUBMITTED = "pipeline.edit_submitted"
+    PIPELINE_EDIT_ANY_REQUEST = "pipeline.edit_any_request"
+    PIPELINE_REDATE = "pipeline.redate"
+    PIPELINE_REDATE_ANY = "pipeline.redate_any"
+    PIPELINE_OVERRIDE_LOCKOUT = "pipeline.override_lockout"
+    PIPELINE_OVERRIDE_BOOKINGS = "pipeline.override_bookings"
+    PIPELINE_EDIT_CONFIRMATION = "pipeline.edit_confirmation"
+    PIPELINE_REOPEN_TASKS = "pipeline.reopen_tasks"
+    PIPELINE_EDIT_EVENT_SETTINGS = "pipeline.edit_event_settings"
+    PIPELINE_EDIT_PUBLISHED = "pipeline.edit_published"
+    PIPELINE_PUBLISH_EARLY = "pipeline.publish_early"
     # System
     UPLOADS = "uploads"
     CACHE_RESET = "cache.reset"
@@ -111,6 +123,34 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.PIPELINE_DESIGN: PermInfo("club", "Work Design's requests", "العمل على طلبات التصميم"),
     Perm.PIPELINE_LOGISTICS: PermInfo("club", "Work Logistics' requests", "العمل على طلبات اللوجستيات"),
     Perm.PIPELINE_MEDIA: PermInfo("club", "Work Media's requests", "العمل على طلبات الإعلام"),
+    Perm.PIPELINE_VIEW_ALL: PermInfo("club", "See all departments' requests", "عرض طلبات جميع الأقسام"),
+    Perm.PIPELINE_EDIT_SUBMITTED: PermInfo(
+        "dept", "Edit a submitted request's details", "تعديل تفاصيل طلب القسم بعد إرساله"
+    ),
+    Perm.PIPELINE_EDIT_ANY_REQUEST: PermInfo(
+        "club", "Edit any department's submitted request", "تعديل أي طلب بعد إرساله"
+    ),
+    Perm.PIPELINE_REDATE: PermInfo("dept", "Change a request's dates", "تغيير تواريخ طلب القسم"),
+    Perm.PIPELINE_REDATE_ANY: PermInfo("club", "Change any request's dates", "تغيير تواريخ أي طلب"),
+    Perm.PIPELINE_OVERRIDE_LOCKOUT: PermInfo(
+        "club", "Book or move within the lockout window", "الحجز أو النقل ضمن فترة القفل"
+    ),
+    Perm.PIPELINE_OVERRIDE_BOOKINGS: PermInfo(
+        "club", "Book over banned or taken days", "الحجز فوق الأيام المغلقة أو المحجوزة"
+    ),
+    Perm.PIPELINE_EDIT_CONFIRMATION: PermInfo(
+        "club", "Edit Logistics' confirmation after it is done", "تعديل تأكيد اللوجستيات بعد إنهائه"
+    ),
+    Perm.PIPELINE_REOPEN_TASKS: PermInfo("club", "Reopen a finished team's task", "إعادة فتح مهمة فريق بعد إنهائها"),
+    Perm.PIPELINE_EDIT_EVENT_SETTINGS: PermInfo(
+        "dept", "Edit a pipeline draft event's settings", "تعديل إعدادات مسودة الفعالية في المسار"
+    ),
+    Perm.PIPELINE_EDIT_PUBLISHED: PermInfo(
+        "dept", "Amend a published event from the pipeline", "تعديل فعالية منشورة من المسار"
+    ),
+    Perm.PIPELINE_PUBLISH_EARLY: PermInfo(
+        "club", "Publish a request before all teams finish", "نشر طلب قبل إنهاء كل الفرق"
+    ),
     Perm.UPLOADS: PermInfo("club", "Upload images and files", "رفع الصور والملفات"),
     Perm.CACHE_RESET: PermInfo("club", "Reset the leaderboard's cache", "تحديث ذاكرة لوحة الصدارة"),
     Perm.FORMS_ADMIN: PermInfo("club", "Maintain Google Forms syncing", "صيانة مزامنة نماذج Google"),

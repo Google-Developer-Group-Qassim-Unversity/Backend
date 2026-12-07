@@ -590,7 +590,7 @@ def delete_event(session: Session, event_id: int):
     return event
 
 
-def update_event(session: Session, event_id: int, event_data: Events_model):
+def update_event(session: Session, event_id: int, event_data: Events_model, *, keep_meeting_url: bool = False):
     existing_event = session.scalar(select(Events).where(Events.id == event_id))
     if not existing_event:
         return None
@@ -633,8 +633,9 @@ def update_event(session: Session, event_id: int, event_data: Events_model):
         existing_event.image_url = event_data.image_url
         # meeting_url is owned by update_event_meeting_url, and the edit form does not
         # carry it, so it otherwise survives untouched here. Except: once the event stops
-        # being online, a leftover link must not silently reappear if it goes online again.
-        if event_data.location_type != EventsLocationType.ONLINE:
+        # being online, a leftover link must not silently reappear if it goes online again
+        # (hybrid pipeline events stay ON_SITE with a Meet link and pass keep_meeting_url=True).
+        if event_data.location_type != EventsLocationType.ONLINE and not keep_meeting_url:
             existing_event.meeting_url = None
         session.flush()
         return existing_event
