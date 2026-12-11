@@ -173,7 +173,8 @@ def test_bonuses_migration_preserves_points_pushes_and_penalties(downgrade_drill
                 ("department", next_semester, 91): 10,
             }
 
-        command.upgrade(config, AFTER)
+        # Head, not AFTER: _current_totals runs today's points queries, which read logs.points (GDG-25).
+        command.upgrade(config, "head")
 
         with engine.connect() as conn:
             assert _current_totals(conn) == before
@@ -285,7 +286,8 @@ def test_bonuses_migration_preserves_points_pushes_and_penalties(downgrade_drill
                 {"type": "custom", "log_id": 100},
                 {"type": "custom", "log_id": 104},
             ]
-        command.upgrade(config, AFTER)
+        # Head, not AFTER: _current_totals runs today's points queries, which read logs.points (GDG-25).
+        command.upgrade(config, "head")
         with engine.connect() as conn:
             assert _current_totals(conn) == before
         command.upgrade(config, "head")
@@ -400,7 +402,8 @@ def test_bonuses_migration_handles_email_jobs_real_none_events_and_detached_requ
             before = _legacy_totals(conn)
             assert before == {("member", sem_id, 91): 7, ("department", sem_id, 91): 50, ("department", sem_id, 92): 10}
 
-        command.upgrade(config, AFTER)
+        # Head, not AFTER: _current_totals runs today's points queries, which read logs.points (GDG-25).
+        command.upgrade(config, "head")
 
         with engine.connect() as conn:
             assert _current_totals(conn) == before

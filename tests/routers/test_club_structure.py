@@ -423,7 +423,7 @@ def test_a_department_with_points_stays_in_the_semester(sign_in, club, db_sessio
     )
     db_session.add(event)
     db_session.flush()
-    log = Logs(action_id=seed_refs.dept_action.id, event_id=event.id)
+    log = Logs(action_id=seed_refs.dept_action.id, event_id=event.id, points=seed_refs.dept_action.points)
     db_session.add(log)
     db_session.flush()
     db_session.add(DepartmentsLogs(department_id=club.design.id, log_id=log.id))

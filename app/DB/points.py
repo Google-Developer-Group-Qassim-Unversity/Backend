@@ -6,11 +6,10 @@ _MEMBERS_POINTS_BASE_QUERY = """
         WITH event_pts AS (
             SELECT
                 ml.member_id AS member_id,
-                SUM(COALESCE(a.points, 0) + COALESCE(mods.mod_value_sum, 0)) AS pts
+                SUM(l.points + COALESCE(mods.mod_value_sum, 0)) AS pts
             FROM members_logs ml
             JOIN logs l ON l.id = ml.log_id
             JOIN events e ON e.id = l.event_id
-            LEFT JOIN actions a ON a.id = l.action_id
             LEFT JOIN (
                 SELECT mo.log_id AS log_id,
                     SUM(CASE WHEN mo.type = 'discount' THEN -(ABS(COALESCE(mo.value, 0)))
@@ -86,7 +85,7 @@ def get_member_points_history_semester(session: Session, semester_id: str, membe
                 e.name AS title,
                 GROUP_CONCAT(DISTINCT a.action_name ORDER BY a.action_name ASC SEPARATOR ', ') AS label_en,
                 GROUP_CONCAT(DISTINCT a.ar_action_name ORDER BY a.action_name ASC SEPARATOR ', ') AS label_ar,
-                SUM(COALESCE(a.points, 0) + COALESCE(lm.mod_value_sum, 0)) AS points,
+                SUM(l.points + COALESCE(lm.mod_value_sum, 0)) AS points,
                 e.start_datetime AS occurred_at,
                 e.end_datetime AS end_datetime,
                 e.id AS event_id,
@@ -146,11 +145,10 @@ _DEPARTMENTS_POINTS_BASE_QUERY = """
         WITH event_pts AS (
             SELECT
                 dl.department_id AS department_id,
-                SUM((COALESCE(a.points, 0) + COALESCE(m.bonus, 0)) - COALESCE(m.discount, 0)) AS pts
+                SUM((l.points + COALESCE(m.bonus, 0)) - COALESCE(m.discount, 0)) AS pts
             FROM departments_logs dl
             JOIN logs l ON l.id = dl.log_id
             JOIN events e ON e.id = l.event_id
-            LEFT JOIN actions a ON a.id = l.action_id
             LEFT JOIN (
                 SELECT modifications.log_id AS log_id,
                     SUM(CASE WHEN modifications.type = 'bonus' THEN COALESCE(modifications.value, 0) ELSE 0 END) AS bonus,
@@ -240,7 +238,7 @@ def get_department_points_history_semester(session: Session, semester_id: str, d
                 e.name AS title,
                 a.action_name AS label_en,
                 a.ar_action_name AS label_ar,
-                SUM(COALESCE(a.points, 0) + COALESCE(lm.mod_value_sum, 0)) AS points,
+                SUM(l.points + COALESCE(lm.mod_value_sum, 0)) AS points,
                 e.start_datetime AS occurred_at,
                 e.end_datetime AS end_datetime,
                 e.id AS event_id,
