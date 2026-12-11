@@ -35,11 +35,11 @@ def get_member_logs(session: Session, member_id: int, log_id: int):
 
 
 def get_log_points(session: Session, log_id: int) -> int:
-    """What one member's row on this log is worth: the action's points plus the log's bonus or discount.
+    """What one member's row on this log is worth: the log's snapshotted points plus its bonus or discount.
 
     The same rule as the points queries in app/DB/points.py.
     """
-    base = session.scalar(select(Actions.points).join(Logs, Logs.action_id == Actions.id).where(Logs.id == log_id))
+    base = session.scalar(select(Logs.points).where(Logs.id == log_id))
     modifier = session.scalar(
         select(
             func.coalesce(
@@ -57,10 +57,11 @@ def get_log_points(session: Session, log_id: int) -> int:
 
 
 def create_log(session: Session, event_id: int, action_id: int):
-    action = select(Actions).where(Actions.id == action_id)
-    if not session.scalar(action):
+    """A log on the event for this action, worth the action's points as they are now (GDG-25)."""
+    action = session.scalar(select(Actions).where(Actions.id == action_id))
+    if not action:
         raise ActionNotFound(action_id)
-    new_log = Logs(event_id=event_id, action_id=action_id)
+    new_log = Logs(event_id=event_id, action_id=action_id, points=action.points)
     session.add(new_log)
     session.flush()
     return new_log
@@ -69,13 +70,10 @@ def create_log(session: Session, event_id: int, action_id: int):
 def set_log_points(session: Session, log: Logs, points: int) -> None:
     """Set an absolute total using the shared log's existing adjustment rows.
 
-    The caller holds the event lock. Replacing the delta from the action's
-    base prevents repeated saves from accumulating bonuses or discounts.
+    The caller holds the event lock. Replacing the delta from the log's
+    snapshotted base prevents repeated saves from accumulating bonuses or discounts.
     """
-    base = session.scalar(select(Actions.points).where(Actions.id == log.action_id))
-    if base is None:
-        raise ActionNotFound(log.action_id)
-    set_log_adjustment(session, log, points - base)
+    set_log_adjustment(session, log, points - log.points)
 
 
 def set_log_adjustment(session: Session, log: Logs, delta: int) -> None:
@@ -128,11 +126,22 @@ def get_logs_by_event_id(session: Session, event_id: int):
 
 
 def update_log_action_id(session: Session, log_id: int, new_action_id: int):
+    """Move the log to another action, re-snapshotting the points from that action.
+
+    Saving the same action again keeps the old snapshot, so re-saving an old
+    event never pulls in points that changed after it happened (GDG-25).
+    """
     stmt = select(Logs).where(Logs.id == log_id)
     log = session.scalar(stmt)
     if not log:
         return None
+    if log.action_id == new_action_id:
+        return log
+    action = session.scalar(select(Actions).where(Actions.id == new_action_id))
+    if not action:
+        raise ActionNotFound(new_action_id)
     log.action_id = new_action_id
+    log.points = action.points
     session.flush()
     return log
 
@@ -216,7 +225,7 @@ def get_custom_department_points_by_event(session: Session, event_id: int):
     """
     Retrieve all custom department points for a specific event.
     Returns logs with event, action, modification (if any), and department details.
-    For predefined actions without modifications, points come from the action itself.
+    For predefined actions without modifications, points come from the log's snapshot of the action.
     """
     query = (
         session.query(
@@ -227,7 +236,7 @@ def get_custom_department_points_by_event(session: Session, event_id: int):
             Events.end_datetime,
             Actions.id.label("action_id"),
             Actions.action_name,
-            Actions.points.label("action_points"),
+            Logs.points.label("action_points"),
             Modifications.type.label("mod_type"),
             Modifications.value.label("mod_value"),
             func.JSON_ARRAYAGG(DepartmentsLogs.department_id).label("department_ids"),
@@ -245,7 +254,7 @@ def get_custom_department_points_by_event(session: Session, event_id: int):
             Events.end_datetime,
             Actions.id,
             Actions.action_name,
-            Actions.points,
+            Logs.points,
             Modifications.type,
             Modifications.value,
         )
@@ -317,7 +326,7 @@ def get_custom_member_points_by_event(session: Session, event_id: int):
             Events.end_datetime,
             Actions.id.label("action_id"),
             Actions.action_name,
-            Actions.points.label("action_points"),
+            Logs.points.label("action_points"),
             Modifications.type.label("mod_type"),
             Modifications.value.label("mod_value"),
             func.JSON_ARRAYAGG(MembersLogs.member_id).label("member_ids"),
@@ -335,7 +344,7 @@ def get_custom_member_points_by_event(session: Session, event_id: int):
             Events.end_datetime,
             Actions.id,
             Actions.action_name,
-            Actions.points,
+            Logs.points,
             Modifications.type,
             Modifications.value,
         )

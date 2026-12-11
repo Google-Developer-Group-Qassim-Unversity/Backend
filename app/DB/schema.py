@@ -45,6 +45,8 @@ this DB has 2 main functions
 # How points work:
     pretty simple actually, the main table is members_logs/departments_logs which link members/departments to a 'log'
     a 'log' represents an 'action' taken on an events actions have a point value
+    the log keeps its own copy of the action's points (logs.points), taken when the log is created,
+    so changing an action's points later only affects new events, never past ones
     for example: if we have an action for 'attended course' worth 6 points, the way we give a member points for this action is by creating a member_log connecting the member_id and a log
     this log is linked to the 'attended course' action and to the event 'course 1'
     this way many member can get points for the same action and event.
@@ -645,6 +647,11 @@ class Logs(Base):
     id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True)
     action_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
     event_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    # The action's points when this log was created or its action last changed
+    # (GDG-25). Points are always read from here, never from actions.points, so
+    # editing an action's points never changes what past events were worth.
+    # Signed, so adding a discount larger than the base never overflows in MySQL.
+    points: Mapped[int] = mapped_column(INTEGER, nullable=False)
 
     action: Mapped["Actions"] = relationship("Actions", back_populates="logs")
     event: Mapped[Optional["Events"]] = relationship("Events", back_populates="logs")

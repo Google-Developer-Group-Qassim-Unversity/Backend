@@ -127,7 +127,7 @@ def test_leaderboard_does_not_cartesian_multiply_events_and_bonuses(admin_points
         )
         db_session.add(ev)
         db_session.flush()
-        log = Logs(action_id=seed_refs.member_action.id, event_id=ev.id)
+        log = Logs(action_id=seed_refs.member_action.id, event_id=ev.id, points=seed_refs.member_action.points)
         db_session.add(log)
         db_session.flush()
         db_session.add(MembersLogs(member_id=seed_refs.ahmed.id, log_id=log.id, date=datetime(2026, 7, idx + 1, 10, 0)))

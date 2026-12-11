@@ -251,7 +251,7 @@ def attendance_log(session, event: Events, points: int = 5) -> Logs:
     )
     session.add(action)
     session.flush()
-    log = Logs(action_id=action.id, event_id=event.id)
+    log = Logs(action_id=action.id, event_id=event.id, points=action.points)
     session.add(log)
     session.flush()
     return log

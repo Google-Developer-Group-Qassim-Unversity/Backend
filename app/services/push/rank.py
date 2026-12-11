@@ -6,8 +6,8 @@ The board is the app's Points tab: ``GET /points/members/total``
 unranked. A member's standing is ``first`` at rank 1 (a shared #1 too),
 ``top5`` at rank 5 or better (a shared #5 too), else ``out``.
 
-Points change in a dozen places (attendance, custom points, event and
-catalogue edits, an account deletion), and a member leaves the top 5 when
+Points change in a dozen places (attendance, custom points, event points
+edits, an account deletion), and a member leaves the top 5 when
 others pass them. So nothing hooks the writes: a sweep rule looks at the whole
 board, and a bulk award is one look, one push per member per change of
 standing however many rows it wrote.

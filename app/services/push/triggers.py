@@ -28,7 +28,6 @@ from sqlalchemy.orm import Session
 from app.config import config
 from app.DB import push as push_queries
 from app.DB.schema import (
-    Actions,
     Bonuses,
     BonusGrantRecipients,
     BonusGrants,
@@ -80,11 +79,11 @@ def day_start(event: Events, day: int) -> datetime:
 
 
 def log_points(session: Session, log_id: int) -> int:
-    """One attendance (or custom-points entry) on this log is worth: the action's points plus its bonus or discount.
+    """One attendance (or custom-points entry) on this log is worth: the log's snapshotted points plus its bonus or discount.
 
-    The same rule as the ``members_points`` view.
+    The same rule as the points queries in app/DB/points.py.
     """
-    base = session.scalar(select(Actions.points).join(Logs, Logs.action_id == Actions.id).where(Logs.id == log_id))
+    base = session.scalar(select(Logs.points).where(Logs.id == log_id))
     modifier = session.scalar(
         select(
             func.coalesce(
