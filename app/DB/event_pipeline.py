@@ -222,3 +222,11 @@ def delete_request(session: Session, request: EventRequests) -> None:
 def get_request_for_event(session: Session, event_id: int) -> EventRequests | None:
     """The pipeline request that published ``event_id``, if one did."""
     return session.scalar(select(EventRequests).where(EventRequests.event_id == event_id))
+
+
+def get_requests_for_events(session: Session, event_ids: list[int]) -> dict[int, EventRequests]:
+    """Map each event id to the pipeline request linked to it, in one query."""
+    if not event_ids:
+        return {}
+    rows = session.scalars(select(EventRequests).where(EventRequests.event_id.in_(event_ids))).all()
+    return {row.event_id: row for row in rows if row.event_id is not None}

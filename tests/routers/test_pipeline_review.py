@@ -125,7 +125,7 @@ def test_design_done_sends_to_media_and_all_three_make_it_ready(pipeline, world)
 
     as_(pipeline, world, "media")
     assert [i["team"] for i in pipeline.client.get("/pipeline/inbox").json()] == ["media"]
-    body = pipeline.client.post(url(world, "/tasks/media/complete")).json()
+    body = finish(pipeline, world["request_id"], "media").json()
     assert body["stage"] == "ready"
 
     as_(pipeline, world, "ai")

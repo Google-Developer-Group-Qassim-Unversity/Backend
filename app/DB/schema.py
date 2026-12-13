@@ -1621,6 +1621,9 @@ class EventRequestTasks(Base):
     notion_sync_pending: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
     notion_synced_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     notion_error: Mapped[Optional[str]] = mapped_column(TEXT(charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
+    # Delivery points (GDG-59, app/services/pipeline_kpi.py): the items the team ticked,
+    # whether it first finished on time, and the bonus grant holding its points.
+    kpi: Mapped[Optional[dict]] = mapped_column(JSON)
 
     done_by_member: Mapped[Optional["Members"]] = relationship("Members")
 
@@ -2254,3 +2257,29 @@ class GoogleOAuthCredentials(Base):
     updated_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
 
     connector: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[connected_by], passive_deletes=True)
+
+
+class MonthlyTargets(Base):
+    """A month's target points for the departments (GDG-59): 0 to 50 each, set by a super admin.
+
+    The points themselves are grants on ``bonus_id``, one per department, so they
+    count in the department totals like any bonus.
+    """
+
+    __tablename__ = "monthly_targets"
+    __table_args__ = (
+        ForeignKeyConstraint(["bonus_id"], ["bonuses.id"], name="fk_monthly_targets_bonus", ondelete="CASCADE"),
+        ForeignKeyConstraint(["set_by"], ["members.id"], name="fk_monthly_targets_set_by", ondelete="SET NULL"),
+        Index("uq_monthly_targets_month", "month", unique=True),
+        Index("fk_monthly_targets_bonus", "bonus_id"),
+        Index("fk_monthly_targets_set_by", "set_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    # The first day of the month.
+    month: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    bonus_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    set_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    set_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+
+    setter: Mapped[Optional["Members"]] = relationship("Members")

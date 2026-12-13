@@ -53,6 +53,9 @@ class BonusGrantInput(BaseClassModel):
     recipient_type: Literal["member", "department"]
     points: int
     source_action_id: int | None = None
+    # With a ``source_action_id``, the action's points win unless this is true;
+    # then ``points`` is kept (Admin's "change it for this grant only").
+    points_override: bool = False
     label_en: str | None = Field(default=None, max_length=150)
     label_ar: str | None = Field(default=None, max_length=150)
     member_ids: list[int] = Field(default_factory=list)
@@ -116,6 +119,8 @@ class UpdateBonusRequest(BaseClassModel):
     given_at: datetime | None = None
     is_public: bool | None = None
     semester_id: str | None = None
+    # Sent explicitly (a number or null), it links the bonus to that event or unlinks it.
+    event_id: int | None = None
     grants: list[BonusGrantInput] | None = Field(default=None, min_length=1)
 
     @field_validator("title")
@@ -158,6 +163,8 @@ class BonusSummaryResponse(BaseClassModel):
     member_count: int
     department_count: int
     created_at: datetime
+    created_by: int | None = None
+    grants: list["BonusGrantResponse"] = Field(default_factory=list)
 
 
 class BonusDetailResponse(BaseClassModel):
@@ -189,8 +196,8 @@ def _resolve_grant_fields(session: Session, item: BonusGrantInput) -> tuple[int,
     """Resolve (points, source_action_id, label_en, label_ar) for a grant input.
 
     When ``source_action_id`` is provided, validate the template action and
-    snapshot its points & bilingual labels (ignoring any conflicting manual
-    points so template actions stay authoritative at creation time).
+    snapshot its points & bilingual labels. The action's points win over
+    ``points`` unless ``points_override`` is set.
     """
     if item.source_action_id is not None:
         action: Actions | None = actions_queries.get_action_by_id(session, item.source_action_id)
@@ -199,7 +206,7 @@ def _resolve_grant_fields(session: Session, item: BonusGrantInput) -> tuple[int,
                 status_code=status.HTTP_404_NOT_FOUND, detail=f"Action with id {item.source_action_id} not found"
             )
         return (
-            int(action.points),
+            item.points if item.points_override else int(action.points),
             action.id,
             (item.label_en or action.action_name).strip() or None,
             (item.label_ar or action.ar_action_name).strip() or None,
@@ -245,7 +252,7 @@ def _sync_grants(session: Session, bonus: Bonuses, grant_inputs: list[BonusGrant
             and item.source_action_id == existing.source_action_id
             and item.source_action_id is not None
         ):
-            points = existing.points
+            points = item.points if item.points_override else existing.points
             source_action_id = existing.source_action_id
             cleaned_en = item.label_en.strip() if item.label_en is not None else None
             cleaned_ar = item.label_ar.strip() if item.label_ar is not None else None
@@ -318,24 +325,22 @@ def list_bonuses(
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=BonusDetailResponse)
 def create_bonus(body: CreateBonusRequest, session: DB, member: CurrentMember, background_tasks: BackgroundTasks):
+    # A bonus linked to an event keeps its own title and date (shipped app builds
+    # send the event's name and start, so they get what they always got) and
+    # follows the event's semester.
     event = None
     if body.event_id is not None:
         event = events_queries.get_event_by_id(session, body.event_id, for_update=True)
         semester_id = event.semester_id
-        title = event.name
-        given_at = event.start_datetime
     else:
-        semester = semester_for_event(session, body.given_at, body.semester_id)
-        semester_id = semester.id
-        title = body.title.strip()
-        given_at = body.given_at
+        semester_id = semester_for_event(session, body.given_at, body.semester_id).id
 
     bonus = bonuses_queries.create_bonus(
         session,
-        title=title,
+        title=body.title.strip(),
         semester_id=semester_id,
-        given_at=given_at,
-        is_public=body.is_public if event is None else True,
+        given_at=body.given_at,
+        is_public=body.is_public,
         event_id=event.id if event is not None else None,
         created_by=member.id,
     )
@@ -360,7 +365,8 @@ def get_event_bonuses(event_id: int, session: DB):
         event_name=event.name,
         start_datetime=event.start_datetime,
         end_datetime=event.end_datetime,
-        bonus_id=bonuses[0].id if bonuses else None,
+        # The public container; a hidden one holds the teams' delivery points.
+        bonus_id=next((b.id for b in bonuses if b.is_public), bonuses[0].id if bonuses else None),
         grants=[BonusGrantResponse.model_validate(g) for g in grants],
     )
 
@@ -371,18 +377,20 @@ def upsert_event_bonuses(
 ):
     event = events_queries.get_event_by_id(session, event_id, for_update=True)
     containers = bonuses_queries.get_bonuses_by_event_id(session, event_id)
-    if body.grants and not containers:
-        containers = [
-            bonuses_queries.create_bonus(
-                session,
-                title=event.name,
-                semester_id=event.semester_id,
-                given_at=event.start_datetime,
-                is_public=True,
-                event_id=event.id,
-                created_by=member.id,
-            )
-        ]
+    # New grants go in the event's public container. The teams' delivery points
+    # (app/services/pipeline_kpi.py) sit in a hidden one, which must not take them.
+    public = next((bonus for bonus in containers if bonus.is_public), None)
+    if public is None and any(item.id is None for item in body.grants):
+        public = bonuses_queries.create_bonus(
+            session,
+            title=event.name,
+            semester_id=event.semester_id,
+            given_at=event.start_datetime,
+            is_public=True,
+            event_id=event.id,
+            created_by=member.id,
+        )
+        containers = [*containers, public]
 
     # Keep each grant in its original container. Moving grants and deleting
     # their containers would cascade-delete push history.
@@ -391,7 +399,7 @@ def upsert_event_bonuses(
     for item in body.grants:
         if item.id is not None and item.id not in container_by_grant:
             raise HTTPException(status_code=422, detail="Invalid grant ID for this event")
-        container_id = container_by_grant[item.id] if item.id is not None else containers[0].id
+        container_id = container_by_grant[item.id] if item.id is not None else public.id  # type: ignore[union-attr]
         inputs_by_container[container_id].append(item)
 
     pushed = False
@@ -423,14 +431,22 @@ def update_bonus(bonus_id: str, body: UpdateBonusRequest, session: DB, backgroun
     if bonus is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Bonus with id {bonus_id} not found")
 
-    if body.title is not None and bonus.event_id is None:
+    if "event_id" in body.model_fields_set and body.event_id != bonus.event_id:
+        if body.event_id is None:
+            bonus.event_id = None
+            bonus.semester_id = semester_for_event(session, body.given_at or bonus.given_at, body.semester_id).id
+        else:
+            event = events_queries.get_event_by_id(session, body.event_id, for_update=True)
+            bonus.event_id = event.id
+            bonus.semester_id = event.semester_id
+    if body.title is not None:
         bonus.title = body.title.strip()
-    if body.is_public is not None and bonus.event_id is None:
+    if body.is_public is not None:
         bonus.is_public = 1 if body.is_public else 0
-    if body.given_at is not None and bonus.event_id is None and body.given_at != bonus.given_at:
+    if body.given_at is not None and body.given_at != bonus.given_at:
         if body.given_at.date() != bonus.given_at.date():
             bonus.legacy_end_datetime = None
-            if body.semester_id is None:
+            if body.semester_id is None and bonus.event_id is None:
                 bonus.semester_id = semester_for_event(session, body.given_at).id
         bonus.given_at = body.given_at
     if body.semester_id is not None and bonus.event_id is None:

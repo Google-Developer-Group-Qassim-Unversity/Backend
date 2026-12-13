@@ -203,7 +203,7 @@ def test_deleting_a_published_event_takes_everything_with_it(pipeline, world):
     grant = pipeline.session.get(BonusGrants, penalty.applied_bonus_grant_id)
     assert grant is not None
     bonus = pipeline.session.get(Bonuses, grant.bonus_id)
-    assert bonus is not None and bonus.event_id == event_id
+    assert bonus is not None and bonus.event_id == event_id and bonus.is_public
     log_ids = pipeline.session.scalars(select(Logs.id).where(Logs.event_id == event_id)).all()
     bonus_id = bonus.id
     grant_id = grant.id
@@ -215,9 +215,10 @@ def test_deleting_a_published_event_takes_everything_with_it(pipeline, world):
     assert counts["event_requests"] == 1
     assert counts["event_request_tasks"] == 3
     assert counts["pipeline_penalties"] == 1
-    assert counts["bonuses"] == 1
-    assert counts["bonus_grants"] == 1
-    assert counts["bonus_grant_recipients"] == 1
+    # The penalty's public bonus, and the hidden one holding the three teams' delivery points.
+    assert counts["bonuses"] == 2
+    assert counts["bonus_grants"] == 4
+    assert counts["bonus_grant_recipients"] == 4
     response = pipeline.client.delete(f"/events/{event_id}")
     assert response.status_code == 200, response.text
 
@@ -274,7 +275,7 @@ def test_the_event_is_what_logistics_confirmed(pipeline, world):
     )
     assert pipeline.client.put(f"{url}/deliverables/logistics", json={"deliverable": confirmation}).status_code == 200
     assert pipeline.client.post(f"{url}/tasks/logistics/complete").status_code == 200
-    assert pipeline.client.post(f"{url}/tasks/media/complete").status_code == 200
+    assert finish(pipeline, world["request_id"], "media").status_code == 200
 
     event = pipeline.session.get(Events, publish(pipeline, world).json()["event_id"])
     assert (event.start_datetime, event.end_datetime) == (datetime(2026, 7, 27, 13, 0), datetime(2026, 7, 27, 15, 30))

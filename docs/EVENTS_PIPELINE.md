@@ -109,13 +109,50 @@ JSON on the team's `event_request_tasks` row (`deliverable`,
 - **Design uploads the poster** (`POST .../poster`, PNG/JPEG/WebP up to
   10 MB, stored in R2 under `event-images/`). Design can replace it until the
   event is published.
-- **Media says where it shared the event**: X, Instagram, TikTok, or
-  `other` with its name in `other_platform`, each with the post's link in
-  `links` if it has one (`PUT .../deliverables/media` saves a draft; it
-  opens empty). All of it is optional, so "Mark done" works with nothing
-  ticked; a ticked `other` needs its name (`share.other_platform`) and a link
-  must be a web link (`share.links.<platform>`). Media's `task_done` history
-  keeps the platforms; its draft saves leave no history.
+- **Design hands over the presentation template** (`POST .../template`: a
+  PDF or PowerPoint file up to 30 MB, stored in R2 under `event-templates/`,
+  or a `url` form field such as a Google Slides link; `DELETE .../template`
+  takes it back). Optional, until the event's last day. It is
+  `template_url` and `template_name` on Design's deliverable, next to the
+  poster.
+- **Media says where it shared the event**: the club's WhatsApp and Telegram
+  channels (`whatsapp_telegram`), X, Instagram, TikTok, or `other` with its
+  name in `other_platform`, each with the post's link in `links` if it has
+  one (`PUT .../deliverables/media` saves a draft; it opens empty). WhatsApp
+  and Telegram are required (`share.whatsapp_telegram`); the rest is
+  optional. A ticked `other` needs its name (`share.other_platform`) and a
+  link must be a web link (`share.links.<platform>`). Media's `task_done`
+  history keeps the platforms; its draft saves leave no history.
+
+## Delivery points
+
+Design, Logistics and Media earn up to 50 points on each event they work
+(GDG-59; `app/services/pipeline_kpi.py` has the rubric). Items come from
+what the team hands over (poster, confirmation, WhatsApp + Telegram, the
+template, the Meet link, each platform), from finishing on time (Design a day
+before the event, Logistics three, Media two; decided the first time the team
+finishes), and from extras the team ticks on the request
+(`PUT .../tasks/{team}/extras/{item}`: hospitality, bus, organisation,
+campaign, coverage; organisation and coverage open on the event's last day).
+An item that doesn't fit the event (the bus without an on-site day, the Meet
+link without an online one) doesn't count towards the maximum. Everything
+locks three days after the event's last day.
+
+- The request's `kpi` shows each team's items and total to whoever holds
+  `kpi.view` (super admins by default); each task's `extras` lists its ticks
+  for the team, and `actions.can_tick` says which teams can tick now.
+- The ticks, the on-time result and the grant id live in the task's `kpi`
+  JSON. Ticks leave no history.
+- Publishing grants each team's total to its department, as grants on one
+  hidden bonus attached to the event: they count in the department's total
+  without a line in public history. Later ticks, the template, or a team
+  finishing after publish update the grants until the lock. A cancelled
+  request earns nothing.
+- `GET /kpi/targets?month=YYYY-MM` and `PUT /kpi/targets/{month}`
+  (`kpi.targets`) give every leaderboard department of that month's semester
+  0 to 50 target points, on one hidden bonus per month (`monthly_targets`),
+  and show what each earned from delivery points on events that started that
+  month.
 
 ## Who did what
 

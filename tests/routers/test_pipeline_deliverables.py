@@ -335,10 +335,15 @@ def share(pipeline, world, **deliverable):
     return pipeline.client.put(url(world, "/deliverables/media"), json={"deliverable": deliverable})
 
 
-def test_media_opens_with_nothing_shared_and_can_finish_so(pipeline, at_media):
+def test_media_opens_with_nothing_shared_and_needs_whatsapp_and_telegram(pipeline, at_media):
     task = media_task(pipeline.client.get(url(at_media)).json())
     assert task["deliverable"] == {"platforms": [], "other_platform": None, "links": {}}
-    assert task["deliverable_missing"] == []
+    assert task["deliverable_missing"] == ["share.whatsapp_telegram"]
+    response = pipeline.client.post(url(at_media, "/tasks/media/complete"))
+    assert response.status_code == 422
+    assert response.json()["code"] == "incomplete"
+
+    share(pipeline, at_media, platforms=["whatsapp_telegram"])
     assert pipeline.client.post(url(at_media, "/tasks/media/complete")).status_code == 200
 
 
@@ -346,12 +351,12 @@ def test_media_keeps_where_it_shared_with_the_links(pipeline, db_session, at_med
     body = share(
         pipeline,
         at_media,
-        platforms=["tiktok", "x", "instagram", "x"],
+        platforms=["tiktok", "x", "instagram", "x", "whatsapp_telegram"],
         links={"x": " https://x.com/gdgq/status/1 ", "tiktok": ""},
     ).json()
     # The form's order, each once; a blank link is no link.
     assert media_task(body)["deliverable"] == {
-        "platforms": ["x", "instagram", "tiktok"],
+        "platforms": ["whatsapp_telegram", "x", "instagram", "tiktok"],
         "other_platform": None,
         "links": {"x": "https://x.com/gdgq/status/1"},
     }
@@ -362,7 +367,7 @@ def test_media_keeps_where_it_shared_with_the_links(pipeline, db_session, at_med
             PipelineHistory.action == PipelineHistoryAction.TASK_DONE,
         )
     ).all()
-    assert {"team": "media", "platforms": ["x", "instagram", "tiktok"]} in done
+    assert {"team": "media", "platforms": ["whatsapp_telegram", "x", "instagram", "tiktok"]} in done
 
 
 def test_an_unticked_platform_keeps_no_link_or_name(pipeline, at_media):
@@ -373,7 +378,9 @@ def test_an_unticked_platform_keeps_no_link_or_name(pipeline, at_media):
 
 
 def test_somewhere_else_needs_its_name_and_a_link_must_be_a_link(pipeline, at_media):
-    body = share(pipeline, at_media, platforms=["other", "instagram"], links={"instagram": "my story"}).json()
+    body = share(
+        pipeline, at_media, platforms=["whatsapp_telegram", "other", "instagram"], links={"instagram": "my story"}
+    ).json()
     assert media_task(body)["deliverable_missing"] == ["share.other_platform", "share.links.instagram"]
     response = pipeline.client.post(url(at_media, "/tasks/media/complete"))
     assert response.status_code == 422
@@ -382,7 +389,7 @@ def test_somewhere_else_needs_its_name_and_a_link_must_be_a_link(pipeline, at_me
     share(
         pipeline,
         at_media,
-        platforms=["other", "instagram"],
+        platforms=["whatsapp_telegram", "other", "instagram"],
         other_platform="LinkedIn",
         links={"instagram": "https://instagram.com/p/1"},
     )

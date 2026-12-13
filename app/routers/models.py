@@ -80,10 +80,13 @@ class EventsWithContentLinks_model(Events_model):
     effective_registration_status: EffectiveRegistrationStatus = "none"
     is_registration_open: bool = False
     google_responders_url: str | None = None
-    # Set on ``GET /events/{id}`` while an events-pipeline request is still shaping
-    # this (draft) event: it is changed and published from that request.
+    department_id: int | None = None
+    department_name: str | None = None
+    department_ar_name: str | None = None
+    # Set on ``GET /events/`` and ``GET /events/{id}`` for staff while an events-pipeline
+    # request is still shaping this (draft) event: it is changed and published from that request.
     in_pipeline_request_id: str | None = None
-    # Set on ``GET /events/{id}`` for staff whenever this event came from a pipeline request (draft or published).
+    # Set on ``GET /events/`` and ``GET /events/{id}`` for staff whenever this event came from a pipeline request.
     pipeline_request_id: str | None = None
 
 
