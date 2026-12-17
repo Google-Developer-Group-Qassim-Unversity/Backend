@@ -85,8 +85,10 @@ The backend's `resolve_member` finds the member by `metadata.uni_id`, then
 
 Same Google account for Forms, same Cloudflare R2 bucket, same wallet signing
 identity, same `send-certificates` service. An upload from staging lands in the
-production bucket, and a Google Form created from staging is a real form on the
-club's account.
+production bucket, and a Google Form created from staging is real on the
+club's account. Staging does not share production's Notion Design board: leave
+`NOTION_DESIGN_DATABASE_ID` unset on staging or point it at a dedicated staging
+database.
 
 ## Refreshing the database
 

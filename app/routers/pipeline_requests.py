@@ -383,11 +383,17 @@ def redate_event_request(
     """New dates for a request; a draft gets a fresh 24-hour hold."""
     with service.booking_lock(session):
         request = service.get_request_for(session, caller, request_id, lock=True)
+        old_dates = (request.start_date, request.end_date)
         bumped, emails = service.redate(session, caller, request, body.start_date, body.end_date, body.bumps)
         session.commit()
     _after_bumps(session, background_tasks, bumped, emails)
     notion.sync_after_commit(background_tasks, request)
     pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    if old_dates != (request.start_date, request.end_date):
+        logistics = service.get_task(request, PipelineTeam.LOGISTICS)
+        if logistics is not None and logistics.deliverable and logistics.deliverable.get("meet_event_id"):
+            title, description = service.meet_title(request, logistics)
+            background_tasks.add_task(service.sync_meeting, request.id, dict(logistics.deliverable), title, description)
     return detail(session, caller, request)
 
 
@@ -422,7 +428,7 @@ def amend_event_request(
     if result.meet_sync is not None:
         background_tasks.add_task(service.sync_meeting, *result.meet_sync)
     if result.dropped_meet_event_id:
-        background_tasks.add_task(_drop_meeting, result.dropped_meet_event_id)
+        background_tasks.add_task(service.drop_meeting, result.dropped_meet_event_id)
     if result.push_kicked:
         background_tasks.add_task(push_delivery.kick)
     if result.cache_reset:
@@ -554,25 +560,15 @@ def generate_event_request_meet(request_id: str, session: DB, caller: CurrentCal
     except Exception:
         session.rollback()
         # Nothing refers to the event any more; a stray one on the calendar would only confuse.
-        _drop_meeting(meeting.event_id)
+        service.drop_meeting(meeting.event_id)
         raise
-    _drop_meeting(replaced)
+    service.drop_meeting(replaced)
     pipeline_calendar.sync_after_commit(background_tasks, request.id)
     if push_kicked:
         background_tasks.add_task(push_delivery.kick)
     if is_published:
         reset_leaderboard_cache_best_effort()
     return detail(session, caller, request)
-
-
-def _drop_meeting(event_id: str) -> None:
-    """Delete a calendar event the confirmation no longer points at. Best effort: it is only tidiness."""
-    if not event_id:
-        return
-    try:
-        google_meet.delete_meeting(event_id)
-    except Exception:
-        logger.exception("Could not delete the Meet calendar event %s", event_id)
 
 
 POSTER_TYPES = {"image/png", "image/jpeg", "image/webp"}
@@ -731,12 +727,19 @@ def complete_event_request_task(
     if team == PipelineTeam.LOGISTICS:
         with service.booking_lock(session):
             request = service.get_request_for(session, caller, request_id, lock=True)
+            logistics_before = service.get_task(request, team)
+            old_meet_event_id = (
+                (logistics_before.deliverable or {}).get("meet_event_id") if logistics_before is not None else None
+            )
             emails = service.complete(session, caller, request, team)
             is_published = request.stage == EventRequestStage.PUBLISHED
             session.commit()
-        # A generated Meet link's calendar event follows the confirmed times, after the commit.
+        # A generated Meet link's calendar event follows the confirmed times (or is dropped if switched on-site).
         task = service.get_task(request, team)
-        if task is not None and task.deliverable and task.deliverable.get("meet_event_id"):
+        new_meet_event_id = (task.deliverable or {}).get("meet_event_id") if task is not None else None
+        if old_meet_event_id and old_meet_event_id != new_meet_event_id:
+            background_tasks.add_task(service.drop_meeting, old_meet_event_id)
+        if task is not None and task.deliverable and new_meet_event_id:
             title, description = service.meet_title(request, task)
             background_tasks.add_task(service.sync_meeting, request.id, dict(task.deliverable), title, description)
         if is_published:
