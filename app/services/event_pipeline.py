@@ -589,6 +589,7 @@ def redate(
     is_draft = request.stage == EventRequestStage.DRAFT
     if is_draft:
         _check_one_live_hold(session, request.department_id, ignore_id=request.id)
+    old_start, old_end = request.start_date, request.end_date
     bumped = _check_bookable(session, caller, start, end, request.id, bumps or {})
     history.record(
         session,
@@ -596,7 +597,7 @@ def redate(
         caller.member,
         request,
         {
-            "from": [d.isoformat() if d else None for d in (request.start_date, request.end_date)],
+            "from": [d.isoformat() if d else None for d in (old_start, old_end)],
             "to": [start.isoformat(), end.isoformat()],
         },
     )
@@ -624,11 +625,69 @@ def redate(
         if request.day_modes:
             conf.day_modes = {date.fromisoformat(k): v for k, v in request.day_modes.items()}
         logistics.deliverable = conf.model_dump(mode="json")
+
+    emails: list[PendingEmail | None] = [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
+    if not is_draft and (old_start, old_end) != (start, end):
+        changes = []
+        if old_start != start:
+            changes.append(
+                {"field": "start_date", "from": old_start.isoformat() if old_start else None, "to": start.isoformat()}
+            )
+        if old_end != end:
+            changes.append(
+                {"field": "end_date", "from": old_end.isoformat() if old_end else None, "to": end.isoformat()}
+            )
+        now = clock.now()
+        at_text = now.isoformat()
+        at_iso = at_text if at_text.endswith("Z") or "+" in at_text else f"{at_text}Z"
+        change_summary = {
+            "at": at_iso,
+            "actor": {"member_id": caller.member.id, "name": caller.member.name},
+            "reason": "",
+            "changes": changes,
+            "action": "notify",
+        }
+        teams_map = team_queries.get_teams(session)
+        for team in ALL_TEAMS:
+            task = get_task(request, team)
+            if task is None or task.status == EventRequestTaskStatus.BRIEF:
+                continue
+            task.last_change = dict(change_summary)
+            dept = teams_map.get(team)
+            if dept is None:
+                continue
+            notifications.notify(
+                session,
+                dept.id,
+                request,
+                PipelineNotificationKind.REQUEST_AMENDED,
+                {"team": team.value, "changes": changes},
+            )
+            emails.append(
+                notifications.department_email(
+                    session, dept.id, request, PipelineNotificationKind.REQUEST_AMENDED, caller.member, changes=changes
+                )
+            )
+        if not caller.access.holds(Perm.PIPELINE_REQUEST, request.department_id):
+            notifications.notify(
+                session, request.department_id, request, PipelineNotificationKind.REQUEST_AMENDED, {"changes": changes}
+            )
+            emails.append(
+                notifications.department_email(
+                    session,
+                    request.department_id,
+                    request,
+                    PipelineNotificationKind.REQUEST_AMENDED,
+                    caller.member,
+                    changes=changes,
+                )
+            )
+
     notion.mark(session, request)
     _changed(session, request)
     session.flush()
     logger.info("Request %s re-dated to %s..%s", request.id, start, end)
-    return bumped, [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
+    return bumped, emails
 
 
 def can_cancel(caller: Caller, request: EventRequests) -> bool:
@@ -1172,6 +1231,16 @@ def set_meet_link(
     return replaced, push_kicked
 
 
+def drop_meeting(event_id: str | None) -> None:
+    """Delete a Google Meet calendar event that the confirmation no longer points at. Best effort."""
+    if not event_id:
+        return
+    try:
+        google_meet.delete_meeting(event_id)
+    except Exception:
+        logger.exception("Could not delete the Meet calendar event %s", event_id)
+
+
 def sync_meeting(request_id: str, task_deliverable: dict, title: str, description: str | None) -> None:
     """After Logistics confirmed: move a generated link's calendar event to the confirmed times, best effort.
 
@@ -1324,6 +1393,10 @@ def _apply_confirmation(
         # Nothing differs, so there is nothing to explain; a stale reason is not kept.
         confirmation.change_reason = None
     reason = confirmation.change_reason.strip() if confirmation.change_reason else None
+    # Switching away from all online days clears any generated Meet link so the caller can drop its calendar event.
+    if "online" not in (confirmation.day_modes or {}).values():
+        confirmation.meet_link = None
+        confirmation.meet_event_id = None
     task.deliverable = confirmation.model_dump(mode="json")
     task.deliverable_version = event_deliverables.DELIVERABLE_VERSION
     if not changes:

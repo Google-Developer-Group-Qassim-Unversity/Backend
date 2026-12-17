@@ -17,6 +17,7 @@ from app.DB import pipeline_teams as team_queries
 from app.DB.schema import (
     BumpOutcome,
     EventRequests,
+    EventRequestRegistration,
     EventRequestStage,
     EventRequestTaskStatus,
     Events,
@@ -34,12 +35,14 @@ from app.services import (
     pipeline_calendar,
     pipeline_event,
     pipeline_history as history,
+    pipeline_kpi,
     pipeline_notifications as notifications,
     pipeline_notion as notion,
 )
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.dependencies import Caller
 from app.services.pipeline_notifications import PendingEmail
+from app.services.push import cases as push_cases
 
 logger = logging.getLogger(__name__)
 
@@ -223,8 +226,8 @@ def _canonical_snapshot(request: EventRequests) -> dict:
         "daily_start_time": confirmed.daily_start_time or request.daily_start_time,
         "daily_end_time": confirmed.daily_end_time or request.daily_end_time,
         "day_modes": day_modes,
-        "venue": raw_deliv.get("venue") if "venue" in raw_deliv else confirmed.venue,
-        "room": raw_deliv.get("room") if "room" in raw_deliv else confirmed.room,
+        "venue": confirmed.venue,
+        "room": confirmed.room,
         "meet_link": raw_deliv.get("meet_link") if "meet_link" in raw_deliv else confirmed.meet_link,
         "meet_event_id": raw_deliv.get("meet_event_id") if "meet_event_id" in raw_deliv else confirmed.meet_event_id,
         "is_official": None if request.is_official is None else bool(request.is_official),
@@ -380,11 +383,14 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
             if not can_amend(caller, request):
                 raise DepartmentForbidden(request.department_id)
 
+    dropped_meet_event_id: str | None = None
     if is_published:
-        _pull_live_event(session, request)
+        dropped_meet_event_id = _pull_live_event(session, request)
     before = _canonical_snapshot(request)
     stage_before = request.stage
     now = clock.now()
+    live_event = pipeline_event.get_event(session, request) if is_published else None
+    live_push_before = push_cases.event_state(live_event) if live_event is not None else None
 
     # 2. Dates & booking calendar check
     bumped: list[EventRequests] = []
@@ -461,7 +467,6 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
         queries.set_partners(session, request, partners)
 
     # 6. Keep Logistics' brief and deliverable canonically synced
-    dropped_meet_event_id: str | None = None
     logistics = pipeline.get_task(request, PipelineTeam.LOGISTICS)
     if logistics is not None:
         if touches_confirmation and logistics.brief is not None:
@@ -523,26 +528,19 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     settings_changes = {}
     if touches_settings:
         settings_payload = {k: fields[k] for k in SETTINGS_FIELDS if k in fields}
-        if is_published:
-            event = pipeline_event.get_event(session, request)
-            if event is not None:
-                from app.DB.schema import EventsLevel, EventsMeetingUrlVisibility
-
-                if "level" in settings_payload and settings_payload["level"] is not None:
-                    new_level = EventsLevel(settings_payload["level"])
-                    if event.level != new_level:
-                        settings_changes["level"] = [event.level.value, new_level.value]
-                        event.level = new_level
-                if (
-                    "meeting_url_visibility" in settings_payload
-                    and settings_payload["meeting_url_visibility"] is not None
-                ):
-                    new_vis = EventsMeetingUrlVisibility(settings_payload["meeting_url_visibility"])
-                    if event.meeting_url_visibility != new_vis:
-                        settings_changes["meeting_url_visibility"] = [event.meeting_url_visibility.value, new_vis.value]
-                        event.meeting_url_visibility = new_vis
-        else:
-            settings_changes = pipeline_event.save_settings(session, caller.member, request, settings_payload)
+        takes_reg = (
+            request.registration is not None and request.registration != EventRequestRegistration.NONE
+            if "registration" in fields
+            else None
+        )
+        settings_changes = pipeline_event.save_settings(
+            session,
+            caller.member,
+            request,
+            settings_payload,
+            allow_published=is_published,
+            takes_registrations=takes_reg,
+        )
 
     # 8. Compute diff
     after = _canonical_snapshot(request)
@@ -572,6 +570,25 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     needs_reason = bool(changes or any(a == "reopen" for a in final_actions.values()))
     if needs_reason and not reason:
         raise PipelineConflict("reason_required", "Say why this request is changing so the teams know", 422)
+
+    # 9b. Switching online/on-site (or editing venue/Meet link) on a live event or without reopening Logistics
+    # must leave the mode's required place or link populated.
+    logistics_stays_confirmed = is_published or (
+        logistics is not None
+        and logistics.status == EventRequestTaskStatus.DONE
+        and final_actions[PipelineTeam.LOGISTICS] != "reopen"
+    )
+    if logistics_stays_confirmed and ("day_modes" in fields or "venue" in fields or "meet_link" in fields):
+        modes_set = set((request.day_modes or {}).values())
+        conf_now = event_deliverables.logistics_confirmation(request, logistics) if logistics is not None else None
+        if ("day_modes" in fields or "venue" in fields) and "on_site" in modes_set:
+            venue_now = conf_now.venue if conf_now is not None else None
+            if not (venue_now and venue_now.strip()):
+                raise PipelineConflict("venue_required", "An on-site event needs a venue", 422)
+        if ("day_modes" in fields or "meet_link" in fields) and "online" in modes_set:
+            link_now = conf_now.meet_link if conf_now is not None else None
+            if not (link_now and event_deliverables.is_web_link(link_now)):
+                raise PipelineConflict("meet_link_required", "An online event needs a valid Meet link", 422)
 
     # 10. Apply team reopens and notifications (never wipes deliverables!)
     reopened_teams: list[str] = []
@@ -672,9 +689,13 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     # 14. Sync event (draft or published) + record immutable non-collapsed history + Notion + Calendar
     push_kicked = False
     if is_published:
-        push_kicked = pipeline_event.sync_published(
-            session, request, caller.member, pipeline_event.parts_for(c["field"] for c in changes)
-        )
+        parts = pipeline_event.parts_for(c["field"] for c in changes)
+        if parts:
+            push_kicked = pipeline_event.sync_published(
+                session, request, caller.member, parts, push_before=live_push_before
+            )
+        elif "meeting_url_visibility" in settings_changes and live_event is not None and live_push_before is not None:
+            push_kicked = push_cases.event_changed(session, live_event, live_push_before, None) > 0
     else:
         pipeline_event.sync(session, request)
 
@@ -790,10 +811,10 @@ def reopen_task(
 # --------------------------------------------------------------------------- sync back from /events edits
 
 
-def _pull_from_event(request: EventRequests, event: Events) -> bool:
+def _pull_from_event(request: EventRequests, event: Events) -> tuple[bool, str | None]:
     """Copy a published event's facts back onto its request, Logistics' confirmation and Design's poster.
 
-    Returns whether the poster changed.
+    Returns ``(poster_changed, dropped_meet_event_id)``.
     """
     new_start = event.start_datetime.date()
     new_end = event.end_datetime.date()
@@ -819,10 +840,13 @@ def _pull_from_event(request: EventRequests, event: Events) -> bool:
         request.day_modes = rebuilt
 
     venue, room = _split_location(event.location)
+    dropped_meet_event_id: str | None = None
     logistics = pipeline.get_task(request, PipelineTeam.LOGISTICS)
     if logistics is not None:
         if logistics.deliverable is not None:
             conf = event_deliverables.LogisticsDeliverableV1.model_validate(logistics.deliverable)
+            prev_meet_link = conf.meet_link
+            prev_meet_event_id = conf.meet_event_id
             conf.start_date = new_start
             conf.end_date = new_end
             conf.daily_start_time = request.daily_start_time
@@ -837,6 +861,9 @@ def _pull_from_event(request: EventRequests, event: Events) -> bool:
                 conf.venue = venue
                 conf.room = room
                 conf.meet_link = event.meeting_url if "online" in (request.day_modes or {}).values() else None
+            if prev_meet_event_id and conf.meet_link != prev_meet_link:
+                dropped_meet_event_id = prev_meet_event_id
+                conf.meet_event_id = None
             logistics.deliverable = conf.model_dump(mode="json")
         elif logistics.brief is not None and new_mode != "online":
             brief = dict(logistics.brief)
@@ -853,10 +880,10 @@ def _pull_from_event(request: EventRequests, event: Events) -> bool:
             design.deliverable_version = event_deliverables.DELIVERABLE_VERSION
             poster_changed = True
 
-    return poster_changed
+    return poster_changed, dropped_meet_event_id
 
 
-def _pull_live_event(session: Session, request: EventRequests) -> None:
+def _pull_live_event(session: Session, request: EventRequests) -> str | None:
     """Before a published request changes, take what members see as its starting point.
 
     Edits made on the Events page before the two-way sync existed never reached
@@ -865,7 +892,9 @@ def _pull_live_event(session: Session, request: EventRequests) -> None:
     """
     event = pipeline_event.get_event(session, request)
     if event is not None:
-        _pull_from_event(request, event)
+        _, dropped_meet_event_id = _pull_from_event(request, event)
+        return dropped_meet_event_id
+    return None
 
 
 @dataclass
@@ -873,6 +902,7 @@ class EventSyncBackResult:
     request: EventRequests
     emails: list[PendingEmail | None] = field(default_factory=list)
     meet_sync: tuple[str, dict, str, str | None] | None = None
+    dropped_meet_event_id: str | None = None
 
 
 def sync_from_event_edit(
@@ -900,12 +930,12 @@ def sync_from_event_edit(
         request.department_action_id = department_action_id
     if member_action_id is not None:
         request.member_action_id = member_action_id
-    poster_changed = _pull_from_event(request, event)
+    poster_changed, dropped_meet_event_id = _pull_from_event(request, event)
     logistics = pipeline.get_task(request, PipelineTeam.LOGISTICS)
 
     after = _canonical_snapshot(request)
     changes = _diff_snapshots(before, after)
-    if not changes and not poster_changed:
+    if not changes and not poster_changed and not dropped_meet_event_id:
         return None
 
     history.record(
@@ -968,7 +998,9 @@ def sync_from_event_edit(
         request.id,
         [c["field"] for c in changes],
     )
-    return EventSyncBackResult(request=request, emails=emails, meet_sync=meet_sync)
+    return EventSyncBackResult(
+        request=request, emails=emails, meet_sync=meet_sync, dropped_meet_event_id=dropped_meet_event_id
+    )
 
 
 def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -> EventRequests | None:
@@ -997,3 +1029,29 @@ def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -
     pipeline_calendar.mark(session, request)
     session.flush()
     return request
+
+
+def sync_from_event_restored(
+    session: Session, actor: Members, event: Events
+) -> tuple[EventRequests, str | None] | None:
+    """When a cancelled pipeline event is un-cancelled on /events, restore its request to published."""
+    request = queries.get_request_for_event(session, event.id)
+    if request is None or request.stage != EventRequestStage.CANCELLED:
+        return None
+    request.stage = EventRequestStage.PUBLISHED
+    request.cancelled_at = None
+    request.cancelled_by = None
+    _, dropped_meet_event_id = _pull_from_event(request, event)
+    history.record(
+        session,
+        PipelineHistoryAction.EVENT_SYNCED_BACK,
+        actor,
+        request,
+        {"event_id": event.id, "restored": True, "stage": ["cancelled", "published"]},
+    )
+    notion.mark(session, request)
+    pipeline_calendar.mark(session, request)
+    pipeline_kpi.sync_if_published(session, request, actor)
+    session.flush()
+    logger.info("Event %s un-cancelled; pipeline request %s restored to published", event.id, request.id)
+    return request, dropped_meet_event_id

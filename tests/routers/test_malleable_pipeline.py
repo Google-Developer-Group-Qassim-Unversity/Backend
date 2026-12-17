@@ -7,8 +7,23 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, text
 
-from app.DB.schema import DepartmentPermissions, EventRequests, Events, SharedPermissions
-from tests.pipeline_support import book_complete, finish, submit
+from app.DB.schema import (
+    DepartmentPermissions,
+    EventHistory,
+    EventHistoryAction,
+    EventRequests,
+    Events,
+    Forms,
+    FormType,
+    PipelineNotificationKind,
+    PipelineNotifications,
+    SharedPermissions,
+)
+from app.config import reload_settings
+from app.services import google_meet
+from sqlalchemy import select
+from tests.outbound import MEET_CALENDAR_ID, MEET_EVENT_ID, MEET_URL
+from tests.pipeline_support import COMPLETE_DESIGN, COMPLETE_DETAILS, COMPLETE_LOGISTICS, book_complete, finish, submit
 
 
 @pytest.fixture
@@ -554,6 +569,318 @@ def test_an_amendment_that_changes_nothing_records_nothing(pipeline, world):
     )
     assert res.status_code == 200, res.text
     assert [h for h in res.json()["history"] if h["action"] == "amended"] == before
+
+
+def test_published_event_settings_enforce_accepted_check_and_record_history(pipeline, world):
+    ev = publish_ready(pipeline, world)
+    # 1. Valid settings change on a published event with registration records EventHistoryAction.EDITED.
+    initial_vis = ev.meeting_url_visibility.value
+    next_vis = "public" if initial_vis != "public" else "accepted"
+    res = pipeline.client.post(f"{world['url']}/amend", json={"level": "advanced", "meeting_url_visibility": next_vis})
+    assert res.status_code == 200, res.text
+    ev = event_of(pipeline, world["request_id"])
+    assert ev.level.value == "advanced"
+    assert ev.meeting_url_visibility.value == next_vis
+    edited_rows = pipeline.session.scalars(
+        select(EventHistory)
+        .where(EventHistory.event_id == ev.id, EventHistory.action == EventHistoryAction.EDITED)
+        .order_by(EventHistory.id)
+    ).all()
+    assert edited_rows
+    assert edited_rows[-1].details == {
+        "level": ["beginner", "advanced"],
+        "meeting_url_visibility": [initial_vis, next_vis],
+    }
+
+    # Switching back to 'accepted' works while registration is enabled.
+    res_acc = pipeline.client.post(f"{world['url']}/amend", json={"meeting_url_visibility": "accepted"})
+    assert res_acc.status_code == 200, res_acc.text
+    assert event_of(pipeline, world["request_id"]).meeting_url_visibility.value == "accepted"
+
+    # 2. Removing registration alongside meeting_url_visibility='accepted' is refused.
+    res_same = pipeline.client.post(
+        f"{world['url']}/amend",
+        json={"registration": "none", "meeting_url_visibility": "accepted", "reason": "Drop registration"},
+    )
+    assert res_same.status_code == 409
+    assert res_same.json()["code"] == "accepted_needs_registration"
+
+    # 3. On a published event without registration, meeting_url_visibility='accepted' is refused.
+    form = pipeline.session.scalar(select(Forms).where(Forms.event_id == ev.id))
+    form.form_type = FormType.NONE
+    pipeline.session.flush()
+    res_none = pipeline.client.post(f"{world['url']}/amend", json={"meeting_url_visibility": "accepted"})
+    assert res_none.status_code == 409
+    assert res_none.json()["code"] == "accepted_needs_registration"
+
+
+def test_switching_to_onsite_drops_orphaned_meet_event(pipeline, world, monkeypatch):
+    monkeypatch.setenv("GOOGLE_MEET_CLIENT_ID", "client.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_MEET_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("GOOGLE_MEET_REFRESH_TOKEN", "1//refresh")
+    monkeypatch.setenv("GOOGLE_MEET_CALENDAR_ID", MEET_CALENDAR_ID)
+    reload_settings()
+    google_meet.forget_token()
+    try:
+        # Submit an all-online request, generate a Meet link, finish, and publish.
+        pipeline.client.put(
+            f"{world['url']}/details", json={"day_modes": {"2026-07-20": "online", "2026-07-21": "online"}}
+        )
+        assert submit(pipeline, world["request_id"]).status_code == 200
+        as_admin(pipeline, world)
+        assert pipeline.client.post(f"{world['url']}/deliverables/logistics/meet").status_code == 200
+        assert finish(pipeline, world["request_id"], "design").status_code == 200
+        assert pipeline.client.post(f"{world['url']}/tasks/logistics/complete").status_code == 200
+        assert finish(pipeline, world["request_id"], "media").status_code == 200
+        assert pipeline.client.post(f"{world['url']}/publish").status_code == 200
+
+        ev = event_of(pipeline, world["request_id"])
+        assert ev.meeting_url == MEET_URL
+        pipeline.outbound.calls.clear()
+
+        # Switch the published event to on-site via PUT /events/{id}: Meet calendar event is deleted.
+        upd = put_event(
+            pipeline, ev, world["ai"].id, location_type="on-site", location="التيك فالي (60)", meeting_url=None
+        )
+        assert upd.status_code == 200, upd.text
+        body = pipeline.client.get(world["url"]).json()
+        logistics = task_of(body, "logistics")
+        assert logistics["deliverable"]["meet_link"] is None
+        assert logistics["deliverable"]["meet_event_id"] is None
+        deleted = [
+            c.path for c in pipeline.outbound.calls if c.method == "DELETE" and c.url.host == "www.googleapis.com"
+        ]
+        assert deleted == [f"/calendar/v3/calendars/{MEET_CALENDAR_ID}/events/{MEET_EVENT_ID}"]
+    finally:
+        google_meet.forget_token()
+
+
+def test_logistics_confirming_onsite_drops_previously_generated_meet_event(pipeline, world, monkeypatch):
+    monkeypatch.setenv("GOOGLE_MEET_CLIENT_ID", "client.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_MEET_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("GOOGLE_MEET_REFRESH_TOKEN", "1//refresh")
+    monkeypatch.setenv("GOOGLE_MEET_CALENDAR_ID", MEET_CALENDAR_ID)
+    reload_settings()
+    google_meet.forget_token()
+    try:
+        assert submit(pipeline, world["request_id"]).status_code == 200
+        as_admin(pipeline, world)
+        assert pipeline.client.post(f"{world['url']}/deliverables/logistics/meet").status_code == 200
+        current = task_of(pipeline.client.get(world["url"]).json(), "logistics")["deliverable"]
+        assert current["meet_event_id"] == MEET_EVENT_ID
+
+        # Logistics switches every day to on-site and completes confirmation.
+        save = pipeline.client.put(
+            f"{world['url']}/deliverables/logistics",
+            json={
+                "deliverable": {
+                    **current,
+                    "day_modes": {"2026-07-20": "on_site", "2026-07-21": "on_site"},
+                    "venue": "التيك فالي (60)",
+                    "change_reason": "Room became available for both days",
+                }
+            },
+        )
+        assert save.status_code == 200, save.text
+        pipeline.outbound.calls.clear()
+        done = pipeline.client.post(f"{world['url']}/tasks/logistics/complete")
+        assert done.status_code == 200, done.text
+        logistics = task_of(done.json(), "logistics")
+        assert logistics["deliverable"]["meet_link"] is None
+        assert logistics["deliverable"]["meet_event_id"] is None
+        deleted = [
+            c.path for c in pipeline.outbound.calls if c.method == "DELETE" and c.url.host == "www.googleapis.com"
+        ]
+        assert deleted == [f"/calendar/v3/calendars/{MEET_CALENDAR_ID}/events/{MEET_EVENT_ID}"]
+    finally:
+        google_meet.forget_token()
+
+
+def test_uncancelling_published_event_restores_request_and_checks_overlap(pipeline, world):
+    ev = publish_ready(pipeline, world)
+    assert pipeline.client.put(f"/events/{ev.id}/status", json={"status": "cancelled"}).status_code == 200
+    assert pipeline.client.get(world["url"]).json()["stage"] == "cancelled"
+    cal_open = pipeline.client.get("/pipeline/calendar", params={"from": "2026-07-20", "to": "2026-07-21"}).json()
+    assert all(d["status"] == "open" for d in cal_open["days"])
+
+    # Un-cancelling restores the request to published and reclaims its booking calendar days.
+    restore = pipeline.client.put(f"/events/{ev.id}/status", json={"status": "published"})
+    assert restore.status_code == 200, restore.text
+    after = pipeline.client.get(world["url"]).json()
+    assert after["stage"] == "published"
+    assert after["cancelled_at"] is None
+    assert after["cancelled_by"] is None
+    assert after["actions"]["can_amend"] is True
+    assert any(h["action"] == "event_synced_back" and (h["details"] or {}).get("restored") for h in after["history"])
+    cal_pub = pipeline.client.get("/pipeline/calendar", params={"from": "2026-07-20", "to": "2026-07-21"}).json()
+    assert all(d["status"] == "published" for d in cal_pub["days"])
+
+    # Cancel again and let another department book those days: un-cancelling must be refused (409 day_taken).
+    assert pipeline.client.put(f"/events/{ev.id}/status", json={"status": "cancelled"}).status_code == 200
+    pipeline.sign_in(world["web_leader"])
+    other = book_complete(pipeline, world["web"], start="2026-07-20", end="2026-07-21")
+    assert submit(pipeline, other).status_code == 200
+    as_admin(pipeline, world)
+    blocked = pipeline.client.put(f"/events/{ev.id}/status", json={"status": "published"})
+    assert blocked.status_code == 409
+    assert blocked.json()["code"] == "day_taken"
+    assert pipeline.client.get(world["url"]).json()["stage"] == "cancelled"
+
+
+def test_online_onsite_switch_requires_meet_link_or_venue_when_live_or_confirmed(pipeline, world):
+    publish_ready(pipeline, world)
+    # 1. Published event switched to all-online without a Meet link -> 422 meet_link_required.
+    no_link = pipeline.client.post(
+        f"{world['url']}/amend",
+        json={
+            "day_modes": {"2026-07-20": "online", "2026-07-21": "online"},
+            "meet_link": None,
+            "reason": "Moving fully online",
+        },
+    )
+    assert no_link.status_code == 422
+    assert no_link.json()["code"] == "meet_link_required"
+
+    # With a valid Meet link it succeeds and clears venue/room.
+    with_link = pipeline.client.post(
+        f"{world['url']}/amend",
+        json={
+            "day_modes": {"2026-07-20": "online", "2026-07-21": "online"},
+            "meet_link": "https://meet.google.com/abc-defg-hij",
+            "reason": "Moving fully online",
+        },
+    )
+    assert with_link.status_code == 200, with_link.text
+    assert task_of(with_link.json(), "logistics")["deliverable"]["venue"] is None
+
+    # 2. Published online event switched back to on-site without a venue -> 422 venue_required.
+    no_venue = pipeline.client.post(
+        f"{world['url']}/amend",
+        json={"day_modes": {"2026-07-20": "on_site", "2026-07-21": "on_site"}, "reason": "Back on campus"},
+    )
+    assert no_venue.status_code == 422
+    assert no_venue.json()["code"] == "venue_required"
+
+    # With a venue it succeeds.
+    with_venue = pipeline.client.post(
+        f"{world['url']}/amend",
+        json={
+            "day_modes": {"2026-07-20": "on_site", "2026-07-21": "on_site"},
+            "venue": "مسرح شطر الطلاب (180)",
+            "reason": "Back on campus",
+        },
+    )
+    assert with_venue.status_code == 200, with_venue.text
+    assert event_of(pipeline, world["request_id"]).location == "مسرح شطر الطلاب (180)"
+
+    # 3. Pre-publish with Logistics DONE and NOT reopened also enforces Meet link / venue.
+    pipeline.sign_in(world["web_leader"])
+    req2_res = pipeline.client.post(
+        "/pipeline/requests",
+        json={"department_id": world["web"].id, "start_date": "2026-07-26", "end_date": "2026-07-26"},
+    )
+    assert req2_res.status_code == 201, req2_res.text
+    req2 = req2_res.json()["id"]
+    assert (
+        pipeline.client.put(
+            f"/pipeline/requests/{req2}/details",
+            json={**COMPLETE_DETAILS, **pipeline.tier, "day_modes": {"2026-07-26": "on_site"}},
+        ).status_code
+        == 200
+    )
+    assert (
+        pipeline.client.put(f"/pipeline/requests/{req2}/briefs/design", json={"brief": COMPLETE_DESIGN}).status_code
+        == 200
+    )
+    assert (
+        pipeline.client.put(
+            f"/pipeline/requests/{req2}/briefs/logistics", json={"brief": COMPLETE_LOGISTICS}
+        ).status_code
+        == 200
+    )
+    assert submit(pipeline, req2).status_code == 200
+    as_admin(pipeline, world)
+    assert finish(pipeline, req2, "logistics").status_code == 200
+    keep_done = pipeline.client.post(
+        f"/pipeline/requests/{req2}/amend",
+        json={
+            "day_modes": {"2026-07-26": "online"},
+            "team_actions": {"logistics": "notify"},
+            "reason": "Switch online without reopening Logistics",
+        },
+    )
+    assert keep_done.status_code == 422
+    assert keep_done.json()["code"] == "meet_link_required"
+
+    # Reopening Logistics pre-publish allows switching without a link so Logistics can supply it.
+    reopen_log = pipeline.client.post(
+        f"/pipeline/requests/{req2}/amend",
+        json={"day_modes": {"2026-07-26": "online"}, "reason": "Switch online and let Logistics generate the link"},
+    )
+    assert reopen_log.status_code == 200, reopen_log.text
+    assert task_of(reopen_log.json(), "logistics")["status"] == "open"
+
+
+def test_redate_notifies_reached_teams_and_syncs_meet(pipeline, world, monkeypatch):
+    monkeypatch.setenv("GOOGLE_MEET_CLIENT_ID", "client.apps.googleusercontent.com")
+    monkeypatch.setenv("GOOGLE_MEET_CLIENT_SECRET", "secret")
+    monkeypatch.setenv("GOOGLE_MEET_REFRESH_TOKEN", "1//refresh")
+    monkeypatch.setenv("GOOGLE_MEET_CALENDAR_ID", MEET_CALENDAR_ID)
+    reload_settings()
+    google_meet.forget_token()
+    try:
+        assert submit(pipeline, world["request_id"]).status_code == 200
+        as_admin(pipeline, world)
+        assert pipeline.client.post(f"{world['url']}/deliverables/logistics/meet").status_code == 200
+        pipeline.outbound.calls.clear()
+
+        res = pipeline.client.put(f"{world['url']}/dates", json={"start_date": "2026-07-27", "end_date": "2026-07-28"})
+        assert res.status_code == 200, res.text
+        body = res.json()
+
+        # Reached teams (Design & Logistics) got last_change and notifications; Media (not reached) did not.
+        for team in ("design", "logistics"):
+            lc = task_of(body, team)["last_change"]
+            assert lc is not None and lc["action"] == "notify"
+            assert {c["field"] for c in lc["changes"]} == {"start_date", "end_date"}
+
+        notified_depts = set(
+            pipeline.session.scalars(
+                select(PipelineNotifications.department_id).where(
+                    PipelineNotifications.request_id == world["request_id"],
+                    PipelineNotifications.kind == PipelineNotificationKind.REQUEST_AMENDED,
+                )
+            ).all()
+        )
+        assert world["design_dept"].id in notified_depts
+        assert world["logistics_dept"].id in notified_depts
+        assert world["ai"].id in notified_depts  # admin moved AI's dates
+        assert world["media_dept"].id not in notified_depts
+
+        # Generated Meet calendar event was patched to the new dates.
+        patched = [c for c in pipeline.outbound.calls if c.method == "PATCH" and c.url.host == "www.googleapis.com"]
+        assert [c.path for c in patched] == [f"/calendar/v3/calendars/{MEET_CALENDAR_ID}/events/{MEET_EVENT_ID}"]
+        assert patched[0].json["start"]["dateTime"].startswith("2026-07-27")
+    finally:
+        google_meet.forget_token()
+
+
+def test_unconfirmed_logistics_draft_does_not_leak_into_amendment_baseline(pipeline, world):
+    assert submit(pipeline, world["request_id"]).status_code == 200
+    pipeline.sign_in(world["logistics_officer"])
+    current = task_of(pipeline.client.get(world["url"]).json(), "logistics")["deliverable"]
+    save = pipeline.client.put(
+        f"{world['url']}/deliverables/logistics",
+        json={"deliverable": {**current, "venue": "Unconfirmed Draft Hall", "room": "999"}},
+    )
+    assert save.status_code == 200, save.text
+
+    as_admin(pipeline, world)
+    res = pipeline.client.post(f"{world['url']}/amend", json={"title": "Clean Title", "reason": "Fix typo"})
+    assert res.status_code == 200, res.text
+    amended_hist = [h for h in res.json()["history"] if h["action"] == "amended"][-1]
+    assert [c["field"] for c in amended_hist["details"]["changes"]] == ["title"]
+    assert event_of(pipeline, world["request_id"]).location == "التيك فالي (60)"
 
 
 def test_migration_seeds_edit_event_settings_and_downgrades_cleanly(monkeypatch):
