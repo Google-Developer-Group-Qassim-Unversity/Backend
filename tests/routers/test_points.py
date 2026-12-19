@@ -187,7 +187,7 @@ def _award_department_points(db_session, seed_refs, department_id: int, day: str
     )
     db_session.add(event)
     db_session.flush()
-    log = Logs(action_id=seed_refs.dept_action.id, event_id=event.id)
+    log = Logs(action_id=seed_refs.dept_action.id, event_id=event.id, points=seed_refs.dept_action.points)
     db_session.add(log)
     db_session.flush()
     db_session.add(DepartmentsLogs(department_id=department_id, log_id=log.id))
@@ -251,7 +251,7 @@ def _add_history_event(db_session, name: str, location_type: EventsLocationType)
 
 
 def _add_log(db_session, seed_refs, event: Events, action: Actions, department_id: int | None, member_id: int | None):
-    log = Logs(action_id=action.id, event_id=event.id)
+    log = Logs(action_id=action.id, event_id=event.id, points=action.points)
     db_session.add(log)
     db_session.flush()
     if department_id is not None:

@@ -1,11 +1,10 @@
 """Student and department adjustments on a full event's two shared logs."""
 
 from fastapi import HTTPException
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.DB import logs as log_queries
-from app.DB.schema import Actions, Events, Logs
+from app.DB.schema import Events, Logs
 from app.exceptions import DataIntegrityError
 from app.routers.models import EventPointsResponse, EventRolePoints
 
@@ -26,9 +25,7 @@ def snapshot(session: Session, event: Events) -> EventPointsResponse:
     student, department = point_logs(session, event)
 
     def role(log: Logs, count: int) -> EventRolePoints:
-        base = session.scalar(select(Actions.points).where(Actions.id == log.action_id))
-        if base is None:
-            raise DataIntegrityError("Event log has no action")
+        base = log.points
         total = log_queries.get_log_points(session, log.id)
         return EventRolePoints(
             default_points=base,

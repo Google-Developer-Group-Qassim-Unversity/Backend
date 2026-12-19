@@ -14,7 +14,6 @@ from sqlalchemy import select
 from app.DB import members as member_queries
 from app.DB import push as push_queries
 from app.DB.schema import (
-    Actions,
     Events,
     EventsLocationType,
     EventsStatus,
@@ -659,8 +658,11 @@ def test_an_event_that_turns_the_top_5_over_is_news(db_session, push_on, apns_mo
     assert [standing(db_session, m).told for m in top] == [RankStanding.OUT] * 5
 
 
-def test_a_catalogue_edit_put_back_within_10_minutes_sends_nothing(db_session, push_on, apns_mock, frozen, season):
-    """A catalogue edit puts nine members in the top 5 at once (five share #5) and five out, then is put back."""
+def test_an_event_points_edit_put_back_within_10_minutes_sends_nothing(db_session, push_on, apns_mock, frozen, season):
+    """An event points edit puts nine members in the top 5 at once (five share #5) and five out, then is put back.
+
+    A catalogue edit (PUT /actions/{id}) no longer moves anyone: past events keep their own points (GDG-25).
+    """
     top = leaders(db_session, season, 100, 90, 80, 70, 60)
     shared = attendance_log(db_session, season, points=5)
     group = []
@@ -672,11 +674,10 @@ def test_a_catalogue_edit_put_back_within_10_minutes_sends_nothing(db_session, p
     db_session.commit()
     look(db_session, frozen)
 
-    action = db_session.get(Actions, shared.action_id)
-    action.points = 200  # PUT /actions/{id}: every log using it is worth 200 now
+    shared.points = 200  # every attendee is worth 200 now, as a PUT /events/{id}/points adjustment does
     db_session.commit()
     assert look(db_session, frozen) == 0
-    action.points = 5  # put back, 5 minutes later
+    shared.points = 5  # put back, 5 minutes later
     db_session.commit()
     assert look(db_session, frozen, minutes=5) == 0
     assert look(db_session, frozen, minutes=5) == 0

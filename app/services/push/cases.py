@@ -49,7 +49,6 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.config import config
 from app.DB.schema import (
-    Actions,
     Bonuses,
     BonusGrantRecipients,
     BonusGrants,
@@ -827,14 +826,9 @@ def semester_points(
         .subquery()
     )
     rows = session.execute(
-        select(
-            MembersLogs.member_id,
-            MembersLogs.date,
-            func.coalesce(Actions.points, 0) + func.coalesce(modifiers.c.value, 0),
-        )
+        select(MembersLogs.member_id, MembersLogs.date, Logs.points + func.coalesce(modifiers.c.value, 0))
         .join(Logs, Logs.id == MembersLogs.log_id)
         .join(Events, Events.id == Logs.event_id)
-        .outerjoin(Actions, Actions.id == Logs.action_id)
         .outerjoin(modifiers, modifiers.c.log_id == Logs.id)
         .where(
             Events.semester_id == semester_id,
