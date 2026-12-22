@@ -1,8 +1,26 @@
+from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
 
-_MEMBERS_POINTS_BASE_QUERY = """
+def _month_bounds(month: str) -> tuple[datetime, datetime]:
+    """Return [start, next_month_start) naive datetimes for a YYYY-MM string."""
+    year_s, month_s = month.split("-")
+    year, mon = int(year_s), int(month_s)
+    start = datetime(year, mon, 1)
+    end = datetime(year + 1, 1, 1) if mon == 12 else datetime(year, mon + 1, 1)
+    return start, end
+
+
+def _members_points_query(monthly: bool) -> str:
+    event_month_filter = " AND e.start_datetime >= :month_start AND e.start_datetime < :month_end" if monthly else ""
+    bonus_month_filter = (
+        " AND COALESCE(e.start_datetime, b.given_at) >= :month_start"
+        " AND COALESCE(e.start_datetime, b.given_at) < :month_end"
+        if monthly
+        else ""
+    )
+    return f"""
         WITH event_pts AS (
             SELECT
                 ml.member_id AS member_id,
@@ -18,7 +36,7 @@ _MEMBERS_POINTS_BASE_QUERY = """
                 FROM modifications mo
                 GROUP BY mo.log_id
             ) mods ON mods.log_id = l.id
-            WHERE e.semester_id = :semester_id AND e.status = 'published'
+            WHERE e.semester_id = :semester_id AND e.status = 'published'{event_month_filter}
             GROUP BY ml.member_id
         ),
         bonus_pts AS (
@@ -31,7 +49,7 @@ _MEMBERS_POINTS_BASE_QUERY = """
             LEFT JOIN events e ON e.id = b.event_id
             WHERE bgr.member_id IS NOT NULL
               AND COALESCE(e.semester_id, b.semester_id) = :semester_id
-              AND COALESCE(e.status, b.legacy_status) = 'published'
+              AND COALESCE(e.status, b.legacy_status) = 'published'{bonus_month_filter}
             GROUP BY bgr.member_id
         )
         SELECT
@@ -44,22 +62,28 @@ _MEMBERS_POINTS_BASE_QUERY = """
     """
 
 
-def get_members_points_semester(session: Session, semester_id: str) -> list[dict]:
-    """Every member's total points for the semester, ordered highest first. Deleted accounts are left out."""
+def get_members_points_semester(session: Session, semester_id: str, *, month: str | None = None) -> list[dict]:
+    """Every member's total points for the semester (or one YYYY-MM month inside it), ordered highest first.
+
+    Deleted accounts are left out.
+    """
+    params: dict = {"semester_id": semester_id}
+    if month is not None:
+        params["month_start"], params["month_end"] = _month_bounds(month)
     query = (
-        _MEMBERS_POINTS_BASE_QUERY
+        _members_points_query(monthly=month is not None)
         + """WHERE m.deleted_at IS NULL
-        ORDER BY total_points DESC
+        ORDER BY total_points DESC, m.id ASC
     """
     )
-    result = session.execute(text(query), {"semester_id": semester_id})
+    result = session.execute(text(query), params)
     return [dict(row._mapping) for row in result]
 
 
 def get_member_points_by_id_semester(session: Session, semester_id: str, member_id: int) -> dict | None:
     """One member's total points for the semester, or None if they do not exist or deleted their account."""
     query = (
-        _MEMBERS_POINTS_BASE_QUERY
+        _members_points_query(monthly=False)
         + """WHERE m.id = :member_id AND m.deleted_at IS NULL
     """
     )
@@ -141,7 +165,15 @@ def get_member_points_history_semester(session: Session, semester_id: str, membe
     return [dict(row._mapping) for row in result]
 
 
-_DEPARTMENTS_POINTS_BASE_QUERY = """
+def _departments_points_query(monthly: bool) -> str:
+    event_month_filter = " AND e.start_datetime >= :month_start AND e.start_datetime < :month_end" if monthly else ""
+    bonus_month_filter = (
+        " AND COALESCE(e.start_datetime, b.given_at) >= :month_start"
+        " AND COALESCE(e.start_datetime, b.given_at) < :month_end"
+        if monthly
+        else ""
+    )
+    return f"""
         WITH event_pts AS (
             SELECT
                 dl.department_id AS department_id,
@@ -156,7 +188,7 @@ _DEPARTMENTS_POINTS_BASE_QUERY = """
                 FROM modifications
                 GROUP BY modifications.log_id
             ) m ON m.log_id = l.id
-            WHERE e.semester_id = :semester_id AND e.status = 'published'
+            WHERE e.semester_id = :semester_id AND e.status = 'published'{event_month_filter}
             GROUP BY dl.department_id
         ),
         bonus_pts AS (
@@ -169,7 +201,7 @@ _DEPARTMENTS_POINTS_BASE_QUERY = """
             LEFT JOIN events e ON e.id = b.event_id
             WHERE bgr.department_id IS NOT NULL
               AND COALESCE(e.semester_id, b.semester_id) = :semester_id
-              AND COALESCE(e.status, b.legacy_status) = 'published'
+              AND COALESCE(e.status, b.legacy_status) = 'published'{bonus_month_filter}
             GROUP BY bgr.department_id
         )
         SELECT
@@ -185,8 +217,8 @@ _DEPARTMENTS_POINTS_BASE_QUERY = """
     """
 
 
-def get_departments_points_semester(session: Session, semester_id: str) -> list[dict]:
-    """The semester's departments and their total points, highest first.
+def get_departments_points_semester(session: Session, semester_id: str, *, month: str | None = None) -> list[dict]:
+    """The semester's departments and their total points (or for one YYYY-MM month inside it), highest first.
 
     A department is listed when it is part of the semester (``semester_departments``)
     or earned points in it (via events or bonuses), so points are never hidden by
@@ -194,14 +226,17 @@ def get_departments_points_semester(session: Session, semester_id: str) -> list[
     Leadership) are left out. Names are the ones the department had that
     semester, when recorded.
     """
+    params: dict = {"semester_id": semester_id}
+    if month is not None:
+        params["month_start"], params["month_end"] = _month_bounds(month)
     query = (
-        _DEPARTMENTS_POINTS_BASE_QUERY
+        _departments_points_query(monthly=month is not None)
         + """WHERE d.show_in_leaderboard = 1
           AND (sd.department_id IS NOT NULL OR ep.department_id IS NOT NULL OR bp.department_id IS NOT NULL)
-        ORDER BY total_points DESC
+        ORDER BY total_points DESC, d.id ASC
     """
     )
-    result = session.execute(text(query), {"semester_id": semester_id})
+    result = session.execute(text(query), params)
     return [dict(row._mapping) for row in result]
 
 
@@ -212,7 +247,7 @@ def get_department_points_by_id_semester(session: Session, semester_id: str, dep
     semester's departments - an admin can look any department up by id.
     """
     query = (
-        _DEPARTMENTS_POINTS_BASE_QUERY
+        _departments_points_query(monthly=False)
         + """WHERE d.id = :department_id
     """
     )

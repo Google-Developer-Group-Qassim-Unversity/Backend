@@ -176,6 +176,7 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "GET /points/departments/{department_id:int}": "optional_clerk_guard",
     "GET /points/members/total": "optional_clerk_guard",
     "GET /points/members/{member_id:int}": "optional_clerk_guard",
+    "GET /points/monthly": "optional_clerk_guard",
     "GET /points/semesters": None,
     "GET /semesters": "admin.access",
     "GET /submissions/me": "authenticated_guard",
