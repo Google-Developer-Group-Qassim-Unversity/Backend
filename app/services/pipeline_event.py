@@ -278,7 +278,9 @@ def sync(session: Session, request: EventRequests) -> None:
     session.flush()
 
 
-def sync_published(session: Session, request: EventRequests, actor: Members | None, parts: set[str]) -> bool:
+def sync_published(
+    session: Session, request: EventRequests, actor: Members | None, parts: set[str], *, push_before: dict | None = None
+) -> bool:
     """Sync the ``parts`` an amendment changed onto the published event, without unpublishing it.
 
     Only those parts are written: the rest of the live event belongs to the
@@ -293,13 +295,13 @@ def sync_published(session: Session, request: EventRequests, actor: Members | No
         return False
     watched_fields = (*event_history.EDITED_FIELDS, "meeting_url")
     before = event_history.snapshot(event, fields=watched_fields)
-    push_before = push_cases.event_state(event)
+    push_state_before = push_before if push_before is not None else push_cases.event_state(event)
     data = event_for(request, status=event.status.value)
     _apply_projected_fields(session, event, data, parts)
     session.flush()
     changed = event_history.changes(before, event_history.snapshot(event, fields=watched_fields))
     recorded = event_history.record(session, event, EventHistoryAction.EDITED, actor, changed) if changed else None
-    pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
+    pushed = push_cases.event_changed(session, event, push_state_before, recorded.id if recorded else None)
     session.flush()
     return pushed > 0
 
@@ -375,16 +377,26 @@ def settings(session: Session, event: Events) -> dict:
     }
 
 
-def save_settings(session: Session, actor: Members, request: EventRequests, changes: dict) -> dict:
-    """Set the event's own settings on the draft. Returns what changed, as ``{field: [from, to]}``."""
+def save_settings(
+    session: Session,
+    actor: Members,
+    request: EventRequests,
+    changes: dict,
+    *,
+    allow_published: bool = False,
+    takes_registrations: bool | None = None,
+) -> dict:
+    """Set the event's own settings (draft, or published when amending). Returns what changed, as ``{field: [from, to]}``."""
     event = get_event(session, request)
-    if event is None or not holds(request):
+    allowed = holds(request) or (allow_published and request.stage == EventRequestStage.PUBLISHED)
+    if event is None or not allowed:
         raise PipelineConflict("no_event_yet", "The event is made when the request is submitted")
     before = settings(session, event)
+    has_registration = before["takes_registrations"] if takes_registrations is None else takes_registrations
     if changes.get("level") is not None:
         event.level = EventsLevel(changes["level"])
     if changes.get("meeting_url_visibility") is not None:
-        if changes["meeting_url_visibility"] == "accepted" and not before["takes_registrations"]:
+        if changes["meeting_url_visibility"] == "accepted" and not has_registration:
             raise PipelineConflict(
                 "accepted_needs_registration",
                 "Only an event that takes registrations can show its link to accepted members",

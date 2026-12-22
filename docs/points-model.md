@@ -59,6 +59,12 @@ All new tables use time-ordered UUIDv7 primary keys (`UUID_CHAR`, `new_id`).
   - Returns a clean chronological `history: list[PointsHistoryItem_model]` discriminated by `kind: "event" | "bonus"`, with `event_id` (clickable when set), `bonus_id`, `label_en`, `label_ar`, `points`, `occurred_at`, `end_datetime`, `location_type`.
   - Temporarily also returns deprecated `events: list[Event_model]` mapped from the same rows so already-shipped TestFlight iOS builds keep working without crashes or broken breakdown bars.
 
+### Event points are snapshotted on `logs.points` (GDG-25)
+- Each `logs` row keeps its own `points` (signed `INT`, NOT NULL): the action's points when the log was created, or when the event's points tier moved it to another action. Re-saving an event on the same action keeps the snapshot.
+- Every points read (totals, histories, `/events/{id}/points`, push summaries) uses `logs.points`; none reads `actions.points`. Editing an action's points on `/actions` therefore changes new events only, never past ones.
+- Bonuses and discounts on an event (`modifications`) still apply on top of the snapshot; `PUT /events/{id}/points` measures its adjustment from it.
+- Migration `d4e8a1c7b9f3` backfilled each log from its action's current points, so no total changed. The old SQL views (`members_points` and friends, deprecated) still read `actions.points`; nothing in the app uses them.
+
 ---
 
 ## API Endpoints
@@ -97,5 +103,4 @@ Downgrade reconstructs the legacy ledger from the current bonuses, including awa
    - Update `gdg-app` to read `history` on `/points/{members,departments}/{id}`, `bonuses` on `/events/me`, and call `/bonuses` in its admin portal.
    - Once old TestFlight builds expire, delete `app/routers/custom.py`, the deprecated `events` compat list on `/points/*`, and the legacy `participated` field on `/events/me`.
    - The event lifecycle shims for the same old builds ([EVENT_LIFECYCLE_COMPAT.md](EVENT_LIFECYCLE_COMPAT.md)) go at the same time.
-3. **Next refactor (Problem 2 — Points Versioning / `event_actions`):**
-   - Separate PR introducing `event_actions` + `event_action_recipients` with inlined `action_points`, resolving `HARDCODED_ACTION_IDS.md` and GDG-53 delta semantics cleanly on top of this separated bonus model.
+3. **Points versioning (GDG-25): done** by snapshotting `logs.points` (above) instead of new `event_actions` tables. `HARDCODED_ACTION_IDS.md` is still open.

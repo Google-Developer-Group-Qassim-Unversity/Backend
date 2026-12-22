@@ -60,6 +60,7 @@ from app.DB import event_pipeline as pipeline_queries
 from app.DB.schema import (
     Events,
     EventHistoryAction,
+    EventRequests,
     EventRequestStage,
     EventsLocationType,
     EventsMeetingUrlVisibility,
@@ -600,6 +601,8 @@ def update_event(
             pipeline_notion.sync_after_commit(background_tasks, synced.request)
             if synced.meet_sync is not None:
                 background_tasks.add_task(event_pipeline.sync_meeting, *synced.meet_sync)
+            if synced.dropped_meet_event_id:
+                background_tasks.add_task(event_pipeline.drop_meeting, synced.dropped_meet_event_id)
         if event_data.attendance_points is not None or "semester_id" in changed:
             refresh_attendance_points_cache()
         if pushed:
@@ -694,9 +697,10 @@ def update_event_status(
     event_id: int,
     status_data: UpdateEventStatus_model,
     session: DB,
-    member: CurrentMember,
+    caller: CurrentCaller,
     background_tasks: BackgroundTasks,
 ):
+    member = caller.member
     # A pipeline draft is changed, published and dropped from its request, not from here.
     pipeline_event.refuse_if_held(session, event_id)
     event = events_queries.get_event_by_id(session, event_id)
@@ -707,35 +711,90 @@ def update_event_status(
     if status_data.legacy_status == "closed" and event_lifecycle.riyadh_now() < event.start_datetime:
         # Old app builds: closing an event before its start was its cancellation.
         new_status = EventsStatus.CANCELLED
+    linked_request = pipeline_queries.get_request_for_event(session, event_id)
+    restoring_request = (
+        linked_request is not None
+        and linked_request.stage == EventRequestStage.CANCELLED
+        and old_status == EventsStatus.CANCELLED
+        and new_status == EventsStatus.PUBLISHED
+    )
     push_before = push_cases.event_state(event)
     form = session.scalar(select(Forms).where(Forms.event_id == event_id))
     old_reg_status = form.registration_status if form is not None else None
     was_google_published = event_lifecycle.should_google_form_be_published(event, form)
 
-    event.status = new_status
-    if new_status != old_status:
-        now = event_lifecycle.utc_now()
-        if new_status == EventsStatus.PUBLISHED:
-            if event.published_at is None:
-                event.published_at = now
-            event.cancelled_at = None
-        elif new_status == EventsStatus.CANCELLED:
-            event.cancelled_at = now
-        elif new_status == EventsStatus.DRAFT:
-            event.cancelled_at = None
+    def _apply_status_change() -> tuple[EventRequests | None, tuple[EventRequests, str | None] | None]:
+        event.status = new_status
+        if new_status != old_status:
+            now = event_lifecycle.utc_now()
+            if new_status == EventsStatus.PUBLISHED:
+                if event.published_at is None:
+                    event.published_at = now
+                event.cancelled_at = None
+            elif new_status == EventsStatus.CANCELLED:
+                event.cancelled_at = now
+            elif new_status == EventsStatus.DRAFT:
+                event.cancelled_at = None
 
-    if form is not None and form.form_type != FormType.NONE:
-        if new_status == EventsStatus.CANCELLED:
-            form.registration_status = FormRegistrationStatus.CLOSED
-        elif new_status == EventsStatus.DRAFT:
-            form.registration_status = FormRegistrationStatus.NOT_OPEN
-        elif new_status == EventsStatus.PUBLISHED:
-            if status_data.legacy_status in ("active", "closed"):
+        if form is not None and form.form_type != FormType.NONE:
+            if new_status == EventsStatus.CANCELLED:
                 form.registration_status = FormRegistrationStatus.CLOSED
-            elif status_data.open_registration is True:
-                form.registration_status = FormRegistrationStatus.OPEN
-            elif status_data.open_registration is False and form.registration_status == FormRegistrationStatus.OPEN:
+            elif new_status == EventsStatus.DRAFT:
                 form.registration_status = FormRegistrationStatus.NOT_OPEN
+            elif new_status == EventsStatus.PUBLISHED:
+                if status_data.legacy_status in ("active", "closed"):
+                    form.registration_status = FormRegistrationStatus.CLOSED
+                elif status_data.open_registration is True:
+                    form.registration_status = FormRegistrationStatus.OPEN
+                elif status_data.open_registration is False and form.registration_status == FormRegistrationStatus.OPEN:
+                    form.registration_status = FormRegistrationStatus.NOT_OPEN
+
+        recorded = None
+        if event.status != old_status:
+            recorded = event_history.record(
+                session,
+                event,
+                EventHistoryAction.STATUS_CHANGED,
+                member,
+                {"status": [old_status.value, event.status.value]},
+            )
+        elif form is not None and old_reg_status is not None and form.registration_status != old_reg_status:
+            event_history.record(
+                session,
+                event,
+                EventHistoryAction.REGISTRATION_CHANGED,
+                member,
+                {"registration_status": [old_reg_status.value, form.registration_status.value]},
+            )
+        nonlocal pushed
+        pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
+        cancelled_req = (
+            pipeline_amendment.sync_from_event_cancelled(session, member, event)
+            if event.status == EventsStatus.CANCELLED and old_status != EventsStatus.CANCELLED
+            else None
+        )
+        restored_req = (
+            pipeline_amendment.sync_from_event_restored(session, member, event) if restoring_request else None
+        )
+        return cancelled_req, restored_req
+
+    pushed = 0
+    if restoring_request and linked_request is not None:
+        with event_pipeline.booking_lock(session):
+            # Refuse restoring onto days another request booked while this event was cancelled.
+            event_pipeline._check_bookable(
+                session,
+                caller,
+                event.start_datetime.date(),
+                event.end_datetime.date(),
+                linked_request.id,
+                booking_rules=False,
+            )
+            cancelled_request, restored = _apply_status_change()
+            session.commit()
+    else:
+        cancelled_request, restored = _apply_status_change()
+        session.commit()
 
     # Sync attached Google Form publish state when effective Google Form publishing flips.
     # Best-effort: the event and form state in MySQL is the source of truth.
@@ -751,33 +810,15 @@ def update_event_status(
                 event_id,
             )
 
-    recorded = None
-    if event.status != old_status:
-        recorded = event_history.record(
-            session,
-            event,
-            EventHistoryAction.STATUS_CHANGED,
-            member,
-            {"status": [old_status.value, event.status.value]},
-        )
-    elif form is not None and old_reg_status is not None and form.registration_status != old_reg_status:
-        event_history.record(
-            session,
-            event,
-            EventHistoryAction.REGISTRATION_CHANGED,
-            member,
-            {"registration_status": [old_reg_status.value, form.registration_status.value]},
-        )
-    pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
-    cancelled_request = (
-        pipeline_amendment.sync_from_event_cancelled(session, member, event)
-        if event.status == EventsStatus.CANCELLED and old_status != EventsStatus.CANCELLED
-        else None
-    )
-    session.commit()
     if cancelled_request is not None:
         pipeline_notion.sync_after_commit(background_tasks, cancelled_request)
         pipeline_calendar.sync_after_commit(background_tasks, cancelled_request.id)
+    if restored is not None:
+        restored_request, dropped_meet_event_id = restored
+        pipeline_notion.sync_after_commit(background_tasks, restored_request)
+        pipeline_calendar.sync_after_commit(background_tasks, restored_request.id)
+        if dropped_meet_event_id:
+            background_tasks.add_task(event_pipeline.drop_meeting, dropped_meet_event_id)
     if pushed:
         background_tasks.add_task(push_delivery.kick)
     session.refresh(event)
@@ -899,6 +940,8 @@ def update_event_meeting_url(
         pipeline_notion.sync_after_commit(background_tasks, synced.request)
         if synced.meet_sync is not None:
             background_tasks.add_task(event_pipeline.sync_meeting, *synced.meet_sync)
+        if synced.dropped_meet_event_id:
+            background_tasks.add_task(event_pipeline.drop_meeting, synced.dropped_meet_event_id)
     if pushed:
         background_tasks.add_task(push_delivery.kick)
     session.refresh(event)

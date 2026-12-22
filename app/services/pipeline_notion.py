@@ -29,8 +29,9 @@ written after, in a background task. The transition sets
 that fails (Notion down, token revoked) leaves the flag set and the sweep
 retries it every few minutes; the error is kept on the task for the request
 page. With ``NOTION_TOKEN`` / ``NOTION_DESIGN_DATABASE_ID`` unset nothing is
-sent and nothing retries. Staging writes to the same board, every title
-prefixed ``(staging)``.
+sent and nothing retries. Non-production environments should use a separate
+database (or leave ``NOTION_DESIGN_DATABASE_ID`` unset) and prefix every title
+with ``(<env>)``.
 """
 
 import logging

@@ -461,7 +461,7 @@ def test_tournament_participation_is_attendable(admin_client: TestClient, db_ses
         )
     )
     event_id = create_attendance_ready_event(admin_client, form_type="none")
-    db_session.add(Logs(event_id=event_id, action_id=108))
+    db_session.add(Logs(event_id=event_id, action_id=108, points=5))
     db_session.commit()
 
     log = _original_get_attendable_logs(db_session, event_id)
