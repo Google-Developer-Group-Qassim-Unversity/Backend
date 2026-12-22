@@ -312,6 +312,10 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "POST /magazines": "magazines.manage",
     "PATCH /magazines/{magazine_id}": "magazines.manage",
     "DELETE /magazines/{magazine_id}": "magazines.manage",
+    # Attendance feedback (GDG-26).
+    "PUT /attendance/{event_id:int}/feedback": "authenticated_guard",
+    "GET /attendance/{event_id:int}/feedback/me": "authenticated_guard",
+    "GET /attendance/{event_id:int}/feedback": "attendance.feedback_view for event",
 }
 
 
