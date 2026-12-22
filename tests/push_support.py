@@ -248,6 +248,7 @@ def attendance_log(session, event: Events, points: int = 5) -> Logs:
         points=points,
         action_type=ActionsActionType.MEMBER,
         ar_action_name="حضور",
+        is_attendable=1,
     )
     session.add(action)
     session.flush()

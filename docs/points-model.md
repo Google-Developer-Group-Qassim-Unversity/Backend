@@ -63,7 +63,7 @@ All new tables use time-ordered UUIDv7 primary keys (`UUID_CHAR`, `new_id`).
 - Each `logs` row keeps its own `points` (signed `INT`, NOT NULL): the action's points when the log was created, or when the event's points tier moved it to another action. Re-saving an event on the same action keeps the snapshot.
 - Every points read (totals, histories, `/events/{id}/points`, push summaries) uses `logs.points`; none reads `actions.points`. Editing an action's points on `/actions` therefore changes new events only, never past ones.
 - Bonuses and discounts on an event (`modifications`) still apply on top of the snapshot; `PUT /events/{id}/points` measures its adjustment from it.
-- Migration `d4e8a1c7b9f3` backfilled each log from its action's current points, so no total changed. The old SQL views (`members_points` and friends, deprecated) still read `actions.points`; nothing in the app uses them.
+- Migration `d4e8a1c7b9f3` backfilled each log from its action's current points, so no total changed. The four deprecated SQL points views were dropped in revision `45a9183e23b0`.
 
 ---
 
@@ -103,4 +103,4 @@ Downgrade reconstructs the legacy ledger from the current bonuses, including awa
    - Update `gdg-app` to read `history` on `/points/{members,departments}/{id}`, `bonuses` on `/events/me`, and call `/bonuses` in its admin portal.
    - Once old TestFlight builds expire, delete `app/routers/custom.py`, the deprecated `events` compat list on `/points/*`, and the legacy `participated` field on `/events/me`.
    - The event lifecycle shims for the same old builds ([EVENT_LIFECYCLE_COMPAT.md](EVENT_LIFECYCLE_COMPAT.md)) go at the same time.
-3. **Points versioning (GDG-25): done** by snapshotting `logs.points` (above) instead of new `event_actions` tables. `HARDCODED_ACTION_IDS.md` is still open.
+3. **Points versioning (GDG-25): done** by snapshotting `logs.points` (above) instead of new `event_actions` tables. Hardcoded action IDs (`docs/HARDCODED_ACTION_IDS.md`) are also resolved in revision `45a9183e23b0`.

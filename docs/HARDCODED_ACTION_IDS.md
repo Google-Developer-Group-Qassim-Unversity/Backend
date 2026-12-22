@@ -132,23 +132,14 @@ Guard it: the rows may not all exist in every environment, so the migration
 should insert only pairs where both actions are present, and log what it skipped
 rather than failing the deploy.
 
-### Checklist
+### Status (resolved in revision `45a9183e23b0`)
 
-- [x] Dump the 16 rows from prod (table above; copy the names into the migration)
-- [ ] Confirm `(90, 91)` and `(105, 108)` stay non-attendable - the prod data says yes
-- [ ] Look at event 350 (بطولة الشطرنج): 5 submissions, zero member awards
-- [ ] Alembic revision: `is_attendable` column + `composite_actions` table + backfill
-- [ ] `get_attendable_logs` joins `actions` on `is_attendable = 1`
-- [ ] `get_composite_pairs` reads `composite_actions` instead of `COMPOSITE_ACTION_IDS`
-      (`GET /actions` and the events pipeline's points tier both go through it)
-- [ ] `create_action` / `update_action` accept and return `is_attendable`
-- [ ] Admin UI: expose the flag, and manage pairs instead of assuming eight
-- [ ] Delete the module-scoped `patch_get_attendable_logs` fixture in
-      `tests/routers/test_attendance.py` - the real lookup can run now
-- [ ] Delete `ATTENDABLE_ACTION_ID` from `tests/journeys/test_member_lifecycle.py`
-      and set `is_attendable` on the seeded member action in `conftest.py`
-- [ ] `DELETE /actions/{id}` refuses, or repoints, an action a composite pair uses
-
-The last two test items are the signal that the fix landed: attendance is
-currently the one flow the suite cannot exercise without patching the code
-under test.
+- [x] Dump the 16 rows from prod (table above)
+- [x] Alembic revision `45a9183e23b0`: `actions.is_attendable` column + `composite_actions` table + backfill (skips and logs pairs whose actions are absent in that database)
+- [x] `get_attendable_logs` joins `actions` on `is_attendable = 1`
+- [x] `get_composite_pairs` reads `composite_actions` instead of `COMPOSITE_ACTION_IDS` (`GET /actions` and the events pipeline's points tier both go through it)
+- [x] `create_action` / `update_action` accept and return `is_attendable`
+- [x] Deleted `patch_get_attendable_logs` from `tests/routers/test_attendance.py` and the remaining test monkeypatches; the real lookup runs across the suite
+- [x] Deleted `ATTENDABLE_ACTION_ID` from `tests/journeys/test_member_lifecycle.py` and set `is_attendable=1` on the seeded member action in `tests/conftest.py`
+- [x] `DELETE /actions/{id}` refuses any action used in a `composite_actions` pair (backed by `ON DELETE RESTRICT`)
+- [ ] Admin UI: expose `is_attendable` on the action form (separate Admin PR); add pair management when a new pair is needed

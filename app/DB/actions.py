@@ -1,7 +1,7 @@
 from typing import Optional
 from sqlalchemy.orm import Session
-from sqlalchemy import select, func, delete, update
-from .schema import Actions, ActionsActionType, BonusGrants, Logs
+from sqlalchemy import select, func, delete, update, or_
+from .schema import Actions, ActionsActionType, BonusGrants, CompositeActions, Logs
 
 
 def get_actions(session: Session):
@@ -11,29 +11,31 @@ def get_actions(session: Session):
     return actions
 
 
-# The points tiers: (department action, member action) pairs an event is created
-# with. Production ids, pasted in - see docs/HARDCODED_ACTION_IDS.md. The admin
-# event form (GET /actions) and the events pipeline both read them from here.
-COMPOSITE_ACTION_IDS: list[tuple[int, int]] = [
-    (51, 76),
-    (52, 77),
-    (53, 78),
-    (54, 79),
-    (86, 87),
-    (88, 89),
-    (90, 91),
-    (105, 108),
-]
-
-
 def get_composite_pairs(session: Session) -> list[tuple[Actions, Actions]]:
-    """The points tiers whose two actions both exist, in the order above."""
-    actions = {action.id: action for action in get_actions(session)}
+    """The points tiers from ``composite_actions``, ordered by ``order``."""
+    pairs = session.scalars(
+        select(CompositeActions).order_by(
+            CompositeActions.order, CompositeActions.department_action_id, CompositeActions.member_action_id
+        )
+    ).all()
+    if not pairs:
+        return []
+    needed_ids = {pair.department_action_id for pair in pairs} | {pair.member_action_id for pair in pairs}
+    actions = {action.id: action for action in session.scalars(select(Actions).where(Actions.id.in_(needed_ids))).all()}
     return [
-        (actions[department_id], actions[member_id])
-        for department_id, member_id in COMPOSITE_ACTION_IDS
-        if department_id in actions and member_id in actions
+        (actions[pair.department_action_id], actions[pair.member_action_id])
+        for pair in pairs
+        if pair.department_action_id in actions and pair.member_action_id in actions
     ]
+
+
+def is_action_in_composite_pair(session: Session, action_id: int) -> bool:
+    stmt = (
+        select(CompositeActions.department_action_id)
+        .where(or_(CompositeActions.department_action_id == action_id, CompositeActions.member_action_id == action_id))
+        .limit(1)
+    )
+    return session.scalar(stmt) is not None
 
 
 def get_action_by_id(session: Session, action_id: int):
@@ -43,14 +45,20 @@ def get_action_by_id(session: Session, action_id: int):
     return action
 
 
-def create_action(session: Session, name: str, points: int, type: str):
+def create_action(session: Session, name: str, points: int, type: str, is_attendable: bool = False):
     max_order_stmt = select(func.max(Actions.order))
     max_order = session.scalar(max_order_stmt) or -1
 
     is_hidden = type == "bonus"
 
     new_action = Actions(
-        action_name=name, points=points, action_type=type, ar_action_name=name, order=max_order + 1, is_hidden=is_hidden
+        action_name=name,
+        points=points,
+        action_type=type,
+        ar_action_name=name,
+        order=max_order + 1,
+        is_hidden=is_hidden,
+        is_attendable=is_attendable,
     )
     session.add(new_action)
     session.flush()
@@ -107,6 +115,7 @@ def update_action(
     action_type: Optional[str] = None,
     ar_action_name: Optional[str] = None,
     is_hidden: Optional[bool] = None,
+    is_attendable: Optional[bool] = None,
 ):
     statement = select(Actions).where(Actions.id == action_id)
     action = session.scalars(statement).first()
@@ -122,6 +131,8 @@ def update_action(
         action.ar_action_name = ar_action_name
     if is_hidden is not None:
         action.is_hidden = is_hidden
+    if is_attendable is not None:
+        action.is_attendable = is_attendable
     session.flush()
     return action
 

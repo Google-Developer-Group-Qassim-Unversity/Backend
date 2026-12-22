@@ -801,10 +801,9 @@ def semester_points(
     action's points plus the log's bonuses and discounts, on events of the
     semester that are not drafts. Points count for the day their
     ``members_logs`` row was written, read as attendance reads it: attendance on
-    the day it records, custom points when they were given. Editing a
-    custom-points entry keeps the rows of the members who stay on it
-    (``app/DB/logs.py`` ``set_member_logs``), so an edit never moves points into
-    this week.
+    the day it records, custom points when they were given. Editing a bonus
+    keeps the ``given_at`` of the recipients who stay on it, so an edit never
+    moves points into this week.
     """
     if not member_ids:
         return {}
