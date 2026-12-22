@@ -425,7 +425,7 @@ def download_certificate(
         content, content_type = render_certificate_bytes(cert_request)
     except Exception as exc:
         logger.exception("Certificate generation failed: %s", exc)
-        raise BadGateway(detail=f"Certificate generation failed: {exc}") from exc
+        raise BadGateway(detail="Certificate generation failed") from exc
 
     filename = f"certificate-{event.name}-{member.name}.{format.value}"
     encoded_filename = quote(filename)

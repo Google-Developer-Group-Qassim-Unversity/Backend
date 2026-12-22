@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 587
+SMTP_TIMEOUT_SECONDS = 60
 EMAIL_DELAY = 4  # seconds between retry attempts on the Gmail SMTP path
 
 MAX_RETRIES = 3
@@ -78,26 +79,56 @@ def _send_with_retry_ses(msg: EmailMessage, *, log_label: str) -> None:
     raise RuntimeError(f"{log_label} failed after {MAX_RETRIES} attempts: {last_error}")
 
 
+def _is_timeout_error(exc: BaseException | None) -> bool:
+    """True when ``exc`` is a TimeoutError or wraps one (e.g. smtplib.SMTPServerDisconnected from readline)."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        if isinstance(cur, TimeoutError):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _send_with_retry_smtp(msg: EmailMessage, from_address: EmailLogsFromAddress, *, log_label: str) -> None:
     sender_email = from_address.value
     app_password = _gmail_app_password(from_address)
 
     last_error = "Unknown error"
+    last_exc: Exception | None = None
     for attempt in range(MAX_RETRIES):
+        sending = False
         try:
-            with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as smtp:
+            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT_SECONDS) as smtp:
                 smtp.starttls()
                 smtp.login(sender_email, app_password)
+                sending = True
                 smtp.send_message(msg)
                 logger.info("%s sent via Gmail SMTP", log_label)
                 return
         except Exception as e:
-            last_error = str(e)
-            logger.warning("%s attempt %d/%d failed: %s", log_label, attempt + 1, MAX_RETRIES, last_error)
+            last_error = str(e) or "SMTP error"
+            last_exc = e
+            timed_out = _is_timeout_error(e)
+            logger.warning(
+                "%s attempt %d/%d %s: %s",
+                log_label,
+                attempt + 1,
+                MAX_RETRIES,
+                "timed out" if timed_out else "failed",
+                last_error,
+            )
+            if sending and timed_out:
+                # Once send_message has started, Gmail may already have accepted the message;
+                # retrying risks sending the whole blast twice.
+                raise TimeoutError(f"{log_label} timed out while sending: {last_error}") from e
             if attempt < MAX_RETRIES - 1:
                 time.sleep(EMAIL_DELAY)
 
-    raise RuntimeError(f"{log_label} failed after {MAX_RETRIES} attempts: {last_error}")
+    if _is_timeout_error(last_exc):
+        raise TimeoutError(f"{log_label} timed out after {MAX_RETRIES} attempts: {last_error}") from last_exc
+    raise RuntimeError(f"{log_label} failed after {MAX_RETRIES} attempts: {last_error}") from last_exc
 
 
 def _resolve_sender(provider: EmailProvider, from_address: EmailLogsFromAddress | None) -> str:

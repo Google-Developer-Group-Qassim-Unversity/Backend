@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from fastapi.concurrency import run_in_threadpool
 
 from app.DB.schema import EmailLogsFromAddress, EmailProvider
-from app.exceptions import BadGateway
+from app.exceptions import BadGateway, GatewayTimeout
 from app.routers.email_models import (
     BlaseResponse,
     BlastAttachment,
@@ -64,9 +64,12 @@ def _send_blast_sync(
         return BlaseResponse(status="sent", recipients=len(emails))
     except HTTPException:
         raise
+    except TimeoutError as exc:
+        logger.exception("Blast email timed out: %s", exc)
+        raise GatewayTimeout(detail="Email delivery timed out") from exc
     except Exception as exc:
         logger.exception("Blast email failed: %s", exc)
-        raise BadGateway(detail=f"Email delivery failed: {exc}") from exc
+        raise BadGateway(detail="Email delivery failed") from exc
 
 
 async def call_acceptance_api(
@@ -135,9 +138,12 @@ def call_certificate_api(cert_request: CertificateRequest, *, on_behalf_of: int 
         return result
     except HTTPException:
         raise
+    except TimeoutError as exc:
+        logger.exception("Certificate email timed out: %s", exc)
+        raise GatewayTimeout(detail="Certificate email delivery timed out") from exc
     except Exception as exc:
         logger.exception("Certificate email failed: %s", exc)
-        raise BadGateway(detail=f"Certificate email delivery failed: {exc}") from exc
+        raise BadGateway(detail="Certificate email delivery failed") from exc
 
 
 def call_certificate_download(cert_request: CertificateGenerationRequest) -> str | dict:
@@ -163,9 +169,12 @@ def call_certificate_download(cert_request: CertificateGenerationRequest) -> str
         return {"url": url}
     except HTTPException:
         raise
+    except TimeoutError as exc:
+        logger.exception("Certificate generation timed out: %s", exc)
+        raise GatewayTimeout(detail="Certificate generation timed out") from exc
     except Exception as exc:
         logger.exception("Certificate generation failed: %s", exc)
-        raise BadGateway(detail=f"Certificate generation failed: {exc}") from exc
+        raise BadGateway(detail="Certificate generation failed") from exc
 
 
 def _send_custom_email_sync(
@@ -216,9 +225,12 @@ def _send_custom_email_sync(
         return result
     except HTTPException:
         raise
+    except TimeoutError as exc:
+        logger.exception("Custom email timed out: %s", exc)
+        raise GatewayTimeout(detail="Custom email delivery timed out") from exc
     except Exception as exc:
         logger.exception("Custom email failed: %s", exc)
-        raise BadGateway(detail=f"Custom email delivery failed: {exc}") from exc
+        raise BadGateway(detail="Custom email delivery failed") from exc
 
 
 async def call_custom_email_api(
@@ -275,9 +287,12 @@ def _send_direct_email_sync(
         return result
     except HTTPException:
         raise
+    except TimeoutError as exc:
+        logger.exception("Direct email timed out: %s", exc)
+        raise GatewayTimeout(detail="Direct email delivery timed out") from exc
     except Exception as exc:
         logger.exception("Direct email failed: %s", exc)
-        raise BadGateway(detail=f"Direct email delivery failed: {exc}") from exc
+        raise BadGateway(detail="Direct email delivery failed") from exc
 
 
 async def call_direct_email_api(
