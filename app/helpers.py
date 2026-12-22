@@ -52,16 +52,6 @@ def get_effective_date(dt: datetime, threshold: int) -> date:
     return dt.date()
 
 
-def get_uni_id_from_credentials(credentials):
-    decoded = credentials.model_dump()["decoded"]
-    assert "metadata" in decoded, "Decoded credentials missing 'metadata'"
-    assert "uni_id" in decoded["metadata"], "Decoded credentials metadata missing 'uni_id'"
-    # print("Got decoded credentials 🔒:")
-    # print(dumps(credentials.model_dump(), ensure_ascii=False, indent=4))
-    uni_id: str = str(decoded["metadata"]["uni_id"])
-    return uni_id
-
-
 def get_clerk_user_id_from_credentials(credentials) -> str:
     """The Clerk JWT ``sub`` claim - the stable, provider-agnostic user id.
 

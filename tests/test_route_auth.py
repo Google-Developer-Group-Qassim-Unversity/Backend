@@ -171,7 +171,6 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "GET /semesters": "admin.access",
     "GET /submissions/me": "authenticated_guard",
     "GET /submissions/sync-jobs/{job_id:int}": "admin.access",
-    "GET /submissions/test-google-forms/{google_form_id}": None,
     "GET /submissions/{form_id:int}": "authenticated_guard",
     "GET /upload/drive-storage-quota": "admin.access",
     "GET /wallet/health": None,

@@ -10,7 +10,6 @@ from app.DB.schema import (
     ClubMemberships,
     ClubRoles,
     DepartmentRoleLimits,
-    Departments,
     DepartmentsLogs,
     Events,
     EventsStatus,
@@ -33,10 +32,6 @@ def get_role_limits(session: Session) -> dict[tuple[int, str], int | None]:
         select(DepartmentRoleLimits.department_id, DepartmentRoleLimits.role_id, DepartmentRoleLimits.max_holders)
     ).all()
     return {(department_id, role_id): max_holders for department_id, role_id, max_holders in rows}
-
-
-def get_club_leadership_department(session: Session) -> Departments | None:
-    return session.scalar(select(Departments).where(Departments.is_club_leadership == 1))
 
 
 def get_semester_departments(session: Session, semester_id: str) -> Sequence[SemesterDepartments]:

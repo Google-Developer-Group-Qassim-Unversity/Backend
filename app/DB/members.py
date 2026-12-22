@@ -239,13 +239,6 @@ def get_unlinked_member_by_email_or_none(session: Session, email: str) -> Member
     return session.scalars(statement).first()
 
 
-def get_member_by_clerk_user_id(session: Session, clerk_user_id: str) -> Members:
-    member = get_member_by_clerk_user_id_or_none(session, clerk_user_id)
-    if not member:
-        raise MemberNotFound(clerk_user_id)
-    return member
-
-
 def get_member_by_clerk_user_id_or_none(session: Session, clerk_user_id: str) -> Members | None:
     statement = select(Members).where(Members.clerk_user_id == clerk_user_id)
     return session.scalars(statement).first()
@@ -299,13 +292,6 @@ def set_member_clerk_user_id(session: Session, member: Members, clerk_user_id: s
     member.clerk_user_id = clerk_user_id
     session.flush()
     return member
-
-
-def update_member_by_uni_id(session: Session, uni_id: str, updates: dict) -> Members | None:
-    member = session.scalar(select(Members).where(Members.uni_id == uni_id))
-    if not member:
-        raise MemberNotFound(uni_id)
-    return _apply_member_updates(session, member, updates)
 
 
 def update_member_by_id(session: Session, member_id: int, updates: dict) -> Members | None:

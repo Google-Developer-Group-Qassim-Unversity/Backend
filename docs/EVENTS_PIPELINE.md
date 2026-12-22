@@ -32,10 +32,11 @@ block left with no days is deleted.
 
 ## Who can do what
 
-`app/services/department_permissions.py`. A department's current-semester
-leader and VPs act for it and can grant that to its members; super admins act
-for every department and may book a banned day, change a request's dates while
-it still holds them, and cancel a request at any stage before publish.
+Permissions live in `app/services/permissions/catalogue.py` and are enforced by
+the guards in `app/services/permissions/guards.py` (see `docs/PERMISSIONS.md`).
+A department's current-semester leader and VPs act for it and can grant that to
+its members; super admins act for every department and hold every catalogue
+permission automatically.
 
 A super admin may also book over other requests when booking or re-dating.
 `GET /pipeline/overlaps?from=&to=` lists existing bookings and potential email
@@ -216,16 +217,19 @@ own so the token does not expire weekly: `GOOGLE_CALENDAR_ID`,
 `GOOGLE_CALENDAR_CLIENT_SECRET` (`docs/ENVIRONMENT_VARIABLES.md`). Either
 unset, nothing is sent and the marks wait; setting them writes them all.
 
-## Publish
+## Publish and amendments
 
-`POST /pipeline/requests/{id}/publish` creates the event through
-`app/services/events.create_full_event` - the same code as `POST /events/` -
-**open**, with nothing typed again: the points tier the team picked in the
-request's details (one of `COMPOSITE_ACTION_IDS`, see
-`docs/HARDCODED_ACTION_IDS.md`), the when/where/description/Meet link and
-responsible person from Logistics' confirmation, and Design's poster as the
-image. A late penalty is taken off the department's log for that event as a
-`discount` modification, once.
+Submitting a request creates its linked draft row in `events` (`event_requests.event_id`).
+While the event is in the pipeline, core facts and event settings are edited from
+the request (`PUT /pipeline/requests/{id}/event`, `POST /pipeline/requests/{id}/amend`),
+which keeps the draft event, booking calendar, Google Calendar, Notion card and
+team tasks in sync.
+
+`POST /pipeline/requests/{id}/publish` moves the linked event to `published`,
+applying the points tier from `composite_actions` (see `docs/HARDCODED_ACTION_IDS.md`),
+Logistics' confirmed schedule/venue/Meet link, and Design's poster. A late penalty
+is applied on a hidden event bonus. After publish, edits from either the pipeline
+or the Events page flow through the same sync path.
 
 ## Not built yet
 
