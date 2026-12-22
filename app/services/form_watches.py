@@ -17,7 +17,7 @@ That is the whole reason this module exists. The pipeline sweep runs
 POST /forms/watches/renew), comfortably inside the seven-day window so a
 single missed run is survivable.
 
-Three behaviours worth knowing before changing anything here:
+Four behaviours worth knowing before changing anything here:
 
 - **An expired watch is recreated, not reported as a failure.** Renew answers
   `NOT_FOUND` once the seven days are up, and the fix is a fresh
@@ -28,6 +28,11 @@ Three behaviours worth knowing before changing anything here:
   (see docs/GOOGLE_FORMS.md), so the first `GoogleFormAuthExpired` guarantees
   every remaining form fails the same way. Walking the rest would turn one
   real problem into N identical log lines and N pointless API calls.
+- **A form the club account cannot open fails alone.** Google answers 403 for
+  it, which elsewhere in this app means a dead credential
+  (`form_responses.reraise_mapped`). Here it says nothing about the next form:
+  forms from before the club account (docs/GOOGLE_FORMS.md, "Hard cutover") are
+  still in the table, and aborting on one would leave every other form unrenewed.
 - **Staging and local dev never recreate.** Their databases are copies of
   production's, on the same Google account, and Google allows one watch per
   form for the whole project. A watch recreated there would take the slot of a
@@ -57,11 +62,20 @@ from app.services.google_client import get_google_credentials
 logger = logging.getLogger(__name__)
 
 
+class NoFormAccess(Exception):
+    """The club account works but is not allowed to open this form."""
+
+
+def _status(exc: HttpError) -> int | None:
+    return getattr(exc.resp, "status", None)
+
+
 class FormWatches(Protocol):
     """What the renewal sweep needs from the Forms API.
 
     `renew` raises `NotFound` for a watch that has already expired - that is
-    the signal to call `create`, not an error to report.
+    the signal to call `create`, not an error to report. Both raise
+    `NoFormAccess` for a form the club account cannot open.
     """
 
     def renew(self, google_form_id: str, watch_id: str) -> None: ...
@@ -81,8 +95,10 @@ class GoogleFormWatches:
         except HttpError as exc:
             # An expired watch and a deleted one are both 404 here, and the
             # caller does the same thing for either.
-            if getattr(exc.resp, "status", None) == 404:
+            if _status(exc) == 404:
                 raise NotFound("Google form watch", watch_id) from exc
+            if _status(exc) == 403:
+                raise NoFormAccess(google_form_id) from exc
             reraise_mapped(exc, google_form_id)
         except Exception as exc:
             reraise_mapped(exc, google_form_id)
@@ -104,6 +120,10 @@ class GoogleFormWatches:
                 )
                 .execute()
             )
+        except HttpError as exc:
+            if _status(exc) == 403:
+                raise NoFormAccess(google_form_id) from exc
+            reraise_mapped(exc, google_form_id)
         except Exception as exc:
             reraise_mapped(exc, google_form_id)
         return response["id"]
@@ -197,6 +217,14 @@ def renew_form_watches(session: Session, watches: FormWatches | None = None) -> 
             entry["outcome"] = "aborted"
             results.append(entry)
             break
+        except NoFormAccess:
+            # A warning, not an error: it stays true every day until someone unattaches the form.
+            failed += 1
+            entry["outcome"] = "failed"
+            entry["error"] = "the club Google account cannot open this form"
+            results.append(entry)
+            logger.warning("form %s: the club Google account cannot open it, so its watch is not renewed", form.id)
+            continue
         except Exception as exc:
             session.rollback()
             failed += 1
