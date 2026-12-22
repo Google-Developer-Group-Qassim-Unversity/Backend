@@ -154,9 +154,12 @@ submissions sat unmatched while the event ran the next morning.
 ### Forms watches expire every 7 days
 
 `forms.watches.create` in `attach_form` is what makes a form notify us at all.
-Per the Forms API reference, `watches.renew` extends a watch by seven days and
-resets `expireTime`; once a watch has actually expired, renewing it fails with
-`NOT_FOUND` and the only fix is to create a new one.
+`watches.renew` extends a watch by seven days and resets `expireTime`; once a
+watch has actually expired, the only fix is to create a new one. The Forms API
+reference says renewing an expired watch fails with `NOT_FOUND`, but Google
+really answers 403 `PERMISSION_DENIED` (seen 2026-12-22), the same as for a form
+the account can't open. `watches.list` tells them apart: it is empty for the
+first and a 403 for the second.
 
 This is the quieter of the two. A dead credential at least raises; an expired
 watch just stops sending notifications, so a form attached more than a week
