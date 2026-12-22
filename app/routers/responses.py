@@ -75,13 +75,15 @@ class WatchRenewalResponse(BaseClassModel):
 
     `recreated` is not an error: a watch that expired before the sweep reached
     it cannot be renewed (Google answers `NOT_FOUND`), so it is registered
-    again and the form's `google_watch_id` updated. `aborted_reason` is set
+    again and the form's `google_watch_id` updated. `expired` counts those left
+    alone instead, on staging and local dev. `aborted_reason` is set
     when the sweep stopped early - one dead credential fails every form, so
     there is no point walking the rest.
     """
 
     renewed: int
     recreated: int
+    expired: int = 0
     failed: int
     aborted_reason: str | None = None
     results: list[dict[str, Any]] = []

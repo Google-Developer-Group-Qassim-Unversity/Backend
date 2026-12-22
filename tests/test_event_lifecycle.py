@@ -43,7 +43,7 @@ from app.services import event_lifecycle
 from app.services.pipeline_sweep import run_sweep
 from tests.factories import make_create_event_payload, make_event
 from tests.push_support import add_device, deliver, make_event as make_push_event, make_member
-from tests.utils import assert_2xx, assert_bad_request, assert_conflict, semester_id_on
+from tests.utils import assert_2xx, assert_bad_request, assert_conflict, link_google_form, semester_id_on
 
 
 # ---------------------------------------------------------------- pure helper unit tests
@@ -160,7 +160,7 @@ def test_should_google_form_be_published():
 # ---------------------------------------------------------------- status & registration routes
 
 
-def test_status_and_registration_lifecycle_endpoints(admin_client: TestClient, frozen, monkeypatch):
+def test_status_and_registration_lifecycle_endpoints(admin_client: TestClient, db_session, frozen, monkeypatch):
     from app.routers import events as events_router
 
     frozen.set(datetime(2026, 6, 20, 9, 0))  # 12:00 Riyadh
@@ -194,9 +194,7 @@ def test_status_and_registration_lifecycle_endpoints(admin_client: TestClient, f
 
     # Attach google_form_id
     form_id = details["form"]["id"]
-    admin_client.put(
-        f"/forms/{form_id}", json={"event_id": event["id"], "form_type": "google", "google_form_id": "gf-life"}
-    )
+    link_google_form(db_session, form_id, "gf-life")
 
     # Publish without open_registration -> registration stays not_open, Google Form not yet published
     pub = admin_client.put(f"/events/{event['id']}/status", json={"status": "published"})
