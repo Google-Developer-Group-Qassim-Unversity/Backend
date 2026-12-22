@@ -53,6 +53,13 @@ class CreatePointRequestBody(BaseClassModel):
     member_ids: list[int] = Field(default_factory=list)
     department_ids: list[int] = Field(default_factory=list)
 
+    @field_validator("points")
+    @classmethod
+    def _nonzero_points(cls, value: int) -> int:
+        if value == 0:
+            raise ValueError("points must not be zero")
+        return value
+
     @field_validator("title")
     @classmethod
     def _strip_title(cls, value: str) -> str:
