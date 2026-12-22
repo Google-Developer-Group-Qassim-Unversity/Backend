@@ -257,11 +257,6 @@ class MemberNotFound(NotFound):
         super().__init__("Member", id)
 
 
-class EmailTemplateNotFound(NotFound):
-    def __init__(self, id: str | int):
-        super().__init__("Email template", id)
-
-
 class SemesterNotFound(NotFound):
     def __init__(self, id: str | int):
         super().__init__("Semester", id)

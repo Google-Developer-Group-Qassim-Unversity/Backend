@@ -275,6 +275,6 @@ def test_send_acceptance_job_keeps_the_invited_claim_when_the_send_succeeds(
     assert finished.status == EmailJobsStatus.SUCCEEDED
     assert finished.succeeded == 1
 
-    blast = outbound.one("/blasts")
-    assert blast.params.get_list("emails") == [seed_refs.sara.email]
-    assert blast.params["from_address"] == EmailLogsFromAddress.GDG_QASSIM.value
+    blast = outbound.one_email()
+    assert blast.recipients == [seed_refs.sara.email]
+    assert blast.from_address == EmailLogsFromAddress.GDG_QASSIM.value

@@ -8,7 +8,7 @@ from googleapiclient.errors import HttpError
 from httplib2 import Response
 
 from app.clients import GDriveClient as AppGDriveClient, get_gdrive_client as app_get_gdrive_client
-from app.config import MissingSettingError, config, reload_settings
+from app.config import config, reload_settings
 from app.exceptions import DriveIntegrationNotConfigured, DrivePolicyBlocked, NotFound
 from app.services.gdrive_client import (
     GDriveClient,
@@ -68,26 +68,18 @@ class TestGDriveConfig:
         client = GDriveClient(service=mock_service)
         assert client.is_configured() is True
 
-    def test_calendar_and_organizer_config_properties(self, monkeypatch):
+    def test_calendar_and_timezone_config_properties(self, monkeypatch):
         monkeypatch.setenv("GOOGLE_CALENDAR_ID", "primary_cal_id")
-        monkeypatch.setenv("GOOGLE_ORGANIZER_EMAIL", "organizer@gdg-q.com")
         monkeypatch.setenv("APP_TIMEZONE", "Asia/Riyadh")
         reload_settings()
 
         assert config.GOOGLE_CALENDAR_ID == "primary_cal_id"
-        assert config.GOOGLE_ORGANIZER_EMAIL == "organizer@gdg-q.com"
         assert config.APP_TIMEZONE == "Asia/Riyadh"
 
     def test_calendar_missing_returns_none(self, monkeypatch):
         monkeypatch.delenv("GOOGLE_CALENDAR_ID", raising=False)
         reload_settings()
         assert config.GOOGLE_CALENDAR_ID is None
-
-    def test_organizer_email_missing_raises_missing_setting_error(self, monkeypatch):
-        monkeypatch.delenv("GOOGLE_ORGANIZER_EMAIL", raising=False)
-        reload_settings()
-        with pytest.raises(MissingSettingError, match="GOOGLE_ORGANIZER_EMAIL"):
-            _ = config.GOOGLE_ORGANIZER_EMAIL
 
     def test_app_timezone_defaults_to_asia_riyadh(self, monkeypatch):
         monkeypatch.delenv("APP_TIMEZONE", raising=False)

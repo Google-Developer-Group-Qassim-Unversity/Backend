@@ -9,15 +9,13 @@ import time
 
 from app.DB import events as events_queries, logs as log_queries
 from app.DB import emails as email_queries
-from app.DB import email_templates as email_template_queries
 from app.DB.main import db_session
 from urllib.parse import quote
 from app.DB import members as members_queries
 import app.DB.submissions as submissions_queries
-from app.DB.schema import EmailLogsEmailType, EmailLogsFromAddress, EmailProvider, Events
+from app.DB.schema import EmailLogsFromAddress, EmailProvider, Events
 from app.config import config
 from app.helpers import CurrentMember
-from app.routers.responses import MessageResponse
 from app.routers.email_models import (
     CertificateSample,
     SendDetail,
@@ -40,12 +38,7 @@ from app.routers.email_models import (
     DashboardStats,
     DirectEmailRequest,
     EmailJobResponse,
-    EmailLogs,
-    EmailStatsResponse,
-    EmailTemplateIn,
-    EmailTemplateOut,
     EmailTestResponse,
-    EnrichedEmailLog,
     ManualCertificateRequest,
     SimpleEvent,
     SimpleMember,
@@ -58,7 +51,7 @@ from app.services.email_capacity import (
 )
 from app.DB import email_sends as send_queries
 from app.DB import email_jobs as job_queries
-from app.DB.schema import EmailJobsStatus, EmailJobsType
+from app.DB.schema import EmailJobsType
 from app.services.email_recipients import _resolve_member, resolve_ad_hoc_recipients
 from app.services.email_jobs import (
     send_acceptance_job,
@@ -68,6 +61,7 @@ from app.services.email_jobs import (
     send_direct_email_job,
     send_manual_certificates_job,
 )
+from app.services.certificate import render_certificate_bytes
 from app.services.email_gateway import (
     call_acceptance_api,
     call_blast_api,
@@ -78,10 +72,8 @@ from app.services.email_gateway import (
 from app.exceptions import BadGateway, NotFound, EmptyBody
 from collections.abc import Callable, Iterator, Sequence
 
-import httpx
 import json
-from datetime import datetime
-from typing import Annotated, Optional, Any
+from typing import Annotated, Any
 from app.dependencies import DB
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.guards import Require, Staff
@@ -386,133 +378,6 @@ def get_certificate_event_logs(event_id: int, last_event_id: Annotated[int | Non
 
 
 @router.get(
-    "/stats",
-    status_code=status.HTTP_200_OK,
-    dependencies=[Depends(Require(Perm.EMAILS_LOGS))],
-    response_model=EmailStatsResponse,
-)
-def get_email_stats(
-    session: DB,
-    address: Annotated[
-        EmailLogsFromAddress, Query(description="Email address to check usage for")
-    ] = EmailLogsFromAddress.GDG_QASSIM,
-    period: Annotated[int, Query(description="Time period in days to check usage for")] = 1,
-):
-    usage = email_queries.get_email_address_usage(session, period, address.value)
-    return {"usage": usage, "club_threshold": config.CLUB_EMAIL_THRESHOLD}
-
-
-@router.get(
-    "/logs",
-    status_code=status.HTTP_200_OK,
-    response_model=list[EmailLogs],
-    dependencies=[Depends(Require(Perm.EMAILS_LOGS))],
-)
-def get_email_logs(
-    session: DB,
-    offset: Annotated[int, Query(description="Number of logs to skip for pagination")] = 0,
-    limit: Annotated[int, Query(description="Maximum number of logs to return")] = 100,
-):
-    logs = email_queries.get_email_logs(session, limit, offset)
-    return logs
-
-
-@router.get(
-    "/logs/event/{event_id:int}",
-    status_code=status.HTTP_200_OK,
-    response_model=list[EmailLogs],
-    dependencies=[Depends(Require(Perm.EMAILS_EVENT, event_departments))],
-)
-def get_email_logs_by_event_id(event_id: int, session: DB):
-    logs = email_queries.get_email_logs_by_event_id(session, event_id)
-    return logs
-
-
-@router.get(
-    "/logs/member/{member_id:int}",
-    status_code=status.HTTP_200_OK,
-    response_model=list[EmailLogs],
-    dependencies=[Depends(Require(Perm.EMAILS_LOGS))],
-)
-def get_email_logs_by_member_id(member_id: int, session: DB):
-    logs = email_queries.get_email_logs_by_member_id(session, member_id)
-    return logs
-
-
-@router.get(
-    "/logs/enriched",
-    status_code=status.HTTP_200_OK,
-    response_model=list[EnrichedEmailLog],
-    dependencies=[Depends(Require(Perm.EMAILS_LOGS))],
-)
-def get_enriched_email_logs(
-    session: DB,
-    email_type: Annotated[Optional[EmailLogsEmailType], Query(description="Filter by email type")] = None,
-    event_id: Annotated[Optional[int], Query(description="Filter by event ID")] = None,
-    member_id: Annotated[Optional[int], Query(description="Filter by member ID")] = None,
-    start_date: Annotated[Optional[datetime], Query(description="Filter from date")] = None,
-    end_date: Annotated[Optional[datetime], Query(description="Filter to date")] = None,
-    offset: Annotated[int, Query(description="Number of logs to skip")] = 0,
-    limit: Annotated[int, Query(description="Maximum number of logs to return")] = 100,
-):
-    rows = email_queries.get_enriched_email_logs(
-        session,
-        email_type=email_type,
-        event_id=event_id,
-        member_id=member_id,
-        start_date=start_date,
-        end_date=end_date,
-        offset=offset,
-        limit=limit,
-    )
-    return [EnrichedEmailLog.model_validate(dict(r)) for r in rows]
-
-
-@router.get(
-    "/logs/enriched/stream",
-    status_code=status.HTTP_200_OK,
-    response_class=EventSourceResponse,
-    dependencies=[Depends(Require(Perm.EMAILS_LOGS))],
-)
-def stream_enriched_email_logs(
-    last_event_id: Annotated[int | None, Header()] = None,
-    email_type: Annotated[Optional[EmailLogsEmailType], Query(description="Filter by email type")] = None,
-    event_id: Annotated[Optional[int], Query(description="Filter by event ID")] = None,
-    member_id: Annotated[Optional[int], Query(description="Filter by member ID")] = None,
-    start_date: Annotated[Optional[datetime], Query(description="Filter from date")] = None,
-    end_date: Annotated[Optional[datetime], Query(description="Filter to date")] = None,
-):
-    def fetch(after_id: int, batch_size: int, *, newest: bool) -> list[EnrichedEmailLog]:
-        with db_session() as session:
-            rows = email_queries.get_enriched_email_logs(
-                session,
-                email_type=email_type,
-                event_id=event_id,
-                member_id=member_id,
-                start_date=start_date,
-                end_date=end_date,
-                after_id=after_id,
-                limit=batch_size,
-                order_asc=not newest,
-            )
-            # Newest page comes back newest-first; flip it so the client,
-            # which prepends each log, still ends with the newest on top.
-            ordered = reversed(rows) if newest else rows
-            return [EnrichedEmailLog.model_validate(dict(row)) for row in ordered]
-
-    yield from sse_poll_loop(
-        lambda after_id, batch_size: fetch(after_id, batch_size, newest=False),
-        fetch_initial=lambda batch_size: fetch(0, batch_size, newest=True),
-        initial_batch_size=100,
-        poll_batch_size=50,
-        sleep_seconds=1.5,
-        initial_last_id=int(last_event_id) if last_event_id else 0,
-        empty_message="No new logs",
-        initial_empty_message="No logs found",
-    )
-
-
-@router.get(
     "/stats/dashboard", status_code=status.HTTP_200_OK, response_model=DashboardStats, dependencies=[Depends(Staff)]
 )
 def get_dashboard_stats(session: DB, period: Annotated[int, Query(description="Time period in days")] = 1):
@@ -556,20 +421,16 @@ def download_certificate(
 
     cert_request = CertificateGenerationRequest(language=lang, format=format, event=simple_event, member=simple_member)
 
-    data = call_certificate_download(cert_request)
-    file_url = data if isinstance(data, str) else data.get("url", data.get("key", str(data)))
+    try:
+        content, content_type = render_certificate_bytes(cert_request)
+    except Exception as exc:
+        logger.exception("Certificate generation failed: %s", exc)
+        raise BadGateway(detail="Certificate generation failed") from exc
+
     filename = f"certificate-{event.name}-{member.name}.{format.value}"
-
-    file_response = httpx.get(file_url, timeout=60.0, follow_redirects=True)
-    file_response.raise_for_status()
-
-    content_type = file_response.headers.get(
-        "content-type", f"image/{format.value}" if format == CertificateFormat.PNG else "application/pdf"
-    )
-
     encoded_filename = quote(filename)
     return StreamingResponse(
-        iter([file_response.content]),
+        iter([content]),
         media_type=content_type,
         headers={
             "Content-Disposition": f"attachment; filename=\"{encoded_filename}\"; filename*=UTF-8''{encoded_filename}"
@@ -710,7 +571,6 @@ async def send_acceptance_test(
 
     logger.info(f"Parsed [{len(emails)}] test emails")
     logger.debug("request body: %s", {"emails": emails})
-    logger.info(f"Sending request to acceptance API: [{config.CERTIFICATE_API_URL}/blasts]")
 
     from_addr = await run_in_threadpool(get_from_address)
     await call_acceptance_api(emails, subject, html_content, from_addr, on_behalf_of=member.id)
@@ -830,101 +690,8 @@ def get_blast_eligible_count(
 
 # endregion
 
-# region ============== Email Template Endpoints ==============
-
-
-@router.get(
-    "/blast/templates",
-    status_code=status.HTTP_200_OK,
-    dependencies=[Depends(Require(Perm.EMAILS_BLAST))],
-    response_model=list[EmailTemplateOut],
-)
-def list_email_templates(session: DB):
-    templates = email_template_queries.list_templates(session)
-    return [EmailTemplateOut.model_validate(t, from_attributes=True) for t in templates]
-
-
-@router.post(
-    "/blast/templates",
-    status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(Require(Perm.EMAILS_BLAST))],
-    response_model=EmailTemplateOut,
-)
-def create_email_template(request: EmailTemplateIn, requesting_member: CurrentMember, session: DB):
-    template = email_template_queries.create_template(
-        session,
-        name=request.name,
-        subject=request.subject,
-        html_content=request.html_content,
-        preview_text=request.preview_text,
-        created_by=requesting_member.id,
-    )
-    session.commit()
-    return EmailTemplateOut.model_validate(template, from_attributes=True)
-
-
-@router.put(
-    "/blast/templates/{template_id:int}",
-    status_code=status.HTTP_200_OK,
-    dependencies=[Depends(Require(Perm.EMAILS_BLAST))],
-    response_model=EmailTemplateOut,
-)
-def update_email_template(template_id: int, request: EmailTemplateIn, session: DB):
-    template = email_template_queries.update_template(
-        session,
-        template_id,
-        name=request.name,
-        subject=request.subject,
-        html_content=request.html_content,
-        preview_text=request.preview_text,
-    )
-    session.commit()
-    return EmailTemplateOut.model_validate(template, from_attributes=True)
-
-
-@router.delete(
-    "/blast/templates/{template_id:int}",
-    status_code=status.HTTP_200_OK,
-    dependencies=[Depends(Require(Perm.EMAILS_BLAST))],
-    response_model=MessageResponse,
-)
-def delete_email_template(template_id: int, session: DB):
-    email_template_queries.delete_template(session, template_id)
-    session.commit()
-    return {"message": f"Template [{template_id}] deleted."}
-
-
-# endregion
-
 
 # region ============== Job Records ==============
-
-
-@router.get(
-    "/jobs",
-    status_code=status.HTTP_200_OK,
-    response_model=list[EmailJobModel],
-    dependencies=[Depends(Require(Perm.EMAILS_LOGS))],
-    description="Recent background email sends and how they ended.",
-)
-def list_email_jobs(
-    session: DB,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
-    status_filter: Annotated[Optional[EmailJobsStatus], Query(alias="status")] = None,
-):
-    return job_queries.get_jobs(session, limit=limit, status=status_filter, offset=offset)
-
-
-@router.get(
-    "/jobs/unfinished",
-    status_code=status.HTTP_200_OK,
-    response_model=list[EmailJobModel],
-    dependencies=[Depends(Staff)],
-    description="Jobs still queued or running. A worker restart strands these, since nothing resumes a BackgroundTask.",
-)
-def list_unfinished_email_jobs(session: DB):
-    return job_queries.get_unfinished(session)
 
 
 @router.get(

@@ -29,9 +29,6 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 if os.getenv("ENV") != "testing":
     load_dotenv(".env.local", override=True)
 
-LOG_DIR_DEV = "logs"
-LOG_DIR_PROD = str(Path.home() / "GDG-Logs")
-
 # Semesters are no longer configured here - they live in the `semesters` table, see app/DB/semesters.py
 
 ATTENDANCE_EARLY_HOURS_THRESHOLD = 6
@@ -88,16 +85,20 @@ class Settings(BaseSettings):
     GOOGLE_TOKEN_ENCRYPTION_KEY: Optional[str] = None
     GOOGLE_FORMS_OAUTH_REDIRECT_URI: Optional[str] = None
     GOOGLE_CALENDAR_ID: Optional[str] = None
-    GOOGLE_ORGANIZER_EMAIL: Optional[str] = None
     APP_TIMEZONE: Optional[str] = None
     TEMPLATE_FORM_FILE_ID: Optional[str] = None
     GOOGLE_FORMS_TOPIC_NAME: Optional[str] = None
     GOOGLE_ALLOWED_EMAIL_DOMAINS: str = "gmail.com,googlemail.com"
 
-    CERTIFICATE_API_URL: Optional[str] = None
     MEMBER_APP_URL: Optional[str] = None
     MEMBER_APP_REVALIDATE_SECRET: Optional[str] = None
     SES_FROM_ADDRESS: Optional[str] = None
+    SES_SENDER_ADDRESS: Optional[str] = None
+    AWS_REGION: str = "us-east-1"
+    SES_ACCESS_KEY_ID: Optional[str] = None
+    SES_SECRET_ACCESS_KEY: Optional[str] = None
+    APP_PASSWORD_KERNELTICS: Optional[str] = None
+    APP_PASSWORD_GDG_QASSIM: Optional[str] = None
 
     # Events pipeline.
     ADMIN_APP_URL: str = "https://admin.gdg-q.com"
@@ -283,17 +284,36 @@ class Config:
         return _clerk_bearer(auto_error=False)
 
     @property
-    def LOG_DIR(self) -> str:
-        if self.is_dev:
-            os.makedirs(LOG_DIR_DEV, exist_ok=True)
-            return LOG_DIR_DEV
-        else:
-            os.makedirs(LOG_DIR_PROD, exist_ok=True)
-            return LOG_DIR_PROD
-
-    @property
     def SES_FROM_ADDRESS(self) -> str:
         return env_or_except("SES_FROM_ADDRESS")
+
+    @property
+    def SES_SENDER_ADDRESS(self) -> str:
+        """Verified SES From header address; falls back to SES_FROM_ADDRESS when unset."""
+        configured = (get_settings().SES_SENDER_ADDRESS or "").strip()
+        if configured:
+            return configured
+        return self.SES_FROM_ADDRESS
+
+    @property
+    def AWS_REGION(self) -> str:
+        return get_settings().AWS_REGION or "us-east-1"
+
+    @property
+    def SES_ACCESS_KEY_ID(self) -> str:
+        return env_or_except("SES_ACCESS_KEY_ID")
+
+    @property
+    def SES_SECRET_ACCESS_KEY(self) -> str:
+        return env_or_except("SES_SECRET_ACCESS_KEY")
+
+    @property
+    def APP_PASSWORD_KERNELTICS(self) -> str:
+        return env_or_except("APP_PASSWORD_KERNELTICS")
+
+    @property
+    def APP_PASSWORD_GDG_QASSIM(self) -> str:
+        return env_or_except("APP_PASSWORD_GDG_QASSIM")
 
     @property
     def CLUB_EMAIL_THRESHOLD(self) -> int:
@@ -331,10 +351,6 @@ class Config:
         if configured:
             return configured
         return f"{self.ADMIN_APP_URL}/settings/google-forms/callback"
-
-    @property
-    def GOOGLE_ORGANIZER_EMAIL(self) -> str:
-        return env_or_except("GOOGLE_ORGANIZER_EMAIL")
 
     @property
     def APP_TIMEZONE(self) -> str:
@@ -424,10 +440,6 @@ class Config:
     @property
     def JWT_SECRET(self) -> str:
         return env_or_except("JWT_SECRET")
-
-    @property
-    def CERTIFICATE_API_URL(self) -> str:
-        return env_or_except("CERTIFICATE_API_URL")
 
     @property
     def MEMBER_APP_URL(self) -> str:

@@ -986,7 +986,7 @@ def test_each_certificate_sent_pushes_to_its_member_once(db_session, outbound, p
     db_session.commit()
 
     send_certificates(db_session, event, member)
-    assert len(outbound.calls) >= 2  # both members got their e-mail
+    assert len(outbound.emails) >= 2  # both members got their e-mail
     deliver()
     [row] = rows(db_session, PushKind.CERTIFICATE)
     assert (row.member_id, row.dedupe_key) == (member.id, f"certificate:{event.id}:{member.id}")

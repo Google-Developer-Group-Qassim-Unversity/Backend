@@ -1,8 +1,7 @@
 """Staging and local dev never email the people in their copy of prod.
 
-See app/services/email_redirect.py. These assert on the request that would
-have left the process (the ``outbound`` fixture), so they cover what
-send-certificates would actually have been asked to send.
+See app/services/email_redirect.py. These assert on the MIME messages captured
+at ``email_delivery._dispatch`` (via the ``outbound`` fixture).
 """
 
 import asyncio
@@ -45,34 +44,34 @@ def test_production_sends_as_addressed(env, outbound, seed_refs):
     env("Production")
     blast([seed_refs.sara.email], on_behalf_of=seed_refs.ahmed.id)
 
-    assert outbound.one("/blasts").params.get_list("emails") == [seed_refs.sara.email]
+    assert outbound.one_email().recipients == [seed_refs.sara.email]
 
 
 def test_staging_sends_to_the_member_who_clicked(env, outbound, seed_refs):
     env("Staging")
     blast([seed_refs.sara.email, "someone@example.com"], on_behalf_of=seed_refs.ahmed.id)
 
-    sent = outbound.one("/blasts")
-    assert sent.params.get_list("emails") == [seed_refs.ahmed.email]
+    sent = outbound.one_email()
+    assert sent.recipients == [seed_refs.ahmed.email]
     # the copy says who it was really for, ahead of the original body
-    assert "Staging copy." in sent.text
-    assert seed_refs.sara.email in sent.text
-    assert "someone@example.com" in sent.text
-    assert sent.text.endswith("<p>hello</p>")
+    assert "Staging copy." in sent.html
+    assert seed_refs.sara.email in sent.html
+    assert "someone@example.com" in sent.html
+    assert sent.html.endswith("<p>hello</p>")
 
 
 def test_local_development_redirects_too(env, outbound, seed_refs):
     env("development")
     blast([seed_refs.sara.email], on_behalf_of=seed_refs.ahmed.id)
 
-    assert outbound.one("/blasts").params.get_list("emails") == [seed_refs.ahmed.email]
+    assert outbound.one_email().recipients == [seed_refs.ahmed.email]
 
 
 def test_staging_without_a_click_goes_to_the_fallback_list(env, outbound, seed_refs):
     env("Staging", fallback="dev1@example.com, dev2@example.com")
     blast([seed_refs.sara.email], on_behalf_of=None)
 
-    assert outbound.one("/blasts").params.get_list("emails") == ["dev1@example.com", "dev2@example.com"]
+    assert outbound.one_email().recipients == ["dev1@example.com", "dev2@example.com"]
 
 
 def test_staging_with_nowhere_to_redirect_sends_nothing(env, outbound, seed_refs):
@@ -80,14 +79,14 @@ def test_staging_with_nowhere_to_redirect_sends_nothing(env, outbound, seed_refs
     with pytest.raises(ServiceUnavailable):
         blast([seed_refs.sara.email], on_behalf_of=None)
 
-    assert outbound.to("/blasts") == []
+    assert outbound.emails == []
 
 
 def test_a_long_recipient_list_is_summarised(env, outbound, seed_refs):
     env("Staging")
     blast([f"member{i}@example.com" for i in range(60)], on_behalf_of=seed_refs.ahmed.id)
 
-    sent = outbound.one("/blasts").text
+    sent = outbound.one_email().html
     assert "member49@example.com" in sent
     assert "member50@example.com" not in sent
     assert "and 10 more" in sent
@@ -101,23 +100,31 @@ def test_a_certificate_is_readdressed_on_staging(env, outbound, seed_refs):
             event=SimpleEvent(name="event", date="1 July 2026", official=False),
             member=SimpleMember(name=sara.name, email=sara.email, gender=MembersGender.FEMALE),
             language=CertificateLanguage.ARABIC,
+            from_address=EmailLogsFromAddress.GDG_QASSIM,
         ),
         on_behalf_of=seed_refs.ahmed.id,
     )
 
-    member = outbound.one("/emails/certificate").json["member"]
-    assert member["email"] == seed_refs.ahmed.email
-    assert member["name"] == sara.name  # still Sara's certificate
+    sent = outbound.one_email()
+    assert sent.to == [seed_refs.ahmed.email]
+    assert sara.name in sent.html  # still Sara's certificate
+    assert len(sent.attachments) == 1
+    assert sent.attachments[0][1] == "image/png"
 
 
 def test_a_single_recipient_email_goes_once_to_each_fallback_address(env, outbound, seed_refs):
     env("Staging", fallback="dev1@example.com,dev2@example.com")
     asyncio.run(
         call_direct_email_api(
-            seed_refs.sara.email, "subject", "<p>hi</p>", [], EmailProvider.GOOGLE, None, on_behalf_of=None
+            seed_refs.sara.email,
+            "subject",
+            "<p>hi</p>",
+            [],
+            EmailProvider.GOOGLE,
+            EmailLogsFromAddress.GDG_QASSIM,
+            on_behalf_of=None,
         )
     )
 
-    sent = outbound.to("/emails/direct")
-    assert [request.json["recipient_email"] for request in sent] == ["dev1@example.com", "dev2@example.com"]
-    assert all(seed_refs.sara.email in request.json["html_content"] for request in sent)
+    assert [email.to for email in outbound.emails] == [["dev1@example.com"], ["dev2@example.com"]]
+    assert all(seed_refs.sara.email in email.html for email in outbound.emails)
