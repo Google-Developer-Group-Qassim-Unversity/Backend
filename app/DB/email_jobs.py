@@ -8,7 +8,6 @@ same transaction as the email log rows.
 import logging
 from datetime import datetime
 
-from sqlalchemy import desc, select
 from sqlalchemy.orm import Session
 
 from app.DB.schema import EmailJobs, EmailJobsStatus, EmailJobsType
@@ -107,25 +106,5 @@ def finish(session: Session, job_id: int, error: str | None = None) -> None:
     )
 
 
-def get_jobs(
-    session: Session, limit: int = 50, status: EmailJobsStatus | None = None, offset: int = 0
-) -> list[EmailJobs]:
-    stmt = select(EmailJobs).order_by(desc(EmailJobs.created_at), desc(EmailJobs.id))
-    if status is not None:
-        stmt = stmt.where(EmailJobs.status == status)
-    stmt = stmt.offset(offset).limit(limit)
-    return list(session.scalars(stmt).all())
-
-
 def get_job(session: Session, job_id: int) -> EmailJobs | None:
     return session.get(EmailJobs, job_id)
-
-
-def get_unfinished(session: Session) -> list[EmailJobs]:
-    """Jobs still marked queued or running.
-
-    A worker restart leaves these stranded - nothing resumes a BackgroundTask -
-    so they are worth surfacing rather than letting them sit as "running" forever.
-    """
-    stmt = select(EmailJobs).where(EmailJobs.status.in_([EmailJobsStatus.QUEUED, EmailJobsStatus.RUNNING]))
-    return list(session.scalars(stmt).all())

@@ -22,7 +22,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.factories import make_create_event_payload, make_event
-from tests.outbound import CERTIFICATE_FILE_BYTES, CERTIFICATE_FILE_URL
 from tests.utils import assert_2xx
 
 # The metadata on FAKE_CLERK_CREDENTIALS - what Clerk hands us on first sign-in.
@@ -173,30 +172,21 @@ def test_member_signs_up_attends_and_ends_up_on_the_leaderboard(api, seed_refs, 
     assert result["emails"] == [CLERK_EMAIL]
     assert result["job_id"] is not None
 
-    blast = outbound.one("/blasts")
-    assert blast.method == "POST"
-    assert blast.params.get_list("emails") == [CLERK_EMAIL]
-    assert blast.params["subject"] == "You're in"
-    assert blast.params["provider"] == "google"
-    assert blast.params["from_address"] == "gdg.qu1@gmail.com"
-    assert blast.text == html
-    assert blast.headers["content-type"].startswith("text/html")
+    blast = outbound.one_email()
+    assert blast.recipients == [CLERK_EMAIL]
+    assert blast.subject == "You're in"
+    assert blast.provider == "google"
+    assert blast.from_address == "gdg.qu1@gmail.com"
+    assert blast.html == html
 
     # Sending again must not re-invite anyone: the first send marked the
     # submission invited, and `get_accepted_not_invited_by_event` is the only
     # thing standing between a member and a duplicate acceptance email.
-    #
-    # It must also not call out at all. An empty recipient list reaches
-    # send-certificates as a request with no `emails` key (httpx omits it), and
-    # the required param there turns that into a 422 the admin sees as a 502 -
-    # so "nobody left to invite" has to short-circuit before the gateway call,
-    # not through it. tests/outbound.py answers an empty `emails` with the same
-    # 422 the real service does, so removing that guard fails this test.
     repeat = send_acceptance_blast(api, event["id"], subject="You're in", html=html)
     assert repeat["recipient_count"] == 0
     assert repeat["emails"] == []
     assert repeat["job_id"] is None
-    assert len(outbound.to("/blasts")) == 1
+    assert len(outbound.emails) == 1
 
     # 6. An admin marks them attended.
     assert mark_attended(api, event["id"], member["id"]) == {"success": 1, "failed": 0}
@@ -210,33 +200,28 @@ def test_member_signs_up_attends_and_ends_up_on_the_leaderboard(api, seed_refs, 
     assert history[0]["points"] == ATTENDANCE_POINTS
 
     # 8. An admin sends certificates for the event. The send runs in a background
-    #    task, which TestClient drains before returning, so the outbound call is
+    #    task, which TestClient drains before returning, so the sent email is
     #    already recorded here.
     response = api.post(f"/emails/{event['id']}")
     assert_2xx(response)
     assert response.json()["recipient_count"] == 1
 
-    certificate = outbound.one("/emails/certificate")
-    assert certificate.json == {
-        "event": {"name": event["name"], "date": certificate.json["event"]["date"], "official": False},
-        "member": {"name": CLERK_NAME, "email": CLERK_EMAIL, "gender": "Male"},
-        "language": "ar",
-        "provider": "google",
-        "from_address": "gdg.qu1@gmail.com",
-    }
+    assert len(outbound.emails) == 2
+    certificate = outbound.emails[1]
+    assert certificate.to == [CLERK_EMAIL]
+    assert certificate.provider == "google"
+    assert certificate.from_address == "gdg.qu1@gmail.com"
+    assert event["name"] in certificate.subject
+    assert len(certificate.attachments) == 1
+    assert certificate.attachments[0][1] == "image/png"
+    assert certificate.attachments[0][2].startswith(b"\x89PNG\r\n\x1a\n")
 
-    # 9. The member downloads it themselves. The backend asks the certificate API
-    #    to generate one, then streams back whatever file it points at.
+    # 9. The member downloads it themselves. The backend renders the PDF
+    #    in-process and streams it back.
     response = api.post(f"/emails/download-certificate/{event['id']}", params={"lang": "ar", "format": "pdf"})
     assert_2xx(response)
-    assert response.content == CERTIFICATE_FILE_BYTES
+    assert response.content.startswith(b"%PDF-")
     assert response.headers["content-disposition"].startswith("attachment;")
-
-    generation = outbound.one("/generations/certificate")
-    assert generation.json["format"] == "pdf"
-    assert generation.json["language"] == "ar"
-    assert generation.json["member"]["email"] == CLERK_EMAIL
-    assert CERTIFICATE_FILE_URL in [str(call.url) for call in outbound.calls]
 
 
 def test_bonus_points_from_an_admin_land_on_the_public_total(api, seed_refs, outbound):

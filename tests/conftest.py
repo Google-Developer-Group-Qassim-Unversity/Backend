@@ -53,7 +53,6 @@ required_env_vars = {
     "TEMPLATE_FORM_FILE_ID": "test_template_form_id",
     "GOOGLE_FORMS_TOPIC_NAME": "projects/test-project/topics/test-topic",
     "JWT_SECRET": "test_jwt_secret_for_testing_only",
-    "CERTIFICATE_API_URL": "http://localhost:8000",
     "MEMBER_APP_URL": "http://localhost:3000",
     "MEMBER_APP_REVALIDATE_SECRET": "test_revalidate_secret",
 }
@@ -514,10 +513,13 @@ def outbound(monkeypatch) -> Generator:
     import httpx
 
     import app.clients as clients
+    from app.services import email_delivery
     from tests.outbound import OutboundRecorder
 
     recorder = OutboundRecorder()
     transport = httpx.MockTransport(recorder.handle)
+
+    monkeypatch.setattr(email_delivery, "_dispatch", recorder.record_email)
 
     # 1. the shared async client, used by the `await call_*_api` gateway functions.
     previous_async_client = clients._http_client

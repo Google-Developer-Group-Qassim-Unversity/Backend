@@ -1,27 +1,23 @@
-"""Outbound calls to the certificate and blast APIs.
+"""In-process entry points for sending emails and generating certificates.
 
-Every function here maps transport failures onto the exception types in
-app/exceptions.py, so routers never see an httpx error.
-
-Every function that sends an email takes ``on_behalf_of``: the member whose
-click caused the send, or None when nobody clicked. Outside production it
-decides who gets the redirected copy (app/services/email_redirect.py). It is
-required, so a new caller has to say which it is.
+Keeps the original gateway function names and signatures so callers stay
+unchanged after merging ``send-certificates`` into the Backend. Every send
+still goes through ``redirect_for`` before leaving the process so staging and
+local development never email real members, and async callers offload blocking
+rendering/SMTP/SES work onto a worker thread.
 """
 
-import json
 import logging
+import tempfile
 
-import httpx
+from fastapi import HTTPException
+from fastapi.concurrency import run_in_threadpool
 
-from app.clients import get_http_client
-from app.config import config
 from app.DB.schema import EmailLogsFromAddress, EmailProvider
-from app.exceptions import BadGateway, GatewayTimeout, ServiceUnavailable
-from app.services.email_redirect import redirect_for
+from app.exceptions import BadGateway
 from app.routers.email_models import (
-    BlastAttachment,
     BlaseResponse,
+    BlastAttachment,
     CertificateGenerationRequest,
     CertificateLanguage,
     CertificateRequest,
@@ -29,8 +25,48 @@ from app.routers.email_models import (
     SimpleEvent,
     SimpleMember,
 )
+from app.services.certificate import generate_certificate, resolve_template, upload_certificate
+from app.services.email_delivery import (
+    fetch_attachments,
+    send_blast_email,
+    send_certificate_email,
+    send_custom_html_email,
+)
+from app.services.email_redirect import redirect_for
 
 logger = logging.getLogger(__name__)
+
+
+def _send_blast_sync(
+    emails: list[str],
+    subject: str,
+    html_content: str,
+    provider: EmailProvider,
+    from_address: EmailLogsFromAddress | None,
+    preview_text: str | None,
+    attachments: list[BlastAttachment],
+) -> BlaseResponse:
+    if not emails:
+        raise BadGateway(detail="Blast email requires at least one recipient")
+    if not html_content.strip():
+        raise BadGateway(detail="HTML content cannot be empty")
+    try:
+        attachments_data = fetch_attachments(attachments)
+        send_blast_email(
+            provider=provider,
+            from_address=from_address,
+            recipients=emails,
+            html_content=html_content,
+            subject=subject,
+            preview_text=preview_text,
+            attachments=attachments_data,
+        )
+        return BlaseResponse(status="sent", recipients=len(emails))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Blast email failed: %s", exc)
+        raise BadGateway(detail=f"Email delivery failed: {exc}") from exc
 
 
 async def call_acceptance_api(
@@ -38,24 +74,9 @@ async def call_acceptance_api(
 ) -> BlaseResponse:
     if redirect := redirect_for(emails, on_behalf_of):
         emails, html_content = redirect.to, redirect.wrap(html_content)
-    client = get_http_client()
-    try:
-        response = await client.post(
-            f"{config.CERTIFICATE_API_URL}/blasts",
-            params={"emails": emails, "subject": subject, "provider": "google", "from_address": from_address.value},
-            content=html_content,
-            headers={"Content-Type": "text/html; charset=utf-8"},
-            timeout=60.0,
-        )
-        response.raise_for_status()
-        response_data = BlaseResponse.model_validate(response.json())
-        return response_data
-    except httpx.TimeoutException:
-        raise GatewayTimeout(detail="Acceptance API request timed out")
-    except httpx.HTTPStatusError as e:
-        raise BadGateway(detail=f"Acceptance API returned error: {e.response.status_code}")
-    except httpx.RequestError:
-        raise ServiceUnavailable(detail="Failed to connect to acceptance API")
+    return await run_in_threadpool(
+        _send_blast_sync, emails, subject, html_content, EmailProvider.GOOGLE, from_address, None, []
+    )
 
 
 async def call_blast_api(
@@ -71,96 +92,133 @@ async def call_blast_api(
 ) -> BlaseResponse:
     if redirect := redirect_for(emails, on_behalf_of):
         emails, html_content = redirect.to, redirect.wrap(html_content)
-    # httpx serializes a None param value as an empty string rather than omitting the key,
-    # which send-certificates' `EmailLogsFromAddress | None` Query rejects as invalid (422) --
-    # so from_address/preview_text are only included when actually set.
-    params: dict[str, str | list[str]] = {
-        "emails": emails,
-        "subject": subject,
-        "provider": provider.value,
-        "attachments": json.dumps([a.model_dump(mode="json") for a in attachments]),
-    }
-    if from_address is not None:
-        params["from_address"] = from_address.value
-    if preview_text is not None:
-        params["preview_text"] = preview_text
-
-    # Gmail SMTP sends a blast as a single BCC message but still issues one RCPT TO per
-    # recipient over the same connection (~0.2s each observed in prod), so large batches
-    # take proportionally longer than a flat timeout can account for.
-    timeout = max(60.0, len(emails) * 0.5 + 60.0)
-    client = get_http_client()
-    try:
-        response = await client.post(
-            f"{config.CERTIFICATE_API_URL}/blasts",
-            params=params,
-            content=html_content,
-            headers={"Content-Type": "text/html; charset=utf-8"},
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        response_data = BlaseResponse.model_validate(response.json())
-        return response_data
-    except httpx.TimeoutException:
-        raise GatewayTimeout(detail="Blast API request timed out")
-    except httpx.HTTPStatusError as e:
-        raise BadGateway(detail=f"Blast API returned error: {e.response.status_code}")
-    except httpx.RequestError:
-        raise ServiceUnavailable(detail="Failed to connect to blast API")
+    return await run_in_threadpool(
+        _send_blast_sync, emails, subject, html_content, provider, from_address, preview_text, attachments
+    )
 
 
 def call_certificate_api(cert_request: CertificateRequest, *, on_behalf_of: int | None) -> dict:
-    # The certificate email's body is built by send-certificates, so a
-    # redirected one carries no banner: it is the same certificate, addressed
-    # to the redirect instead of the member.
+    # A redirected certificate email carries no banner: it is the same
+    # certificate, addressed to the redirect instead of the member.
     requests = [cert_request]
-    if redirect := redirect_for([cert_request.member.email], on_behalf_of):
+    if redirect := redirect_for([str(cert_request.member.email)], on_behalf_of):
         requests = [
             cert_request.model_copy(update={"member": cert_request.member.model_copy(update={"email": to})})
             for to in redirect.to
         ]
-    with httpx.Client(timeout=120.0) as client:
-        try:
-            result = {}
-            for request in requests:
-                response = client.post(
-                    f"{config.CERTIFICATE_API_URL}/emails/certificate",
-                    json=request.model_dump(mode="json"),
-                    headers={"Content-Type": "application/json"},
+    try:
+        template = resolve_template(cert_request.language, cert_request.event.official)
+        if not template.exists():
+            raise FileNotFoundError(f"Template not found: {template}")
+
+        result: dict = {}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            png_path = generate_certificate(
+                svg_certificate_file_path=str(template),
+                name=cert_request.member.name,
+                event_name=cert_request.event.name,
+                date=cert_request.event.date,
+                gender=cert_request.member.gender,
+                lang=cert_request.language,
+                output_dir=tmp_dir,
+            )
+            for req in requests:
+                send_certificate_email(
+                    provider=req.provider,
+                    from_address=req.from_address,
+                    recipient=str(req.member.email),
+                    name=req.member.name,
+                    event_name=req.event.name,
+                    png_path=png_path,
                 )
-                response.raise_for_status()
-                result = response.json()
-            return result
-        except httpx.TimeoutException:
-            raise GatewayTimeout(detail="Certificate API request timed out")
-        except httpx.HTTPStatusError as e:
-            raise BadGateway(detail=f"Certificate API returned error: {e.response.status_code}")
-        except httpx.RequestError:
-            raise ServiceUnavailable(detail="Failed to connect to certificate API")
+                result = {"status": "sent", "email": str(req.member.email)}
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Certificate email failed: %s", exc)
+        raise BadGateway(detail=f"Certificate email delivery failed: {exc}") from exc
 
 
 def call_certificate_download(cert_request: CertificateGenerationRequest) -> str | dict:
-    """Ask the certificate API to generate one, returning wherever it says the file lives.
+    """Generate a certificate and upload it to R2, returning ``{"url": ...}``."""
+    try:
+        template = resolve_template(cert_request.language, cert_request.event.official)
+        if not template.exists():
+            raise FileNotFoundError(f"Template not found: {template}")
 
-    That's a bare URL for some formats and a `{"url": ...}` / `{"key": ...}`
-    object for others - the caller resolves that shape, this only owns the
-    request/error-mapping.
-    """
-    with httpx.Client(timeout=120.0) as client:
-        try:
-            response = client.post(
-                f"{config.CERTIFICATE_API_URL}/generations/certificate",
-                json=cert_request.model_dump(mode="json"),
-                headers={"Content-Type": "application/json"},
+        fmt = cert_request.format.value
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_path = generate_certificate(
+                svg_certificate_file_path=str(template),
+                name=cert_request.member.name,
+                event_name=cert_request.event.name,
+                date=cert_request.event.date,
+                gender=cert_request.member.gender,
+                lang=cert_request.language,
+                output_dir=tmp_dir,
+                fmt=fmt,
             )
-            response.raise_for_status()
-            return response.json()
-        except httpx.TimeoutException:
-            raise GatewayTimeout(detail="Certificate generation API request timed out")
-        except httpx.HTTPStatusError as e:
-            raise BadGateway(detail=f"Certificate generation API returned error: {e.response.status_code}")
-        except httpx.RequestError:
-            raise ServiceUnavailable(detail="Failed to connect to certificate generation API")
+            url = upload_certificate(output_path, fmt)
+        return {"url": url}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Certificate generation failed: %s", exc)
+        raise BadGateway(detail=f"Certificate generation failed: {exc}") from exc
+
+
+def _send_custom_email_sync(
+    recipients: list[str],
+    subject: str,
+    html_content: str,
+    attachments: list[CustomEmailAttachment],
+    event: SimpleEvent,
+    member: SimpleMember,
+    language: CertificateLanguage,
+    provider: EmailProvider,
+    from_address: EmailLogsFromAddress | None,
+) -> dict:
+    try:
+        template = resolve_template(language, event.official)
+        if not template.exists():
+            raise FileNotFoundError(f"Template not found: {template}")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            png_path = generate_certificate(
+                svg_certificate_file_path=str(template),
+                name=member.name,
+                event_name=event.name,
+                date=event.date,
+                gender=member.gender,
+                lang=language,
+                output_dir=tmp_dir,
+            )
+            with open(png_path, "rb") as f:
+                certificate_content = f.read()
+
+            attachments_data: list[tuple[bytes, str, str]] = [
+                (certificate_content, f"{event.name} شهادة حضور.png", "image/png")
+            ]
+            attachments_data.extend(fetch_attachments(attachments))
+
+            result: dict = {}
+            for to in recipients:
+                send_custom_html_email(
+                    provider=provider,
+                    from_address=from_address,
+                    recipient=to,
+                    subject=subject,
+                    html_content=html_content,
+                    attachments=attachments_data,
+                )
+                result = {"status": "sent", "email": to}
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Custom email failed: %s", exc)
+        raise BadGateway(detail=f"Custom email delivery failed: {exc}") from exc
 
 
 async def call_custom_email_api(
@@ -179,35 +237,47 @@ async def call_custom_email_api(
     recipients = [recipient_email]
     if redirect := redirect_for(recipients, on_behalf_of):
         recipients, html_content = redirect.to, redirect.wrap(html_content)
-    client = get_http_client()
+    return await run_in_threadpool(
+        _send_custom_email_sync,
+        recipients,
+        subject,
+        html_content,
+        attachments,
+        event,
+        member,
+        language,
+        provider,
+        from_address,
+    )
+
+
+def _send_direct_email_sync(
+    recipients: list[str],
+    subject: str,
+    html_content: str,
+    attachments: list[CustomEmailAttachment],
+    provider: EmailProvider,
+    from_address: EmailLogsFromAddress | None,
+) -> dict:
     try:
-        result = {}
+        attachments_data = fetch_attachments(attachments)
+        result: dict = {}
         for to in recipients:
-            response = await client.post(
-                f"{config.CERTIFICATE_API_URL}/emails/custom",
-                json={
-                    "recipient_email": to,
-                    "subject": subject,
-                    "html_content": html_content,
-                    "event": event.model_dump(mode="json"),
-                    "member": member.model_copy(update={"email": to}).model_dump(mode="json"),
-                    "language": language.value,
-                    "attachments": [a.model_dump(mode="json") for a in attachments],
-                    "provider": provider.value,
-                    "from_address": from_address.value if from_address else None,
-                },
-                headers={"Content-Type": "application/json"},
-                timeout=120.0,
+            send_custom_html_email(
+                provider=provider,
+                from_address=from_address,
+                recipient=to,
+                subject=subject,
+                html_content=html_content,
+                attachments=attachments_data,
             )
-            response.raise_for_status()
-            result = response.json()
+            result = {"status": "sent", "email": to}
         return result
-    except httpx.TimeoutException:
-        raise GatewayTimeout(detail="Custom email API request timed out")
-    except httpx.HTTPStatusError as e:
-        raise BadGateway(detail=f"Custom email API returned error: {e.response.status_code}")
-    except httpx.RequestError:
-        raise ServiceUnavailable(detail="Failed to connect to custom email API")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Direct email failed: %s", exc)
+        raise BadGateway(detail=f"Direct email delivery failed: {exc}") from exc
 
 
 async def call_direct_email_api(
@@ -223,29 +293,6 @@ async def call_direct_email_api(
     recipients = [recipient_email]
     if redirect := redirect_for(recipients, on_behalf_of):
         recipients, html_content = redirect.to, redirect.wrap(html_content)
-    client = get_http_client()
-    try:
-        result = {}
-        for to in recipients:
-            response = await client.post(
-                f"{config.CERTIFICATE_API_URL}/emails/direct",
-                json={
-                    "recipient_email": to,
-                    "subject": subject,
-                    "html_content": html_content,
-                    "attachments": [a.model_dump(mode="json") for a in attachments],
-                    "provider": provider.value,
-                    "from_address": from_address.value if from_address else None,
-                },
-                headers={"Content-Type": "application/json"},
-                timeout=60.0,
-            )
-            response.raise_for_status()
-            result = response.json()
-        return result
-    except httpx.TimeoutException:
-        raise GatewayTimeout(detail="Direct email API request timed out")
-    except httpx.HTTPStatusError as e:
-        raise BadGateway(detail=f"Direct email API returned error: {e.response.status_code}")
-    except httpx.RequestError:
-        raise ServiceUnavailable(detail="Failed to connect to direct email API")
+    return await run_in_threadpool(
+        _send_direct_email_sync, recipients, subject, html_content, attachments, provider, from_address
+    )
