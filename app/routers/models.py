@@ -593,6 +593,7 @@ class Action_model(BaseClassModel):
     points: int
     order: int = 0
     is_hidden: bool = False
+    is_attendable: bool = False
 
 
 class ActionWithUsage_model(BaseClassModel):
@@ -604,6 +605,7 @@ class ActionWithUsage_model(BaseClassModel):
     usage_count: int = 0
     order: int = 0
     is_hidden: bool = False
+    is_attendable: bool = False
 
 
 class CreateAction_model(BaseClassModel):
@@ -611,6 +613,7 @@ class CreateAction_model(BaseClassModel):
     ar_action_name: str
     action_type: Literal["composite", "department", "member", "bonus"]
     points: int
+    is_attendable: bool = False
 
 
 class UpdateAction_model(BaseClassModel):
@@ -619,6 +622,7 @@ class UpdateAction_model(BaseClassModel):
     action_type: Literal["composite", "department", "member", "bonus"] | None = None
     points: int | None = None
     is_hidden: bool | None = None
+    is_attendable: bool | None = None
 
 
 class ReorderActions_model(BaseClassModel):

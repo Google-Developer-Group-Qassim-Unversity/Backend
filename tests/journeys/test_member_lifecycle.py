@@ -21,7 +21,6 @@ is about what happens to the data once they do.
 import pytest
 from fastapi.testclient import TestClient
 
-from app.DB.schema import Actions, ActionsActionType
 from tests.factories import make_create_event_payload, make_event
 from tests.outbound import CERTIFICATE_FILE_BYTES, CERTIFICATE_FILE_URL
 from tests.utils import assert_2xx
@@ -31,21 +30,6 @@ CLERK_UNI_ID = "123456789"
 CLERK_EMAIL = "test@example.com"
 CLERK_NAME = "Test Member"
 
-# `log_queries.get_attendable_logs` decides whether an event can be attended by
-# testing the log's action against a hardcoded list of production row IDs:
-#
-#     ATTENDABLE_ACTION_IDS = [76, 77, 78, 79, 87, 89, 108]
-#
-# so an event built on the seeded actions (IDs 1 and 2) is unattendable and the
-# endpoint 500s with "Event has no attendable logs". tests/routers/test_attendance.py
-# works around it by swapping the function out for the whole module, which means
-# the real lookup never runs in the suite at all.
-#
-# A journey test can't do that - the point is to exercise the path members
-# actually take - so it seeds an action at one of the IDs production considers
-# attendable instead. The production code runs unpatched; the fixture is the
-# thing that bends. When those IDs become configurable this constant goes away.
-ATTENDABLE_ACTION_ID = 76
 ATTENDANCE_POINTS = 5
 
 
@@ -53,21 +37,6 @@ ATTENDANCE_POINTS = 5
 def api(admin_client, super_admin_client) -> TestClient:
     """One client with the admin, super-admin and member guards all satisfied."""
     return admin_client
-
-
-@pytest.fixture
-def attendable_action(db_session) -> Actions:
-    """A member action at an ID `get_attendable_logs` will accept."""
-    action = Actions(
-        id=ATTENDABLE_ACTION_ID,
-        action_name="attendable on-site course attendance",
-        points=ATTENDANCE_POINTS,
-        action_type=ActionsActionType.MEMBER,
-        ar_action_name="حضور دورة حضورية",
-    )
-    db_session.add(action)
-    db_session.commit()
-    return action
 
 
 # ---------- steps, in the order a member meets them ----------
@@ -83,15 +52,11 @@ def sign_up(api: TestClient) -> dict:
 def create_event(api: TestClient, seed_refs, **overrides) -> dict:
     """A published, attendable event.
 
-    Two details the factory defaults get wrong for a journey:
-
-    - `status` defaults to "draft", and the leaderboard SQL excludes draft
-      events (`e.status <> 'draft'`), so points earned at one are invisible.
-    - `member_action_id` has to be an ID `get_attendable_logs` accepts.
+    `status` defaults to "draft", and the leaderboard SQL excludes draft
+    events (`e.status <> 'draft'`), so points earned at one are invisible.
     """
     overrides.setdefault("event", make_event(status="published"))
     overrides.setdefault("form_type", "registration")
-    overrides.setdefault("member_action_id", ATTENDABLE_ACTION_ID)
     response = api.post("/events/", json=make_create_event_payload(seed_refs, **overrides))
     assert_2xx(response)
     return response.json()
@@ -163,7 +128,7 @@ def give_bonus(api: TestClient, event_id: int, member_id: int, points: int) -> N
 # ---------- the journey ----------
 
 
-def test_member_signs_up_attends_and_ends_up_on_the_leaderboard(api, seed_refs, attendable_action, outbound, frozen):
+def test_member_signs_up_attends_and_ends_up_on_the_leaderboard(api, seed_refs, outbound, frozen):
     """Sign up -> register -> accepted -> attended -> points -> certificate -> download."""
     from datetime import datetime
 
@@ -274,7 +239,7 @@ def test_member_signs_up_attends_and_ends_up_on_the_leaderboard(api, seed_refs, 
     assert CERTIFICATE_FILE_URL in [str(call.url) for call in outbound.calls]
 
 
-def test_bonus_points_from_an_admin_land_on_the_public_total(api, seed_refs, attendable_action, outbound):
+def test_bonus_points_from_an_admin_land_on_the_public_total(api, seed_refs, outbound):
     """Attendance points and a manual bonus have to add up, not overwrite."""
     member = sign_up(api)["member"]
     event = create_event(api, seed_refs)
@@ -289,7 +254,7 @@ def test_bonus_points_from_an_admin_land_on_the_public_total(api, seed_refs, att
     assert sum(row["points"] for row in point_history(api, member["id"])) == earned + 7
 
 
-def test_a_discount_is_subtracted_rather_than_added(api, seed_refs, attendable_action, outbound):
+def test_a_discount_is_subtracted_rather_than_added(api, seed_refs, outbound):
     """`give_member_custom_points` infers bonus vs discount from the sign, and the
     points query has separate SQL branches for the two - so a negative value that
     silently added would pass every per-router test."""
@@ -328,7 +293,7 @@ def create_shadow_member(api: TestClient, **overrides) -> dict:
     return response.json()["member"]
 
 
-def test_points_awarded_before_signup_survive_the_first_sign_in_by_uni_id(api, seed_refs, attendable_action, outbound):
+def test_points_awarded_before_signup_survive_the_first_sign_in_by_uni_id(api, seed_refs, outbound):
     shadow = create_shadow_member(api)
     event = create_event(api, seed_refs)
     give_bonus(api, event["id"], shadow["id"], points=12)
@@ -341,7 +306,7 @@ def test_points_awarded_before_signup_survive_the_first_sign_in_by_uni_id(api, s
     assert total_points(api, shadow["id"]) == 12
 
 
-def test_points_awarded_before_signup_survive_when_only_the_email_matches(api, seed_refs, attendable_action, outbound):
+def test_points_awarded_before_signup_survive_when_only_the_email_matches(api, seed_refs, outbound):
     """No uni_id on the shadow row - the email is the only thing linking them."""
     shadow = create_shadow_member(api, uni_id=None)
     event = create_event(api, seed_refs)

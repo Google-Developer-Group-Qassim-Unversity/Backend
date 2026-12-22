@@ -230,6 +230,7 @@ def seed_core_data(engine):
                     points=5,
                     action_type=ActionsActionType.MEMBER,
                     ar_action_name="حضور دورة حضورية",
+                    is_attendable=1,
                 ),
                 Departments(name="Business", type=DepartmentsType.PRACTICAL, ar_name="ريادة الأعمال"),
                 Departments(name="Design", type=DepartmentsType.ADMINISTRATIVE, ar_name="التصميم"),

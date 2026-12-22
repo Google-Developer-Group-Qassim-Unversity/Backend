@@ -10,10 +10,10 @@ import pytest
 from fastapi_clerk_auth import HTTPAuthorizationCredentials
 
 from app.config import config
-from app.DB import actions as action_queries
 from app.DB.club_structure import get_role_by_key
 from app.DB.schema import (
     ClubMemberships,
+    CompositeActions,
     Departments,
     DepartmentsType,
     Members,
@@ -115,14 +115,17 @@ def pipeline(db_session, client, monkeypatch, outbound, seed_refs, r2_env, fake_
 
     Design's poster goes to R2, which is moto's in-memory S3 here (``tests/r2_support.py``).
 
-    The points tiers are production action ids, so the suite's one tier is the
-    seeded department and member action; ``helper.tier`` is it as request details.
+    Seeds one composite points tier pairing the suite's department and member
+    actions; ``helper.tier`` is it as request details.
     """
     helper = Pipeline(db_session, client, monkeypatch)
     helper.outbound = outbound
-    monkeypatch.setattr(
-        action_queries, "COMPOSITE_ACTION_IDS", [(seed_refs.dept_action.id, seed_refs.member_action.id)]
+    db_session.add(
+        CompositeActions(
+            department_action_id=seed_refs.dept_action.id, member_action_id=seed_refs.member_action.id, order=0
+        )
     )
+    db_session.flush()
     helper.tier = {"department_action_id": seed_refs.dept_action.id, "member_action_id": seed_refs.member_action.id}
     yield helper
     app.dependency_overrides.pop(config.CLERK_GUARD, None)

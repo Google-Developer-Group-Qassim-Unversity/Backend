@@ -6,10 +6,8 @@ are Riyadh wall clock, so an event "at 13:00" starts at 10:00 UTC.
 
 from datetime import datetime, timedelta
 
-import pytest
 from sqlalchemy import select
 
-from app.DB import logs as log_queries
 from app.DB import members as member_queries
 from app.DB.schema import (
     Departments,
@@ -46,18 +44,6 @@ def app_user(session, **switches):
     if switches:
         set_prefs(session, member, **switches)
     return member
-
-
-@pytest.fixture
-def attendable(monkeypatch):
-    """Any log of the event is its attendance log (production hardcodes action ids; see test_attendance.py)."""
-    from app.DB.schema import Logs
-
-    monkeypatch.setattr(
-        log_queries,
-        "get_attendable_logs",
-        lambda session, event_id: session.scalar(select(Logs).where(Logs.event_id == event_id).order_by(Logs.id)),
-    )
 
 
 # ---------------------------------------------------------------- accepted
@@ -127,7 +113,7 @@ def mark(client, event_id, member_id, day=1):
     assert_2xx(response)
 
 
-def test_staff_attendance_pushes_the_days_points(admin_client, db_session, attendable, push_on, apns_mock, frozen):
+def test_staff_attendance_pushes_the_days_points(admin_client, db_session, push_on, apns_mock, frozen):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0), end=datetime(2026, 7, 19, 18, 0))
     log = attendance_log(db_session, event, points=5)
     member = app_user(db_session)
@@ -148,7 +134,7 @@ def test_staff_attendance_pushes_the_days_points(admin_client, db_session, atten
     assert {r.status for r in found} == {PushStatus.SENT}
 
 
-def test_points_include_the_logs_bonus(db_session, attendable, push_on):
+def test_points_include_the_logs_bonus(db_session, push_on):
     from app.DB.schema import Modifications, ModificationsType
 
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
@@ -159,7 +145,7 @@ def test_points_include_the_logs_bonus(db_session, attendable, push_on):
     assert triggers.log_points(db_session, log.id) == 7
 
 
-def test_no_points_push_without_the_app_or_with_the_switch_off(admin_client, db_session, attendable, push_on):
+def test_no_points_push_without_the_app_or_with_the_switch_off(admin_client, db_session, push_on):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
     attendance_log(db_session, event)
     no_app, muted = make_member(db_session), app_user(db_session, points=False)
@@ -171,7 +157,7 @@ def test_no_points_push_without_the_app_or_with_the_switch_off(admin_client, db_
     assert rows(db_session, PushKind.POINTS) == []
 
 
-def test_nothing_is_queued_while_push_is_off(admin_client, db_session, attendable):
+def test_nothing_is_queued_while_push_is_off(admin_client, db_session):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
     attendance_log(db_session, event)
     member = app_user(db_session)
@@ -466,7 +452,7 @@ def test_deleting_an_account_removes_phones_switches_and_every_notification(db_s
     assert db_session.scalars(select(PushNotifications).where(PushNotifications.member_id == keep.id)).all()
 
 
-def test_removed_attendance_drops_the_waiting_points_push(admin_client, db_session, attendable, push_on, frozen):
+def test_removed_attendance_drops_the_waiting_points_push(admin_client, db_session, push_on, frozen):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
     attendance_log(db_session, event)
     member = app_user(db_session)
@@ -486,7 +472,7 @@ def test_removed_attendance_drops_the_waiting_points_push(admin_client, db_sessi
 # ---------------------------------------------------------------- a push never blocks its cause
 
 
-def test_a_failing_push_never_blocks_the_attendance(admin_client, db_session, attendable, push_on, monkeypatch):
+def test_a_failing_push_never_blocks_the_attendance(admin_client, db_session, push_on, monkeypatch):
     from app.services.push import outbox
 
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))

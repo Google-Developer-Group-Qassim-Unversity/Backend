@@ -1077,20 +1077,8 @@ def test_a_draft_link_pushes_once_it_is_published_and_other_content_never(
     assert kicks == [1]
 
 
-@pytest.fixture
-def attendable(monkeypatch):
-    """Any log of the event is its attendance log (production hardcodes action ids; see test_attendance.py)."""
-    from app.DB.schema import Logs
-
-    monkeypatch.setattr(
-        log_queries,
-        "get_attendable_logs",
-        lambda session, event_id: session.scalar(select(Logs).where(Logs.event_id == event_id).order_by(Logs.id)),
-    )
-
-
 def test_attendance_recorded_after_the_slides_tells_that_member(
-    admin_client, db_session, attendable, outbound, push_on, frozen, kicks
+    admin_client, db_session, outbound, push_on, frozen, kicks
 ):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
     attendance_log(db_session, event)
@@ -1127,7 +1115,7 @@ def test_attendance_recorded_after_the_slides_tells_that_member(
 
 
 def test_a_draft_published_today_counts_from_today_for_late_attendance(
-    admin_client, db_session, attendable, outbound, push_on, frozen, kicks
+    admin_client, db_session, outbound, push_on, frozen, kicks
 ):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
     attendance_log(db_session, event)
@@ -1150,7 +1138,7 @@ def test_a_draft_published_today_counts_from_today_for_late_attendance(
 
 
 def test_late_attendance_looks_up_the_content_once_per_request(
-    admin_client, db_session, attendable, outbound, push_on, frozen, kicks, monkeypatch
+    admin_client, db_session, outbound, push_on, frozen, kicks, monkeypatch
 ):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0), end=datetime(2026, 7, 19, 18, 0))
     attendance_log(db_session, event)

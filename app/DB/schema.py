@@ -251,8 +251,30 @@ class Actions(Base):
     )
     order: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("'99'"))
     is_hidden: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
+    is_attendable: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
 
     logs: Mapped[list["Logs"]] = relationship("Logs", back_populates="action", passive_deletes=True)
+
+
+class CompositeActions(Base):
+    """Points tiers: paired (department action, member action) rows offered by GET /actions and the events pipeline."""
+
+    __tablename__ = "composite_actions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["department_action_id"], ["actions.id"], name="fk_composite_actions_department_action", ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["member_action_id"], ["actions.id"], name="fk_composite_actions_member_action", ondelete="RESTRICT"
+        ),
+    )
+
+    department_action_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True)
+    member_action_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True)
+    order: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("'0'"))
+
+    department_action: Mapped["Actions"] = relationship("Actions", foreign_keys=[department_action_id])
+    member_action: Mapped["Actions"] = relationship("Actions", foreign_keys=[member_action_id])
 
 
 class Departments(Base):

@@ -28,14 +28,7 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-VIEWS = {
-    "departments_points",
-    "departments_points_history",
-    "forms_submissions",
-    "member_event_history",
-    "members_points",
-    "open_events",
-}
+VIEWS = {"forms_submissions", "open_events"}
 
 
 def include_object(object, name, type_, reflected, compare_to):

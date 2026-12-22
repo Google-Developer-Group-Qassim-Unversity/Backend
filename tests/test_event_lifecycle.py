@@ -20,7 +20,6 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select, text
 
 from app.DB import club_structure as club_queries
-from app.DB import logs as log_queries
 from app.DB.schema import (
     DepartmentsLogs,
     EventHistoryAction,
@@ -394,20 +393,9 @@ def test_post_submission_enforces_effective_registration_open_and_get_my_submiss
 
 @pytest.mark.parametrize("bad_status", ["draft", "cancelled"])
 def test_attendance_rejects_non_published_events(
-    admin_client: TestClient, clerk_client: TestClient, db_session, seed_refs, monkeypatch, bad_status
+    admin_client: TestClient, clerk_client: TestClient, db_session, seed_refs, bad_status
 ):
-    from app.DB.schema import Actions, ActionsActionType
     import jwt
-
-    monkeypatch.setattr(
-        log_queries,
-        "get_attendable_logs",
-        lambda session, event_id: session.scalar(
-            select(Logs)
-            .join(Actions, Actions.id == Logs.action_id)
-            .where(Logs.event_id == event_id, Actions.action_type == ActionsActionType.MEMBER)
-        ),
-    )
 
     event = admin_client.post(
         "/events/",
