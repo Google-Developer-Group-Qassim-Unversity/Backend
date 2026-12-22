@@ -3,7 +3,14 @@ from datetime import datetime
 
 from fastapi.testclient import TestClient
 from tests.factories import make_create_event_payload, make_event
-from tests.utils import assert_2xx, assert_forbidden, assert_not_found, assert_bad_request, semester_id_on
+from tests.utils import (
+    assert_2xx,
+    assert_forbidden,
+    assert_not_found,
+    assert_bad_request,
+    link_google_form,
+    semester_id_on,
+)
 from app.DB.schema import Events, Submissions
 
 
@@ -52,7 +59,7 @@ def test_update_event_status(admin_client: TestClient):
     assert body["cancelled_at"] is None
 
 
-def test_publishing_event_publishes_its_attached_google_form(admin_client: TestClient, monkeypatch):
+def test_publishing_event_publishes_its_attached_google_form(admin_client: TestClient, db_session, monkeypatch):
     """Copying a form does not carry over "accepting responses" - publishing the
     event with open_registration=True must also publish the Google Form, or members hit a dead form."""
     from app.routers import events as events_router
@@ -66,9 +73,7 @@ def test_publishing_event_publishes_its_attached_google_form(admin_client: TestC
 
     event = admin_client.post("/events", json=make_create_event_payload(form_type="google")).json()
     form_id = admin_client.get(f"/events/{event['id']}/form").json()["id"]
-    admin_client.put(
-        f"/forms/{form_id}", json={"event_id": event["id"], "form_type": "google", "google_form_id": "gform-123"}
-    )
+    link_google_form(db_session, form_id, "gform-123")
 
     open_response = admin_client.put(
         f"/events/{event['id']}/status", json={"status": "published", "open_registration": True}
@@ -95,7 +100,7 @@ def test_publishing_event_without_google_form_does_not_call_forms_api(admin_clie
     assert calls == []
 
 
-def test_google_publish_failure_does_not_block_the_status_change(admin_client: TestClient, monkeypatch):
+def test_google_publish_failure_does_not_block_the_status_change(admin_client: TestClient, db_session, monkeypatch):
     """The Forms API call is best-effort: the event's own status is the source of truth,
     so a Google API failure must not stop the admin from opening/closing the event."""
     from app.routers import events as events_router
@@ -107,9 +112,7 @@ def test_google_publish_failure_does_not_block_the_status_change(admin_client: T
 
     event = admin_client.post("/events", json=make_create_event_payload(form_type="google")).json()
     form_id = admin_client.get(f"/events/{event['id']}/form").json()["id"]
-    admin_client.put(
-        f"/forms/{form_id}", json={"event_id": event["id"], "form_type": "google", "google_form_id": "gform-789"}
-    )
+    link_google_form(db_session, form_id, "gform-789")
 
     open_response = admin_client.put(
         f"/events/{event['id']}/status", json={"status": "published", "open_registration": True}
@@ -120,7 +123,7 @@ def test_google_publish_failure_does_not_block_the_status_change(admin_client: T
     assert changed.json()["status"] == "published"
 
 
-def test_transitions_among_non_open_statuses_do_not_touch_the_form(admin_client: TestClient, monkeypatch):
+def test_transitions_among_non_open_statuses_do_not_touch_the_form(admin_client: TestClient, db_session, monkeypatch):
     """Once registration is already closed, cancelling must not call the Forms API again."""
     from app.routers import events as events_router
 
@@ -129,9 +132,7 @@ def test_transitions_among_non_open_statuses_do_not_touch_the_form(admin_client:
 
     event = admin_client.post("/events", json=make_create_event_payload(form_type="google")).json()
     form_id = admin_client.get(f"/events/{event['id']}/form").json()["id"]
-    admin_client.put(
-        f"/forms/{form_id}", json={"event_id": event["id"], "form_type": "google", "google_form_id": "gform-456"}
-    )
+    link_google_form(db_session, form_id, "gform-456")
     admin_client.put(f"/events/{event['id']}/status", json={"status": "published", "open_registration": True})
     admin_client.put(f"/events/{event['id']}/registration", json={"registration_status": "closed"})
     calls.clear()

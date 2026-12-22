@@ -1,7 +1,9 @@
-from sqlalchemy.orm import Session, selectinload
+from datetime import date
+
+from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import delete, select
-from app.DB.schema import Events, FormRegistrationStatus, Forms, FormAccessGrants, FormType
+from app.DB.schema import Events, FormRegistrationStatus, Forms, FormAccessGrants, FormType, PipelineLocks
 from app.routers.models import Form_model
 from app.exceptions import EventNotFound, FormNotFound, FormNotFoundById, DataIntegrityError
 
@@ -36,15 +38,17 @@ def create_form(session: Session, form: Form_model):
 
 
 def update_form(session: Session, form_id: int, form: Form_model):
-    """Update an existing form. Note: event_id is not updatable (forms are 1-1 with events)."""
+    """Update a form's type and registration status from what a client sent.
+
+    The Google ids, link and email in ``form`` are ignored: clients send the
+    whole row back, and one that was not shown those fields would wipe them.
+    Only ``set_google_form`` writes them. event_id is not updatable either
+    (forms are 1-1 with events).
+    """
     existing_form = session.scalar(select(Forms).where(Forms.id == form_id))
     if not existing_form:
         raise FormNotFoundById(form_id)
 
-    existing_form.google_form_id = form.google_form_id
-    existing_form.google_watch_id = form.google_watch_id
-    existing_form.google_responders_url = form.google_responders_url
-    existing_form.admin_google_email = form.admin_google_email
     existing_form.form_type = form.form_type
     if form.form_type == FormType.NONE:
         existing_form.registration_status = FormRegistrationStatus.NOT_OPEN
@@ -55,6 +59,26 @@ def update_form(session: Session, form_id: int, form: Form_model):
 
     session.flush()
     return existing_form
+
+
+def set_google_form(
+    session: Session,
+    form: Forms,
+    *,
+    form_type: FormType,
+    google_form_id: str | None,
+    google_watch_id: str | None,
+    google_responders_url: str | None,
+    admin_google_email: str | None,
+) -> Forms:
+    """Link a form to its Google Form, or unlink it with every field None. For attach and unattach only."""
+    form.form_type = form_type
+    form.google_form_id = google_form_id
+    form.google_watch_id = google_watch_id
+    form.google_responders_url = google_responders_url
+    form.admin_google_email = admin_google_email
+    session.flush()
+    return form
 
 
 def set_form_watch_id(session: Session, form_id: int, google_watch_id: str):
@@ -72,11 +96,32 @@ def set_form_watch_id(session: Session, form_id: int, google_watch_id: str):
     return form
 
 
-def get_forms(session: Session):
-    """Get all forms from the database"""
-    statement = select(Forms).options(selectinload(Forms.event))
-    forms = session.scalars(statement).all()
-    return forms
+WATCH_RENEWAL_CLAIM = "form-watches:"
+
+
+def claim_watch_renewal(session: Session, day: date) -> bool:
+    """Claim ``day``'s renewal of the Google Forms watches; False when it was already claimed.
+
+    The claim is a ``pipeline_locks`` row named after the day, so it holds
+    across workers and restarts. Call it under the sweep's lock, which is what
+    keeps two workers from claiming at once.
+    """
+    name = f"{WATCH_RENEWAL_CLAIM}{day.isoformat()}"
+    # A plain read, then deletes by key: a DELETE ... LIKE could scan, and wait on, a held booking lock.
+    claims = session.scalars(select(PipelineLocks).where(PipelineLocks.name.startswith(WATCH_RENEWAL_CLAIM))).all()
+    if any(claim.name == name for claim in claims):
+        return False
+    for claim in claims:
+        session.delete(claim)
+    session.add(PipelineLocks(name=name))
+    session.flush()
+    return True
+
+
+def get_watched_forms(session: Session):
+    """Every form with a Google Forms watch to keep alive."""
+    statement = select(Forms).where(Forms.google_form_id.is_not(None), Forms.google_watch_id.is_not(None))
+    return session.scalars(statement).all()
 
 
 def get_form_by_id(session: Session, form_id: int):
