@@ -5,7 +5,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, func, or_, asc, desc, case, delete, null, update
 from app.DB import push as push_queries
 from app.DB import wallet_passes as wallet_pass_queries
-from app.DB.schema import EmailLogs, EventRecommendations, MemberProfiles, Members, MembersLogs, Submissions
+from app.DB.schema import (
+    AttendanceFeedback,
+    EmailLogs,
+    EventRecommendations,
+    MemberProfiles,
+    Members,
+    MembersLogs,
+    Submissions,
+)
 from app.exceptions import MemberAlreadyExists, MemberNotFound
 from app.routers.models import Member_model
 from datetime import datetime
@@ -375,6 +383,7 @@ def anonymize_member(session: Session, member: Members) -> None:
             or_(EventRecommendations.member_id == member.id, EventRecommendations.recommended_by == member.id)
         )
     )
+    session.execute(delete(AttendanceFeedback).where(AttendanceFeedback.member_id == member.id))
     session.execute(update(EmailLogs).where(EmailLogs.member_id == member.id).values(member_id=None, data=null()))
     push_queries.delete_member_push_data(session, member.id)
     wallet_pass_queries.delete_member_registrations(session, member.id)

@@ -128,3 +128,20 @@ def test_staff_views_feedback_summary_with_permission(clerk_client: TestClient, 
         assert empty["count"] == 0
         assert empty["average_rating"] is None
         assert empty["items"] == []
+
+
+def test_anonymize_member_deletes_their_attendance_feedback(db_session: Session, seed_refs):
+    from app.DB.attendance_feedback import list_event_feedback, upsert_member_feedback
+    from app.DB.members import anonymize_member
+
+    event, _ = _make_event(db_session, seed_refs)
+    member = _clerk_member(db_session)
+    upsert_member_feedback(db_session, event.id, member.id, 5, "My phone is 0501234567")
+    upsert_member_feedback(db_session, event.id, seed_refs.sara.id, 4, "Keep this")
+    db_session.commit()
+
+    anonymize_member(db_session, member)
+    db_session.commit()
+
+    remaining = list_event_feedback(db_session, event.id)
+    assert [r["member_id"] for r in remaining] == [seed_refs.sara.id]
