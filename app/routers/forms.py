@@ -27,20 +27,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/forms", tags=["Forms"])
 
 
-@router.get("/", status_code=status.HTTP_200_OK, response_model=list[Form_model])
-def get_all_forms(session: DB):
-    forms = form_queries.get_forms(session)
-    local_now = event_lifecycle.riyadh_now()
-    for form in forms:
-        event_lifecycle.attach_form_lifecycle(form, local_now=local_now)
-    return forms
-
-
 @router.get(
     "/{form_id:int}",
     status_code=status.HTTP_200_OK,
     response_model=Form_model,
     responses={404: {"model": NotFoundResponse, "description": "Form not found"}},
+    dependencies=[Depends(Require(Perm.FORMS_MANAGE, form_departments))],
 )
 def get_form_by_id(form_id: int, session: DB):
     form = form_queries.get_form_by_id(session, form_id)
@@ -51,12 +43,7 @@ def get_form_by_id(form_id: int, session: DB):
 
 
 def _form_snapshot(form: Forms) -> dict:
-    return {
-        "form_type": form.form_type.value if form.form_type else None,
-        "google_form_id": form.google_form_id,
-        "google_responders_url": form.google_responders_url,
-        "admin_google_email": form.admin_google_email,
-    }
+    return {"form_type": form.form_type.value if form.form_type else None}
 
 
 @router.put(
@@ -70,6 +57,7 @@ def _form_snapshot(form: Forms) -> dict:
     dependencies=[Depends(Require(Perm.FORMS_MANAGE, form_departments))],
 )
 def update_form(form_id: int, form: Form_model, session: DB, actor: CurrentMember):
+    """Change the registration type. The body's Google fields are accepted and ignored: attach and unattach own them."""
     # A pipeline draft's form is set up once it is published (GDG-56).
     held = session.get(Forms, form_id)
     if held is not None:
@@ -176,17 +164,14 @@ def attach_form(event_id: int, body: AttachFormRequest, session: DB, actor: Curr
     ).execute()
     form_queries.grant_form_access(session, form.id, body.admin_google_email)
 
-    updated_form = form_queries.update_form(
+    updated_form = form_queries.set_google_form(
         session,
-        form.id,
-        Form_model(
-            event_id=form.event_id,
-            form_type=FormType.GOOGLE,
-            google_form_id=google_form_id,
-            google_watch_id=google_watch_id,
-            google_responders_url=google_responders_url,
-            admin_google_email=body.admin_google_email,
-        ),
+        form,
+        form_type=FormType.GOOGLE,
+        google_form_id=google_form_id,
+        google_watch_id=google_watch_id,
+        google_responders_url=google_responders_url,
+        admin_google_email=body.admin_google_email,
     )
     event_history.record(
         session,
@@ -254,24 +239,22 @@ def unattach_form(event_id: int, session: DB, actor: CurrentMember):
 
     form_queries.clear_form_access_grants(session, form.id)
 
-    updated_form = form_queries.update_form(
+    detached_form_id = form.google_form_id
+    updated_form = form_queries.set_google_form(
         session,
-        form.id,
-        Form_model(
-            event_id=form.event_id,
-            form_type=FormType.REGISTRATION,
-            google_form_id=None,
-            google_watch_id=None,
-            google_responders_url=None,
-            admin_google_email=None,
-        ),
+        form,
+        form_type=FormType.REGISTRATION,
+        google_form_id=None,
+        google_watch_id=None,
+        google_responders_url=None,
+        admin_google_email=None,
     )
     event_history.record(
         session,
         event_id,
         EventHistoryAction.FORM_DETACHED,
         actor,
-        {"google_form_id": form.google_form_id, "revoked": list(granted_emails)},
+        {"google_form_id": detached_form_id, "revoked": list(granted_emails)},
     )
     session.commit()
     event_lifecycle.attach_form_lifecycle(updated_form)
@@ -304,12 +287,12 @@ def get_form_schema(form_id: int, session: DB, responses_client: FormResponsesCl
         "Renew every registered Google Forms watch for another seven days, recreating any that "
         "have already expired. Google expires watches seven days after creation or last renewal, "
         "and an expired watch stops sending notifications silently - a form attached more than a "
-        "week before its event simply stops syncing. Intended to run daily; "
-        "scripts/renew_form_watches.py is the same sweep for cron."
+        "week before its event simply stops syncing. The pipeline sweep runs it once a day; "
+        "this runs it now."
     ),
 )
 def renew_watches(session: DB):
-    """Manual trigger for the sweep that scripts/renew_form_watches.py runs on a timer.
+    """Manual trigger for the sweep that runs daily (app/services/pipeline_sweep.py).
 
     Synchronous rather than a BackgroundTask: the caller wants the outcome,
     there are only as many API calls as there are attached forms, and a

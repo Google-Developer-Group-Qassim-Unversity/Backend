@@ -1,6 +1,9 @@
 from http import HTTPStatus
 from httpx import Response
 
+from app.DB.forms import set_google_form
+from app.DB.schema import Forms, FormType
+
 
 def assert_2xx(response: Response):
     assert 200 <= response.status_code <= 299, "\n".join(
@@ -81,3 +84,18 @@ def semester_id_on(session, day: str) -> str:
     semester = get_semester_started_by(session, date.fromisoformat(day))
     assert semester is not None, f"no seeded semester had started by {day}"
     return semester.id
+
+
+def link_google_form(session, form_id: int, google_form_id: str) -> None:
+    """Link a form to a Google Form in the database, as attaching one does."""
+    form = session.get(Forms, form_id)
+    set_google_form(
+        session,
+        form,
+        form_type=FormType.GOOGLE,
+        google_form_id=google_form_id,
+        google_watch_id=None,
+        google_responders_url=None,
+        admin_google_email=None,
+    )
+    session.commit()

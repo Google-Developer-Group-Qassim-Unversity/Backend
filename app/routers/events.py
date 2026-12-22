@@ -235,10 +235,16 @@ def get_event_by_id(event_id: int, session: DB, member: MemberOrGuest, access: C
 
 
 @router.get("/{event_id:int}/form", status_code=status.HTTP_200_OK, response_model=Form_model)
-def get_event_form(event_id: int, session: DB):
+def get_event_form(event_id: int, session: DB, access: CurrentAccess):
+    """The event's registration form. The Google ids and the organizers' emails are blank unless the caller is staff."""
     form = form_queries.get_form_by_event_id(session, event_id)
     event_lifecycle.attach_form_lifecycle(form)
-    return form
+    model = Form_model.model_validate(form)
+    if access.can(Perm.EVENTS_VIEW):
+        return model
+    return model.model_copy(
+        update={"google_form_id": None, "google_watch_id": None, "admin_google_email": None, "granted_emails": []}
+    )
 
 
 @router.get("/open", status_code=status.HTTP_200_OK, response_model=list[Open_Events_model])

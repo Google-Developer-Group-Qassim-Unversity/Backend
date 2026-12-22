@@ -12,6 +12,9 @@ the quieter half of the same problem: an expired watch stops notifying with no
 error anywhere.
 """
 
+from datetime import datetime
+from types import SimpleNamespace
+
 import pytest
 from google.auth.exceptions import RefreshError, TransportError
 
@@ -19,6 +22,7 @@ from app.DB import forms as form_queries
 from app.DB.schema import Events, EventsLocationType, EventsStatus, Forms, FormType
 from app.exceptions import BadGateway, GoogleFormAuthExpired
 from app.services.form_watches import RecordedFormWatches, renew_form_watches
+from app.services.pipeline_sweep import sweep_once
 from tests.utils import assert_2xx, semester_id_on
 
 
@@ -102,9 +106,68 @@ def test_recreated_watch_id_is_committed_not_left_dangling(db_session, watched_f
     renew_form_watches(db_session, watches)
 
     db_session.rollback()
-    ids = {f.google_form_id: f.google_watch_id for f in form_queries.get_forms(db_session) if f.google_form_id}
+    ids = {f.google_form_id: f.google_watch_id for f in form_queries.get_watched_forms(db_session)}
     assert ids["form-1"] == "new-watch-1"
     assert ids["form-2"] == "new-watch-2"
+
+
+@pytest.mark.parametrize("env", ["staging", "development"])
+def test_a_copy_of_production_renews_but_never_recreates(db_session, watched_forms, monkeypatch, env):
+    """Google allows one watch per form: one made from staging would lock production out of its own form."""
+    monkeypatch.setattr("app.services.form_watches.config", SimpleNamespace(ENV=env))
+    watches = RecordedFormWatches(expired={"watch-1"})
+
+    summary = renew_form_watches(db_session, watches)
+
+    assert (summary["renewed"], summary["expired"], summary["recreated"], summary["failed"]) == (1, 1, 0, 0)
+    assert watches.created == []
+    db_session.expire_all()
+    assert form_queries.get_form_by_google_form_id(db_session, "form-1").google_watch_id == "watch-1"
+
+
+# ====================== once a day, from the sweep ======================
+
+
+@pytest.fixture
+def day(monkeypatch):
+    """Freeze the sweep's clock: ``day(d, h)`` is December d at h:00 UTC."""
+
+    def freeze(day: int, hour: int) -> None:
+        monkeypatch.setattr("app.services.event_pipeline_clock.now", lambda: datetime(2026, 12, day, hour))
+
+    return freeze
+
+
+def test_the_sweep_renews_once_a_day(db_session, watched_forms, monkeypatch, day):
+    watches = RecordedFormWatches()
+    monkeypatch.setattr("app.services.form_watches.get_form_watches", lambda: watches)
+
+    def sweep() -> int:
+        result = sweep_once()
+        assert result is not None
+        return result.form_watches_renewed
+
+    day(22, 9)
+    assert sweep() == 2
+    assert sweep() == 0
+    day(22, 20)  # 23:00 in Riyadh, the same day
+    assert sweep() == 0
+    day(22, 21)  # midnight in Riyadh
+    assert sweep() == 2
+    assert sweep() == 0
+    assert len(watches.renewed) == 4
+
+
+def test_a_failed_renewal_does_not_fail_the_sweep(db_session, watched_forms, monkeypatch, day):
+    def broken():
+        raise RuntimeError("no Google settings")
+
+    monkeypatch.setattr("app.services.form_watches.get_form_watches", broken)
+    day(22, 9)
+
+    result = sweep_once()
+
+    assert result is not None and result.form_watches_renewed == 0
 
 
 # ====================== failure policy ======================
@@ -144,7 +207,7 @@ def test_one_forms_failure_does_not_stop_the_others(db_session, watched_forms):
 def test_sweep_over_no_watched_forms_is_a_no_op(db_session):
     summary = renew_form_watches(db_session, RecordedFormWatches())
 
-    assert summary == {"renewed": 0, "recreated": 0, "failed": 0, "aborted_reason": None, "results": []}
+    assert summary == {"renewed": 0, "recreated": 0, "expired": 0, "failed": 0, "aborted_reason": None, "results": []}
 
 
 # ====================== the endpoint ======================

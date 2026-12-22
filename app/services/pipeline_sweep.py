@@ -11,6 +11,10 @@ It runs inside the backend every few minutes (``sweep_forever``, started in
 the app's lifespan). The four uvicorn workers each run the loop, and a MySQL
 named lock lets only one of them sweep at a time. A super admin can also run
 it once by hand: ``POST /pipeline/sweep``.
+
+The first sweep of each day (in Riyadh) also renews the Google Forms watches
+(``app/services/form_watches.py``), which has nothing to do with the pipeline
+but needs the same timer.
 """
 
 import asyncio
@@ -24,6 +28,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.DB import email_jobs as job_queries
 from app.DB import event_pipeline as pipeline_queries
+from app.DB import forms as form_queries
 from app.DB.main import db_session
 from app.DB.schema import (
     EmailJobsType,
@@ -36,6 +41,7 @@ from app.DB.schema import (
 from app.services import event_pipeline
 from app.services import pipeline_event
 from app.services import event_pipeline_clock as clock
+from app.services import form_watches
 from app.services import pipeline_calendar
 from app.services import pipeline_history as history
 from app.services import pipeline_notion as notion
@@ -66,6 +72,8 @@ class SweepResult:
     # Requests whose calendar entry still has to be written or removed; pushed after the commit.
     calendar_requests: list[str] = field(default_factory=list)
     calendar_synced: int = 0
+    # Google Forms watches renewed or recreated; only the first sweep of a day does it.
+    form_watches_renewed: int = 0
     # The member app's pushes (app/services/push/triggers.py): queued here, sent after the commit.
     push_reminders: int = 0
     push_new_events: int = 0
@@ -82,6 +90,7 @@ class SweepResult:
             "draft_events_made": self.draft_events_made,
             "notion_synced": self.notion_synced,
             "calendar_synced": self.calendar_synced,
+            "form_watches_renewed": self.form_watches_renewed,
             "push_reminders": self.push_reminders,
             "push_new_events": self.push_new_events,
             "push_event_live": self.push_event_live,
@@ -187,6 +196,17 @@ def run_sweep(session: Session, now: datetime | None = None) -> SweepResult:
     return result
 
 
+def renew_form_watches() -> int:
+    """The day's watch renewal, in its own session. Never raises: the sweep's emails are still to be sent."""
+    try:
+        with db_session() as session:
+            summary = form_watches.renew_form_watches(session)
+        return summary["renewed"] + summary["recreated"]
+    except Exception:
+        logger.exception("Renewing the Google Forms watches failed")
+        return 0
+
+
 def sweep_once() -> SweepResult | None:
     """One sweep in its own session, if no other worker is sweeping. None when another one is."""
     with db_session() as session:
@@ -194,6 +214,7 @@ def sweep_once() -> SweepResult | None:
         if not pipeline_queries.lock_pipeline(session, LOCK_NAME, wait=False):
             return None
         result = run_sweep(session)
+        renew_watches = form_queries.claim_watch_renewal(session, clock.today())
         session.commit()
         for email in result.emails:
             job = job_queries.create_job(
@@ -210,6 +231,8 @@ def sweep_once() -> SweepResult | None:
     result.calendar_synced = sum(
         1 for request_id in result.calendar_requests if pipeline_calendar.sync_request(request_id)
     )
+    if renew_watches:
+        result.form_watches_renewed = renew_form_watches()
     logger.info("Pipeline sweep: %s", result.counts())
     return result
 

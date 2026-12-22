@@ -102,6 +102,19 @@ clearing it. `admin_google_email` still exists purely as a "last requested"
 display convenience - it is no longer what "do I have access" is checked
 against; the frontend now checks its saved email against `granted_emails`.
 
+## Who can see and change the Google fields
+
+`GET /events/{event_id}/form` is public, but `google_form_id`,
+`google_watch_id`, `admin_google_email` and `granted_emails` are blank unless
+the caller is staff (`events.view`). `GET /forms/{form_id}` needs
+`forms.manage`.
+
+`PUT /forms/{form_id}` changes only the form type and registration status.
+Clients send the whole row back, so it accepts the Google fields and ignores
+them; otherwise a client that was shown blanks would unlink the form on its
+next save. Only attach and unattach write them (`set_google_form` in
+`app/DB/forms.py`).
+
 ## Two seven-day clocks
 
 Both of these expire on a timer, both fail quietly, and both have bitten
@@ -150,18 +163,18 @@ watch just stops sending notifications, so a form attached more than a week
 before its event looks exactly like a form nobody filled in.
 
 `app/services/form_watches.py` renews all of them, and recreates any that
-already expired (writing the new id back to `forms.google_watch_id`). Run it
-daily - six days of slack means a missed run costs nothing:
+already expired (writing the new id back to `forms.google_watch_id`). The
+pipeline sweep (`app/services/pipeline_sweep.py`) runs it on the first sweep of
+each day in Riyadh; six days of slack means a missed run costs nothing. The day
+is claimed with a `form-watches:<date>` row in `pipeline_locks`, so the four
+workers and a restart still make one renewal a day. A dead credential or a
+failing form is an ERROR in the log and Sentry, and is tried again the next day.
+`POST /forms/watches/renew` (`forms.admin`) runs it now.
 
-```bash
-# cron on the VPS
-cd ~/GDG-backend && infisical run --env=prod --path=/admin-backend -- \
-    uv run python scripts/renew_form_watches.py
-```
-
-`POST /forms/watches/renew` (admin) is the same sweep on demand. Exit codes:
-`0` all good, `1` aborted because the credential is dead, `2` at least one
-form failed.
+**Staging and local dev renew but never recreate.** Their databases are copies
+of production's on the same Google account, and Google allows one watch per
+form for the whole project, so a watch recreated there would block
+production's. They count it as `expired` and leave it.
 
 **Watches can outlive their DB row.** `1uAEk3DoFgcNqdyIyiGrCuEMsjVqjxWazbPDBmh_Pohk`
 sent 98 notifications over two days against a form with no `forms` row at all,

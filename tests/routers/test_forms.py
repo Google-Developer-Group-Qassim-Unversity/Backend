@@ -3,8 +3,14 @@ from datetime import datetime
 import pytest
 from fastapi.testclient import TestClient
 
-from app.DB.forms import create_form, get_form_by_event_id, get_form_by_google_form_id
-from app.DB.schema import Events, Forms, FormType
+from app.DB.forms import (
+    create_form,
+    get_form_by_event_id,
+    get_form_by_google_form_id,
+    grant_form_access,
+    set_google_form,
+)
+from app.DB.schema import Events, EventsLocationType, EventsStatus, Forms, FormType
 from app.exceptions import DataIntegrityError, FormNotFound
 from app.routers.models import Form_model
 from tests.factories import make_create_event_payload, make_event
@@ -14,6 +20,7 @@ from tests.utils import (
     assert_forbidden,
     assert_not_found,
     assert_unprocessable,
+    link_google_form,
     semester_id_on,
 )
 
@@ -24,22 +31,100 @@ def make_form_payload(event_id: int, **overrides):
     return defaults
 
 
-def test_get_all_forms(admin_client: TestClient):
-    event_1 = admin_client.post("/events", json=make_create_event_payload(form_type="registration"))
-    event_2 = admin_client.post("/events", json=make_create_event_payload(overrides={"name": "another event"}))
-    assert_2xx(event_1)
-    assert_2xx(event_2)
-
-    forms_response = admin_client.get("/forms/")
-    assert_2xx(forms_response)
-    forms = forms_response.json()
-    assert len(forms) == 2, f"Expected 2 forms but got {len(forms)}"
+GOOGLE_FIELDS = {
+    "google_form_id": "gf-1",
+    "google_watch_id": "watch-1",
+    "google_responders_url": "https://docs.google.com/forms/d/e/x/viewform",
+    "admin_google_email": "second@example.com",
+}
+GRANTED = ["first@example.com", "second@example.com"]
+PRIVATE_FIELDS = ("google_form_id", "google_watch_id", "admin_google_email", "granted_emails")
 
 
-def test_get_all_forms_empty(admin_client: TestClient):
-    forms_response = admin_client.get("/forms/")
-    assert_2xx(forms_response)
-    assert forms_response.json() == [], f"Expected empty list but got {forms_response.json()}"
+@pytest.fixture
+def linked_form(db_session) -> Forms:
+    """A published event's form, linked to a Google Form two organizers can edit."""
+    event = Events(
+        name="linked event",
+        location_type=EventsLocationType.ONLINE,
+        location="space",
+        start_datetime=datetime(2026, 6, 29),
+        end_datetime=datetime(2026, 6, 29),
+        semester_id=semester_id_on(db_session, "2026-06-29"),
+        status=EventsStatus.PUBLISHED,
+    )
+    db_session.add(event)
+    db_session.flush()
+    form = create_form(db_session, Form_model(event_id=event.id, form_type=FormType.REGISTRATION))
+    set_google_form(db_session, form, form_type=FormType.GOOGLE, **GOOGLE_FIELDS)
+    for email in GRANTED:
+        grant_form_access(db_session, form.id, email)
+    db_session.commit()
+    return form
+
+
+def assert_private_fields_blank(response):
+    assert_2xx(response)
+    data = response.json()
+    assert {name: data[name] for name in PRIVATE_FIELDS} == {
+        "google_form_id": None,
+        "google_watch_id": None,
+        "admin_google_email": None,
+        "granted_emails": [],
+    }
+    assert "example.com" not in response.text
+    # What the App and the Website need is still there.
+    assert data["form_type"] == "google"
+    assert data["google_responders_url"] == GOOGLE_FIELDS["google_responders_url"]
+    assert data["effective_registration_status"] != "none"
+
+
+def test_a_guest_reads_the_form_without_the_private_fields(client: TestClient, linked_form):
+    assert_private_fields_blank(client.get(f"/events/{linked_form.event_id}/form"))
+
+
+def test_a_member_reads_the_form_without_the_private_fields(clerk_client: TestClient, linked_form):
+    assert_private_fields_blank(clerk_client.get(f"/events/{linked_form.event_id}/form"))
+
+
+def test_staff_read_the_whole_form(admin_client: TestClient, linked_form):
+    data = admin_client.get(f"/events/{linked_form.event_id}/form").json()
+    assert {name: data[name] for name in GOOGLE_FIELDS} == GOOGLE_FIELDS
+    assert sorted(data["granted_emails"]) == GRANTED
+
+
+def test_the_other_form_routes_are_closed_to_guests_and_members(client: TestClient, linked_form):
+    assert client.get("/forms/").status_code in (404, 405)
+    assert client.get(f"/forms/{linked_form.id}").status_code in (401, 403)
+
+
+def test_a_member_cannot_read_a_form_by_id(clerk_client: TestClient, linked_form):
+    assert_forbidden(clerk_client.get(f"/forms/{linked_form.id}"))
+
+
+@pytest.mark.parametrize(
+    "sent",
+    [
+        {},
+        dict.fromkeys(GOOGLE_FIELDS),
+        {**dict.fromkeys(GOOGLE_FIELDS), "granted_emails": []},
+        {**dict.fromkeys(GOOGLE_FIELDS, "changed"), "granted_emails": ["other@example.com"]},
+    ],
+    ids=["left out", "null, as Admin sends", "blanked row, as the App sends", "other values"],
+)
+def test_saving_a_form_keeps_its_google_link(admin_client: TestClient, db_session, linked_form, sent):
+    """Clients send the whole row back, so one that was shown blanks must not unlink the form."""
+    for form_type in ("none", "google"):
+        response = admin_client.put(
+            f"/forms/{linked_form.id}", json={"event_id": linked_form.event_id, "form_type": form_type, **sent}
+        )
+        assert_2xx(response)
+        assert response.json()["form_type"] == form_type
+
+        db_session.expire_all()
+        stored = db_session.get(Forms, linked_form.id)
+        assert {name: getattr(stored, name) for name in GOOGLE_FIELDS} == GOOGLE_FIELDS
+        assert sorted(stored.granted_emails) == GRANTED
 
 
 def test_get_form_by_id(admin_client: TestClient):
@@ -74,15 +159,10 @@ def test_update_form(admin_client: TestClient):
     assert_2xx(form_response)
     form_id = form_response.json()["id"]
 
-    update_response = admin_client.put(
-        f"/forms/{form_id}", json={"event_id": event_id, "form_type": "google", "google_form_id": "test_form_id"}
-    )
+    update_response = admin_client.put(f"/forms/{form_id}", json={"event_id": event_id, "form_type": "google"})
     assert_2xx(update_response)
     data = update_response.json()
     assert data["form_type"] == "google", f"Expected form_type 'google' but got {data['form_type']}"
-    assert data["google_form_id"] == "test_form_id", (
-        f"Expected google_form_id 'test_form_id' but got {data.get('google_form_id')}"
-    )
 
 
 def test_unauthorized_update_form(clerk_client: TestClient):
@@ -116,10 +196,7 @@ def test_get_form_by_google_form_id_found(admin_client: TestClient, db_session):
     assert_2xx(form_response)
     form_id = form_response.json()["id"]
 
-    update_response = admin_client.put(
-        f"/forms/{form_id}", json={"event_id": event_id, "form_type": "google", "google_form_id": "test_google_id_123"}
-    )
-    assert_2xx(update_response)
+    link_google_form(db_session, form_id, "test_google_id_123")
 
     form = get_form_by_google_form_id(db_session, "test_google_id_123")
     assert form is not None
@@ -455,6 +532,9 @@ def test_unattach_form_revokes_access_and_resets_row(admin_client: TestClient, m
     assert data["admin_google_email"] is None
     assert fake_forms.deleted_watches == [("new-google-form-id", "watch-123")]
     assert fake_drive.deleted_permission_ids == ["perm-1"]
+    detached = admin_client.get(f"/events/{event_id}/history").json()["items"][-1]
+    assert detached["action"] == "form_detached"
+    assert detached["details"]["google_form_id"] == "new-google-form-id"
 
 
 def test_unattach_form_without_a_form_attached_is_a_noop(admin_client: TestClient, monkeypatch):
@@ -475,7 +555,7 @@ def test_unauthorized_unattach_form(clerk_client: TestClient):
     assert_forbidden(response)
 
 
-def test_get_form_schema(admin_client: TestClient):
+def test_get_form_schema(admin_client: TestClient, db_session):
     from app.main import app
     from app.services.form_responses import RecordedFormResponses, get_form_responses
 
@@ -485,10 +565,7 @@ def test_get_form_schema(admin_client: TestClient):
 
     form_response = admin_client.get(f"/events/{event_id}/form")
     form_id = form_response.json()["id"]
-    update_response = admin_client.put(
-        f"/forms/{form_id}", json={"event_id": event_id, "form_type": "google", "google_form_id": "test_google_id"}
-    )
-    assert_2xx(update_response)
+    link_google_form(db_session, form_id, "test_google_id")
 
     recorded = RecordedFormResponses(schemas={"test_google_id": {"items": [], "form_id": "test_google_id"}})
     app.dependency_overrides[get_form_responses] = lambda: recorded

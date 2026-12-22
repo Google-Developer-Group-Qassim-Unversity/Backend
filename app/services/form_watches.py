@@ -7,16 +7,17 @@ and every submission sync in this app starts as one of its notifications.
 **Watches expire after seven days.** `watches.renew` extends one by another
 seven and resets its `expireTime`; once it has actually lapsed, renewing
 fails with `NOT_FOUND` and only a fresh `watches.create` brings it back.
-Nothing in this app renewed them, so a form
-attached more than a week before its event stops notifying with no error
-anywhere - strictly worse than the credential expiring, because a dead
-credential at least raises. A silent watch just looks like nobody submitted.
+Without renewal, a form attached more than a week before its event stops
+notifying with no error anywhere - strictly worse than the credential
+expiring, because a dead credential at least raises. A silent watch just looks
+like nobody submitted.
 
-That is the whole reason this module exists. `renew_form_watches` is meant to
-run daily (`scripts/renew_form_watches.py`, or POST /forms/watches/renew),
-comfortably inside the seven-day window so a single missed run is survivable.
+That is the whole reason this module exists. The pipeline sweep runs
+`renew_form_watches` once a day (`app/services/pipeline_sweep.py`; by hand:
+POST /forms/watches/renew), comfortably inside the seven-day window so a
+single missed run is survivable.
 
-Two behaviours worth knowing before changing anything here:
+Three behaviours worth knowing before changing anything here:
 
 - **An expired watch is recreated, not reported as a failure.** Renew answers
   `NOT_FOUND` once the seven days are up, and the fix is a fresh
@@ -27,6 +28,11 @@ Two behaviours worth knowing before changing anything here:
   (see docs/GOOGLE_FORMS.md), so the first `GoogleFormAuthExpired` guarantees
   every remaining form fails the same way. Walking the rest would turn one
   real problem into N identical log lines and N pointless API calls.
+- **Staging and local dev never recreate.** Their databases are copies of
+  production's, on the same Google account, and Google allows one watch per
+  form for the whole project. A watch recreated there would take the slot of a
+  production form under an id production never learns. Renewing is safe
+  anywhere: it only extends the watch both sides already know.
 
 The `FormWatches` protocol is the same seam shape as
 `app/services/form_responses.py`: a Google adapter for production, a recording
@@ -135,6 +141,10 @@ def get_form_watches() -> FormWatches:
     return GoogleFormWatches()
 
 
+def _may_recreate() -> bool:
+    return config.ENV not in ("staging", "development")
+
+
 def _refresh_one(session: Session, client: FormWatches, form: Any) -> dict[str, Any]:
     """Renew one form's watch, or register a replacement if it has already expired.
 
@@ -147,7 +157,8 @@ def _refresh_one(session: Session, client: FormWatches, form: Any) -> dict[str, 
         client.renew(form.google_form_id, form.google_watch_id)
         return {"outcome": "renewed"}
     except NotFound:
-        pass
+        if not _may_recreate():
+            return {"outcome": "expired"}
 
     new_watch_id = client.create(form.google_form_id)
     form_queries.set_form_watch_id(session, form.id, new_watch_id)
@@ -164,15 +175,15 @@ def _refresh_one(session: Session, client: FormWatches, form: Any) -> dict[str, 
 def renew_form_watches(session: Session, watches: FormWatches | None = None) -> dict[str, Any]:
     """Renew every registered watch, recreating any that already expired.
 
-    Meant to run daily - well inside the seven-day window, so one missed run
-    costs nothing.
+    Runs daily - well inside the seven-day window, so one missed run costs
+    nothing.
     """
     client = watches or get_form_watches()
-    renewed = recreated = failed = 0
+    renewed = recreated = expired = failed = 0
     aborted_reason: str | None = None
     results: list[dict[str, Any]] = []
 
-    watched = [f for f in form_queries.get_forms(session) if f.google_form_id and f.google_watch_id]
+    watched = form_queries.get_watched_forms(session)
     logger.info("renewing %d google form watches", len(watched))
 
     for form in watched:
@@ -198,6 +209,8 @@ def renew_form_watches(session: Session, watches: FormWatches | None = None) -> 
         results.append(entry)
         if entry["outcome"] == "renewed":
             renewed += 1
+        elif entry["outcome"] == "expired":
+            expired += 1
         else:
             recreated += 1
 
@@ -209,10 +222,13 @@ def renew_form_watches(session: Session, watches: FormWatches | None = None) -> 
             aborted_reason,
         )
 
-    logger.info("watch renewal finished: %d renewed, %d recreated, %d failed", renewed, recreated, failed)
+    logger.info(
+        "watch renewal finished: %d renewed, %d recreated, %d expired, %d failed", renewed, recreated, expired, failed
+    )
     return {
         "renewed": renewed,
         "recreated": recreated,
+        "expired": expired,
         "failed": failed,
         "aborted_reason": aborted_reason,
         "results": results,
