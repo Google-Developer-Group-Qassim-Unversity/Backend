@@ -211,10 +211,15 @@ def google_error(status: int) -> HttpError:
 
 
 class FakeFormsService:
-    """The Forms API client, answering each form's `renew` and `create` with a status (200 unless given)."""
+    """The Forms API client. ``live`` maps each form the account can open to its live watch ids.
 
-    def __init__(self, renew: dict[str, int] | None = None, create: dict[str, int] | None = None):
-        self.statuses = {"renew": renew or {}, "create": create or {}}
+    Like Google, it answers 403 both for renewing a watch that is gone and for
+    anything on a form the account cannot open.
+    """
+
+    def __init__(self, live: dict[str, list[str]], error: int | None = None):
+        self.live = live
+        self.error = error
         self.calls: list[tuple[str, str]] = []
 
     def forms(self):
@@ -223,44 +228,73 @@ class FakeFormsService:
     def watches(self):
         return self
 
-    def _request(self, method: str, form_id: str):
+    def _request(self, method: str, form_id: str, answer):
         def execute():
             self.calls.append((method, form_id))
-            status = self.statuses[method].get(form_id, 200)
-            if status != 200:
-                raise google_error(status)
-            return {"id": f"{form_id}-watch"}
+            if self.error or form_id not in self.live:
+                raise google_error(self.error or 403)
+            return answer()
 
         return SimpleNamespace(execute=execute)
 
     def renew(self, formId, watchId):
-        return self._request("renew", formId)
+        def answer():
+            if watchId not in self.live[formId]:
+                raise google_error(403)
+            return {"id": watchId}
+
+        return self._request("renew", formId, answer)
+
+    def list(self, formId):
+        # Google leaves the key out when there are none.
+        return self._request(
+            "list", formId, lambda: {"watches": [{"id": w} for w in self.live[formId]]} if self.live[formId] else {}
+        )
 
     def create(self, formId, body):
-        return self._request("create", formId)
+        def answer():
+            self.live[formId].append("fresh")
+            return {"id": "fresh"}
+
+        return self._request("create", formId, answer)
 
 
-@pytest.mark.parametrize(
-    "service",
-    [FakeFormsService(renew={"form-1": 403}), FakeFormsService(renew={"form-1": 404}, create={"form-1": 403})],
-    ids=["on renew", "on recreate"],
-)
-def test_a_form_the_club_account_cannot_open_does_not_stop_the_others(db_session, watched_forms, monkeypatch, service):
-    """Google's 403 is about that form. Forms from before the club account come first in the table."""
+def google_answers(monkeypatch, service: FakeFormsService, env: str = "production") -> None:
     monkeypatch.setattr(GoogleFormWatches, "_service", lambda self: service)
-    monkeypatch.setattr(
-        "app.services.form_watches.config", SimpleNamespace(ENV="production", GOOGLE_FORMS_TOPIC_NAME="t")
-    )
+    monkeypatch.setattr("app.services.form_watches.config", SimpleNamespace(ENV=env, GOOGLE_FORMS_TOPIC_NAME="t"))
+
+
+def test_a_form_the_club_account_cannot_open_does_not_stop_the_others(db_session, watched_forms, monkeypatch):
+    """Forms from before the club account come first in the table."""
+    google_answers(monkeypatch, service := FakeFormsService({"form-2": ["watch-2"]}))
 
     summary = renew_form_watches(db_session, GoogleFormWatches())
 
     assert (summary["renewed"], summary["failed"], summary["aborted_reason"]) == (1, 1, None)
-    assert service.calls[-1] == ("renew", "form-2")
+    assert service.calls == [("renew", "form-1"), ("list", "form-1"), ("renew", "form-2")]
+
+
+def test_googles_403_for_an_expired_watch_recreates_it(db_session, watched_forms, monkeypatch):
+    google_answers(monkeypatch, FakeFormsService({"form-1": [], "form-2": ["watch-2"]}))
+
+    summary = renew_form_watches(db_session, GoogleFormWatches())
+
+    assert (summary["renewed"], summary["recreated"], summary["failed"]) == (1, 1, 0)
+    db_session.expire_all()
+    assert form_queries.get_form_by_google_form_id(db_session, "form-1").google_watch_id == "fresh"
+
+
+def test_googles_403_for_an_expired_watch_is_left_alone_on_staging(db_session, watched_forms, monkeypatch):
+    google_answers(monkeypatch, service := FakeFormsService({"form-1": [], "form-2": []}), env="staging")
+
+    summary = renew_form_watches(db_session, GoogleFormWatches())
+
+    assert (summary["expired"], summary["failed"]) == (2, 0)
+    assert "create" not in {method for method, _ in service.calls}
 
 
 def test_a_rejected_credential_still_aborts(db_session, watched_forms, monkeypatch):
-    service = FakeFormsService(renew={"form-1": 401, "form-2": 401})
-    monkeypatch.setattr(GoogleFormWatches, "_service", lambda self: service)
+    google_answers(monkeypatch, service := FakeFormsService({}, error=401))
 
     summary = renew_form_watches(db_session, GoogleFormWatches())
 

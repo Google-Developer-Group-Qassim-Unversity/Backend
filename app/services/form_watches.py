@@ -6,7 +6,7 @@ and every submission sync in this app starts as one of its notifications.
 
 **Watches expire after seven days.** `watches.renew` extends one by another
 seven and resets its `expireTime`; once it has actually lapsed, renewing
-fails with `NOT_FOUND` and only a fresh `watches.create` brings it back.
+fails and only a fresh `watches.create` brings it back.
 Without renewal, a form attached more than a week before its event stops
 notifying with no error anywhere - strictly worse than the credential
 expiring, because a dead credential at least raises. A silent watch just looks
@@ -19,8 +19,10 @@ single missed run is survivable.
 
 Four behaviours worth knowing before changing anything here:
 
-- **An expired watch is recreated, not reported as a failure.** Renew answers
-  `NOT_FOUND` once the seven days are up, and the fix is a fresh
+- **An expired watch is recreated, not reported as a failure.** Google documents
+  `NOT_FOUND` for renewing one, but really answers 403, the same as for a form
+  the account cannot open. So after either, the adapter lists the form's
+  watches: ours missing from the list means it expired, and the fix is a fresh
   `watches.create` plus writing the new id back to `forms.google_watch_id`.
   Treating that as an error would leave the form permanently silent while the
   sweep kept "successfully" reporting a problem nobody can act on.
@@ -28,8 +30,8 @@ Four behaviours worth knowing before changing anything here:
   (see docs/GOOGLE_FORMS.md), so the first `GoogleFormAuthExpired` guarantees
   every remaining form fails the same way. Walking the rest would turn one
   real problem into N identical log lines and N pointless API calls.
-- **A form the club account cannot open fails alone.** Google answers 403 for
-  it, which elsewhere in this app means a dead credential
+- **A form the club account cannot open fails alone.** Even the list is a 403
+  for it, which elsewhere in this app means a dead credential
   (`form_responses.reraise_mapped`). Here it says nothing about the next form:
   forms from before the club account (docs/GOOGLE_FORMS.md, "Hard cutover") are
   still in the table, and aborting on one would leave every other form unrenewed.
@@ -93,15 +95,25 @@ class GoogleFormWatches:
         try:
             self._service().forms().watches().renew(formId=google_form_id, watchId=watch_id).execute()
         except HttpError as exc:
-            # An expired watch and a deleted one are both 404 here, and the
+            # An expired watch and a deleted one look the same here, and the
             # caller does the same thing for either.
-            if _status(exc) == 404:
+            if _status(exc) in (403, 404) and watch_id not in self._watch_ids(google_form_id):
                 raise NotFound("Google form watch", watch_id) from exc
+            reraise_mapped(exc, google_form_id)
+        except Exception as exc:
+            reraise_mapped(exc, google_form_id)
+
+    def _watch_ids(self, google_form_id: str) -> set[str]:
+        """The live watches on this form. An expired one is not listed."""
+        try:
+            response = self._service().forms().watches().list(formId=google_form_id).execute()
+        except HttpError as exc:
             if _status(exc) == 403:
                 raise NoFormAccess(google_form_id) from exc
             reraise_mapped(exc, google_form_id)
         except Exception as exc:
             reraise_mapped(exc, google_form_id)
+        return {watch["id"] for watch in response.get("watches", [])}
 
     def create(self, google_form_id: str) -> str:
         try:
