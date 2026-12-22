@@ -6,6 +6,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, s
 from app.DB import (
     events as events_queries,
     forms as form_queries,
+    recommendations as rec_queries,
     submissions as submission_queries,
     logs as log_queries,
 )
@@ -23,7 +24,9 @@ from app.routers.models import (
     NotFoundResponse,
     Form_model,
     Open_Events_model,
+    ApplicantDepartment_model,
     Get_Submission_model,
+    SubmissionRecommendation_model,
     createEvent_model,
     Member_model,
     MemberBonus_model,
@@ -1176,6 +1179,15 @@ def make_drive_recording_candidate_public(
 def get_submissions_by_event(event_id: int, session: DB):
     try:
         submissions_data = submission_queries.get_submissions_by_event_id(session, event_id)
+        if not submissions_data:
+            return []
+
+        event_semester_id = session.scalar(select(Events.semester_id).where(Events.id == event_id))
+        member_ids = {row.id for row in submissions_data}
+        admin_ids, admin_depts_by_member = rec_queries.get_applicant_admin_badges(
+            session, event_semester_id, member_ids
+        )
+        recs_by_member = rec_queries.get_event_recommendations_by_member(session, event_id)
 
         # Transform to Submission_model objects
         submissions = []
@@ -1203,6 +1215,13 @@ def get_submissions_by_event(event_id: int, session: DB):
                 event_id=row.event_id,
                 form_id=row.form_id,
                 google_form_id=row.google_form_id,
+                is_admin=row.id in admin_ids,
+                admin_departments=[
+                    ApplicantDepartment_model.model_validate(d) for d in admin_depts_by_member.get(row.id, [])
+                ],
+                recommendations=[
+                    SubmissionRecommendation_model.model_validate(r) for r in recs_by_member.get(row.id, [])
+                ],
             )
             submissions.append(submission)
 

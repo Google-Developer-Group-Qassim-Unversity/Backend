@@ -36,6 +36,7 @@ class Perm(StrEnum):
     ATTENDANCE_COPY = "attendance.copy"
     FORMS_MANAGE = "forms.manage"
     SUBMISSIONS_REVIEW = "submissions.review"
+    SUBMISSIONS_RECOMMEND = "submissions.recommend"
     # Emails and certificates
     EMAILS_EVENT = "emails.event"
     EMAILS_DIRECT = "emails.direct"
@@ -101,6 +102,7 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.ATTENDANCE_COPY: PermInfo("club", "Copy attendance between events", "نسخ الحضور بين الفعاليات"),
     Perm.FORMS_MANAGE: PermInfo("dept", "Manage registration forms", "إدارة نماذج التسجيل"),
     Perm.SUBMISSIONS_REVIEW: PermInfo("dept", "Review registrations", "مراجعة التسجيلات"),
+    Perm.SUBMISSIONS_RECOMMEND: PermInfo("club", "Recommend applicants for events", "ترشيح المتقدمين للفعاليات"),
     Perm.EMAILS_EVENT: PermInfo("dept", "Send an event's emails and certificates", "إرسال رسائل الفعالية وشهاداتها"),
     Perm.EMAILS_DIRECT: PermInfo("club", "Email specific people", "مراسلة أشخاص محددين"),
     Perm.EMAILS_BLAST: PermInfo("club", "Send the club-wide email", "إرسال البريد لجميع الأعضاء"),
