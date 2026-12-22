@@ -54,7 +54,23 @@ class CreateMagazineRequest(BaseClassModel):
     pages: int = Field(ge=1, le=5000)
     is_hidden: bool = False
 
-    @field_validator("title", "pdf_url", "cover_image")
+    @field_validator("pdf_url")
+    @classmethod
+    def _validate_pdf_url(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped.startswith(("https://", "http://")):
+            raise ValueError("pdf_url must start with http:// or https://")
+        return stripped
+
+    @field_validator("cover_image")
+    @classmethod
+    def _validate_cover_image(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped.startswith(("https://", "http://", "/")):
+            raise ValueError("cover_image must start with http://, https://, or /")
+        return stripped
+
+    @field_validator("title")
     @classmethod
     def _strip_required(cls, value: str) -> str:
         stripped = value.strip()
@@ -73,7 +89,27 @@ class UpdateMagazineRequest(BaseClassModel):
     pages: int | None = Field(default=None, ge=1, le=5000)
     is_hidden: bool | None = None
 
-    @field_validator("title", "pdf_url", "cover_image")
+    @field_validator("pdf_url")
+    @classmethod
+    def _validate_optional_pdf_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped.startswith(("https://", "http://")):
+            raise ValueError("pdf_url must start with http:// or https://")
+        return stripped
+
+    @field_validator("cover_image")
+    @classmethod
+    def _validate_optional_cover_image(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped.startswith(("https://", "http://", "/")):
+            raise ValueError("cover_image must start with http://, https://, or /")
+        return stripped
+
+    @field_validator("title")
     @classmethod
     def _strip_optional(cls, value: str | None) -> str | None:
         if value is None:
