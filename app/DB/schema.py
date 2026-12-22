@@ -2398,3 +2398,103 @@ class AttendanceFeedback(Base):
 
     event: Mapped["Events"] = relationship("Events")
     member: Mapped["Members"] = relationship("Members")
+
+
+class PointRequestStatus(str, enum.Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class PointRequests(Base):
+    """A staff request to award points to members or departments, awaiting review (GDG-36)."""
+
+    __tablename__ = "point_requests"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["source_action_id"], ["actions.id"], name="fk_point_requests_source_action", ondelete="SET NULL"
+        ),
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_point_requests_event", ondelete="SET NULL"),
+        ForeignKeyConstraint(["semester_id"], ["semesters.id"], name="fk_point_requests_semester", ondelete="RESTRICT"),
+        ForeignKeyConstraint(
+            ["requested_by"], ["members.id"], name="fk_point_requests_requested_by", ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["reviewed_by"], ["members.id"], name="fk_point_requests_reviewed_by", ondelete="SET NULL"
+        ),
+        ForeignKeyConstraint(["bonus_id"], ["bonuses.id"], name="fk_point_requests_bonus", ondelete="SET NULL"),
+        Index("ix_point_requests_status_created", "status", "created_at"),
+        Index("ix_point_requests_requester_created", "requested_by", "created_at"),
+        Index("fk_point_requests_source_action", "source_action_id"),
+        Index("fk_point_requests_event", "event_id"),
+        Index("fk_point_requests_semester", "semester_id"),
+        Index("fk_point_requests_reviewed_by", "reviewed_by"),
+        Index("fk_point_requests_bonus", "bonus_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    title: Mapped[str] = mapped_column(String(150), nullable=False)
+    reason: Mapped[Optional[str]] = mapped_column(TEXT)
+    recipient_type: Mapped[BonusRecipientType] = mapped_column(
+        Enum(BonusRecipientType, values_callable=lambda cls: [member.value for member in cls]), nullable=False
+    )
+    points: Mapped[int] = mapped_column(BIGINT, nullable=False)
+    source_action_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    label_en: Mapped[Optional[str]] = mapped_column(String(150))
+    label_ar: Mapped[Optional[str]] = mapped_column(String(150))
+    event_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    semester_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    given_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    is_public: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'1'"))
+    status: Mapped[PointRequestStatus] = mapped_column(
+        Enum(PointRequestStatus, values_callable=lambda cls: [member.value for member in cls]),
+        nullable=False,
+        server_default=text("'pending'"),
+    )
+    requested_by: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    reviewed_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    review_note: Mapped[Optional[str]] = mapped_column(String(500))
+    bonus_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    reviewed_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+
+    requester: Mapped["Members"] = relationship("Members", foreign_keys=[requested_by])
+    reviewer: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[reviewed_by])
+    recipients: Mapped[list["PointRequestRecipients"]] = relationship(
+        "PointRequestRecipients", back_populates="request", passive_deletes=True, cascade="all, delete-orphan"
+    )
+
+
+class PointRequestRecipients(Base):
+    """One member or department recipient on a ``point_requests`` row."""
+
+    __tablename__ = "point_request_recipients"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["request_id"], ["point_requests.id"], name="fk_point_request_recipients_request", ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["member_id"], ["members.id"], name="fk_point_request_recipients_member", ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["department_id"], ["departments.id"], name="fk_point_request_recipients_department", ondelete="CASCADE"
+        ),
+        CheckConstraint(
+            "(member_id IS NOT NULL) <> (department_id IS NOT NULL)", name="ck_point_request_recipients_xor"
+        ),
+        Index("uq_point_request_recipients_req_member", "request_id", "member_id", unique=True),
+        Index("uq_point_request_recipients_req_dept", "request_id", "department_id", unique=True),
+        Index("fk_point_request_recipients_member", "member_id"),
+        Index("fk_point_request_recipients_department", "department_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    request_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    member_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    department_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+
+    request: Mapped["PointRequests"] = relationship("PointRequests", back_populates="recipients")
+    member: Mapped[Optional["Members"]] = relationship("Members")
+    department: Mapped[Optional["Departments"]] = relationship("Departments")

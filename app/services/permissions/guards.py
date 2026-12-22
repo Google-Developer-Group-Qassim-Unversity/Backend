@@ -48,6 +48,21 @@ def Require(perm: Perm, departments: DepartmentResolver | None = None) -> Callab
     return guard
 
 
+def RequireAny(*perms: Perm) -> Callable[..., Access]:
+    """Allow the caller when they hold at least one of ``perms``."""
+
+    def guard(access: CurrentAccess, _credentials: Any = Depends(authenticated_guard)) -> Access:
+        if any(access.can(p) for p in perms):
+            return access
+        access.require(perms[0])
+        return access
+
+    label = " or ".join(p.value for p in perms)
+    guard.__name__ = "require_any_" + "_or_".join(p.name.lower() for p in perms)
+    setattr(guard, "auth_label", label)
+    return guard
+
+
 Staff = Require(Perm.ADMIN_ACCESS)
 
 
