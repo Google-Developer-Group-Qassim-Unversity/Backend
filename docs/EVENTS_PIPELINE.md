@@ -50,10 +50,13 @@ recipients. The booking then says what happens to each request in `bumps`:
 - `cancel` cancels it.
 
 Rescheduled or cancelled requests get an override notification and email.
-Every other rule binds super admins too: the lockout, the 4-day limit, one
-live hold per department, the 24-hour hold at submit, details frozen after
-submit, Design's one return within two days, and publish only once every team
-is done. Design, Logistics and Media are the
+Holders of `pipeline.override_bookings` can book over banned days as well as
+existing requests; `pipeline.override_lockout`, `pipeline.edit_submitted` /
+`pipeline.edit_any_request`, and `pipeline.publish_early` lift the lockout,
+post-submit freeze, and all-teams-done gate (super admins hold all of these
+automatically). The 4-day limit, one live hold per department, the 24-hour hold
+at submit, and Design's one return within two days bind everyone. Design,
+Logistics and Media are the
 departments on the current semester's roster whose names contain those words,
 ignoring case (`app/DB/pipeline_teams.py`); none or two matches leaves the team
 unset, and submit says so. Their leaders and VPs get the team's permissions
@@ -228,7 +231,7 @@ team tasks in sync.
 `POST /pipeline/requests/{id}/publish` moves the linked event to `published`,
 applying the points tier from `composite_actions` (see `docs/HARDCODED_ACTION_IDS.md`),
 Logistics' confirmed schedule/venue/Meet link, and Design's poster. A late penalty
-is applied on a hidden event bonus. After publish, edits from either the pipeline
+is applied on an event bonus. After publish, edits from either the pipeline
 or the Events page flow through the same sync path.
 
 ## Not built yet

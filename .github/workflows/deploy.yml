@@ -55,7 +55,7 @@ jobs:
             git clone --depth 1 --branch "$BRANCH" https://github.com/${{ github.repository }}.git "$DIR.new"
             rm -rf "$DIR.new/.git"
             cd "$DIR.new"
-            uv sync --locked
+            uv sync --locked --no-dev
 
             # 2. Migrate this deployment's database to the release's head, then confirm it got there.
             echo "$INFISICAL_ENV is at: $($SECRETS uv run alembic current 2>/dev/null)"
@@ -68,7 +68,7 @@ jobs:
             mv "$DIR.new" "$DIR"
             cd "$DIR"
             rm -rf .venv
-            uv sync --locked
+            uv sync --locked --no-dev
             pm2 delete $NAME || true
             pm2 start "INFISICAL_TOKEN=$INFISICAL_TOKEN $SECRETS uv run uvicorn app.main:app --port $BACKEND_PORT --host 0.0.0.0 --workers $BACKEND_WORKERS" --name $NAME --time
             pm2 save
