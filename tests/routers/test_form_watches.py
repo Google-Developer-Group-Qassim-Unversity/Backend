@@ -17,11 +17,13 @@ from types import SimpleNamespace
 
 import pytest
 from google.auth.exceptions import RefreshError, TransportError
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 from app.DB import forms as form_queries
 from app.DB.schema import Events, EventsLocationType, EventsStatus, Forms, FormType
 from app.exceptions import BadGateway, GoogleFormAuthExpired
-from app.services.form_watches import RecordedFormWatches, renew_form_watches
+from app.services.form_watches import GoogleFormWatches, RecordedFormWatches, renew_form_watches
 from app.services.pipeline_sweep import sweep_once
 from tests.utils import assert_2xx, semester_id_on
 
@@ -202,6 +204,68 @@ def test_one_forms_failure_does_not_stop_the_others(db_session, watched_forms):
     assert summary["aborted_reason"] is None
     failures = [r for r in summary["results"] if r["outcome"] == "failed"]
     assert "BadGateway" in failures[0]["error"]
+
+
+def google_error(status: int) -> HttpError:
+    return HttpError(Response({"status": status}), b'{"error": {"message": "nope"}}')
+
+
+class FakeFormsService:
+    """The Forms API client, answering each form's `renew` and `create` with a status (200 unless given)."""
+
+    def __init__(self, renew: dict[str, int] | None = None, create: dict[str, int] | None = None):
+        self.statuses = {"renew": renew or {}, "create": create or {}}
+        self.calls: list[tuple[str, str]] = []
+
+    def forms(self):
+        return self
+
+    def watches(self):
+        return self
+
+    def _request(self, method: str, form_id: str):
+        def execute():
+            self.calls.append((method, form_id))
+            status = self.statuses[method].get(form_id, 200)
+            if status != 200:
+                raise google_error(status)
+            return {"id": f"{form_id}-watch"}
+
+        return SimpleNamespace(execute=execute)
+
+    def renew(self, formId, watchId):
+        return self._request("renew", formId)
+
+    def create(self, formId, body):
+        return self._request("create", formId)
+
+
+@pytest.mark.parametrize(
+    "service",
+    [FakeFormsService(renew={"form-1": 403}), FakeFormsService(renew={"form-1": 404}, create={"form-1": 403})],
+    ids=["on renew", "on recreate"],
+)
+def test_a_form_the_club_account_cannot_open_does_not_stop_the_others(db_session, watched_forms, monkeypatch, service):
+    """Google's 403 is about that form. Forms from before the club account come first in the table."""
+    monkeypatch.setattr(GoogleFormWatches, "_service", lambda self: service)
+    monkeypatch.setattr(
+        "app.services.form_watches.config", SimpleNamespace(ENV="production", GOOGLE_FORMS_TOPIC_NAME="t")
+    )
+
+    summary = renew_form_watches(db_session, GoogleFormWatches())
+
+    assert (summary["renewed"], summary["failed"], summary["aborted_reason"]) == (1, 1, None)
+    assert service.calls[-1] == ("renew", "form-2")
+
+
+def test_a_rejected_credential_still_aborts(db_session, watched_forms, monkeypatch):
+    service = FakeFormsService(renew={"form-1": 401, "form-2": 401})
+    monkeypatch.setattr(GoogleFormWatches, "_service", lambda self: service)
+
+    summary = renew_form_watches(db_session, GoogleFormWatches())
+
+    assert summary["aborted_reason"] is not None
+    assert service.calls == [("renew", "form-1")]
 
 
 def test_sweep_over_no_watched_forms_is_a_no_op(db_session):

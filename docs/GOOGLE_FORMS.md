@@ -169,6 +169,8 @@ each day in Riyadh; six days of slack means a missed run costs nothing. The day
 is claimed with a `form-watches:<date>` row in `pipeline_locks`, so the four
 workers and a restart still make one renewal a day. A dead credential or a
 failing form is an ERROR in the log and Sentry, and is tried again the next day.
+A form the club account can't open (403, such as one from before the cutover
+below) is only a WARNING, and the other forms are still renewed.
 `POST /forms/watches/renew` (`forms.admin`) runs it now.
 
 **Staging and local dev renew but never recreate.** Their databases are copies
