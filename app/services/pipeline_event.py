@@ -21,7 +21,7 @@ an amendment from the pipeline writes only the parts it changed
 
 A draft is invisible outside the admin: points, the leaderboard and the public
 lists count published events only, and the website and the app hide drafts.
-See docs/plans/gdg-56-pipeline-event-bridge.md.
+See docs/EVENTS_PIPELINE.md.
 """
 
 import logging

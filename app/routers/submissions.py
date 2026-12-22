@@ -16,7 +16,7 @@ from app.services import event_history, event_lifecycle
 from app.exceptions import FormNotFoundById, NotFound, RegistrationClosed, SubmissionNotFound
 from app.routers.models import MySubmission_model, submission_exists_model, submission_accept_model
 from app.services.form_responses import FormResponsesClient
-from app.services.form_sync import resolve_form_access, sync_form_submissions
+from app.services.form_sync import sync_form_submissions
 from app.dependencies import DB
 
 from app.routers.responses import FormSyncJobModel, StatusResponse, SubmissionResponse, WebhookAckResponse
@@ -177,19 +177,6 @@ def reset_email_sent(event_id: int, submission_ids: list[int], session: DB):
     submission_queries.mark_submissions_as_uninvited(session, list(ids))
     session.commit()
     return {"status": "success"}
-
-
-@router.get("/test-google-forms/{google_form_id}", status_code=status.HTTP_200_OK, response_model=dict)
-def test_fetch_form_responses(google_form_id: str, session: DB, responses_client: FormResponsesClient):
-    """Debug endpoint: what Google currently holds for this form."""
-    _form_id, access = resolve_form_access(session, google_form_id)
-
-    responses = responses_client.list_responses(access)
-    schema = responses_client.get_schema(access)
-    logger.debug("responses: %s", json.dumps(responses, ensure_ascii=False))
-    logger.debug("schema: %s", json.dumps(schema, ensure_ascii=False))
-
-    return schema
 
 
 @router.get(
