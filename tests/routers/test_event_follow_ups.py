@@ -1,6 +1,7 @@
 """Unit and integration tests for FollowUps and finish() (Section C, PR 1)."""
 
 import ast
+import asyncio
 import inspect
 from datetime import date
 from pathlib import Path
@@ -28,9 +29,10 @@ def test_reset_leaderboard_cache_defaults_to_two_second_timeout():
     assert sig.parameters["timeout"].default == 2.0
 
 
-def test_pipeline_requests_router_has_no_direct_side_effect_imports():
-    """Done-when guard: pipeline_requests.py delegates every post-commit side effect to FollowUps/finish()."""
-    source = Path("app/routers/pipeline_requests.py").read_text()
+@pytest.mark.parametrize("router_path", ["app/routers/pipeline_requests.py", "app/routers/events.py"])
+def test_event_and_pipeline_routers_have_no_direct_side_effect_imports(router_path):
+    """Done-when guard: neither route file calls Notion, calendar, Meet, push delivery, or cache directly."""
+    source = Path(router_path).read_text()
     tree = ast.parse(source)
     forbidden_modules = {
         "app.leaderboard_cache",
@@ -105,11 +107,11 @@ def test_finish_dispatches_and_deduplicates_every_follow_up(monkeypatch):
     finish(session, bg, follow_ups, commit=True)
     session.commit.assert_called_once()
     assert calls == [
+        ("calendar", "req-a"),
+        ("calendar", "req-b"),
         ("emails", [None]),
         ("notion", "req-a"),
         ("notion", "req-b"),
-        ("calendar", "req-a"),
-        ("calendar", "req-b"),
         ("reset_cache", True),
         ("refresh_points_cache", True),
     ]
@@ -126,6 +128,30 @@ def test_finish_dispatches_and_deduplicates_every_follow_up(monkeypatch):
     # Passing background_tasks=None when async tasks are queued fails loudly.
     with pytest.raises(ValueError):
         finish(session, None, FollowUps(calendar=["req-a"]), commit=False)
+
+
+def test_failed_email_does_not_stop_the_calendar_sync(monkeypatch):
+    synced: list[str] = []
+
+    def failing_email():
+        raise RuntimeError("mail is down")
+
+    monkeypatch.setattr(
+        event_follow_ups.pipeline_notifications,
+        "send_after_commit",
+        lambda session, bg, emails: bg.add_task(failing_email),
+    )
+    monkeypatch.setattr(
+        event_follow_ups.pipeline_calendar,
+        "sync_after_commit",
+        lambda bg, request_id: bg.add_task(synced.append, request_id),
+    )
+
+    bg = BackgroundTasks()
+    finish(MagicMock(), bg, FollowUps(emails=[None], calendar=["req-a"]))
+    with pytest.raises(RuntimeError, match="mail is down"):
+        asyncio.run(bg())
+    assert synced == ["req-a"]
 
 
 def test_pipeline_service_writes_return_expected_follow_ups(pipeline):
@@ -239,3 +265,146 @@ def test_pipeline_service_writes_return_expected_follow_ups(pipeline):
     req2_id = req2.id
     del_fu = service.delete(pipeline.session, ai_lead, req2)
     assert del_fu.calendar == [req2_id] and del_fu.trash_notion_pages == []
+
+
+def test_event_sync_back_writes_return_expected_follow_ups(pipeline):
+    from app.DB.schema import Events
+
+    design, logistics, media = (pipeline.department(n) for n in ("Design", "Logistics", "Media"))
+    ai = pipeline.department("AI")
+    ai_lead = _caller(pipeline, pipeline.officer(ai))
+    design_lead = _caller(pipeline, pipeline.officer(design))
+    logistics_lead = _caller(pipeline, pipeline.officer(logistics))
+    media_lead = _caller(pipeline, pipeline.officer(media))
+
+    req, _ = service.book(pipeline.session, ai_lead, ai.id, date(2026, 7, 20), date(2026, 7, 21))
+    details_payload = UpdateDetailsRequest(**COMPLETE_DETAILS, **pipeline.tier).model_dump(exclude_unset=True)
+    service.update_details(pipeline.session, ai_lead, req, details_payload)
+    service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.DESIGN, COMPLETE_DESIGN)
+    service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.LOGISTICS, COMPLETE_LOGISTICS)
+    service.submit(pipeline.session, ai_lead, req)
+    service.set_poster(pipeline.session, design_lead, req, "https://cdn.example.com/poster.png")
+    service.complete(pipeline.session, design_lead, req, PipelineTeam.DESIGN)
+    log_task = service.get_task(req, PipelineTeam.LOGISTICS)
+    assert log_task is not None
+    prefill = event_deliverables.logistics_prefill(req, log_task.brief).model_dump(mode="json")
+    service.save_deliverable(
+        pipeline.session,
+        logistics_lead,
+        req,
+        PipelineTeam.LOGISTICS,
+        {**prefill, "meet_link": "https://meet.google.com/abc-defg-hij"},
+    )
+    service.complete(pipeline.session, logistics_lead, req, PipelineTeam.LOGISTICS)
+    service.save_deliverable(
+        pipeline.session, media_lead, req, PipelineTeam.MEDIA, {"platforms": ["whatsapp_telegram"]}
+    )
+    service.complete(pipeline.session, media_lead, req, PipelineTeam.MEDIA)
+    event_id, _ = service.publish(pipeline.session, ai_lead, req, open_registration=True)
+
+    event = pipeline.session.get(Events, event_id)
+    assert event is not None
+
+    # 1. Edit sync back
+    event.name = "Renamed From Events Page"
+    edit_fu = pipeline_amendment.sync_from_event_edit(pipeline.session, ai_lead.member, event)
+    assert edit_fu.notion == [req] and edit_fu.calendar == [req.id]
+
+    # 2. Cancel sync back
+    cancel_fu = pipeline_amendment.sync_from_event_cancelled(pipeline.session, ai_lead.member, event)
+    assert cancel_fu.notion == [req] and cancel_fu.calendar == [req.id]
+
+    # 3. Restore sync back
+    restore_fu = pipeline_amendment.sync_from_event_restored(pipeline.session, ai_lead.member, event)
+    assert restore_fu.notion == [req] and restore_fu.calendar == [req.id]
+
+    # 4. Delete sync back
+    delete_fu = pipeline_amendment.sync_from_event_deleted(pipeline.session, ai_lead.member, event)
+    assert delete_fu.calendar == [req.id]
+
+
+def test_events_service_update_and_status_return_expected_follow_ups(pipeline):
+    from datetime import datetime
+
+    from app.DB.schema import Events, EventsStatus
+    from app.routers.models import Events_model, UpdateEventModel, UpdateEventStatus_model, event_actions_model
+    from app.services import events as events_service
+
+    design, logistics, media = (pipeline.department(n) for n in ("Design", "Logistics", "Media"))
+    ai = pipeline.department("AI")
+    ai_lead = _caller(pipeline, pipeline.officer(ai))
+    design_lead = _caller(pipeline, pipeline.officer(design))
+    logistics_lead = _caller(pipeline, pipeline.officer(logistics))
+    media_lead = _caller(pipeline, pipeline.officer(media))
+
+    req, _ = service.book(pipeline.session, ai_lead, ai.id, date(2026, 7, 20), date(2026, 7, 21))
+    details_payload = UpdateDetailsRequest(**COMPLETE_DETAILS, **pipeline.tier).model_dump(exclude_unset=True)
+    service.update_details(pipeline.session, ai_lead, req, details_payload)
+    service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.DESIGN, COMPLETE_DESIGN)
+    service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.LOGISTICS, COMPLETE_LOGISTICS)
+    service.submit(pipeline.session, ai_lead, req)
+    service.set_poster(pipeline.session, design_lead, req, "https://cdn.example.com/poster.png")
+    service.complete(pipeline.session, design_lead, req, PipelineTeam.DESIGN)
+    log_task = service.get_task(req, PipelineTeam.LOGISTICS)
+    assert log_task is not None
+    prefill = event_deliverables.logistics_prefill(req, log_task.brief).model_dump(mode="json")
+    service.save_deliverable(
+        pipeline.session,
+        logistics_lead,
+        req,
+        PipelineTeam.LOGISTICS,
+        {**prefill, "meet_link": "https://meet.google.com/abc-defg-hij"},
+    )
+    service.complete(pipeline.session, logistics_lead, req, PipelineTeam.LOGISTICS)
+    service.save_deliverable(
+        pipeline.session, media_lead, req, PipelineTeam.MEDIA, {"platforms": ["whatsapp_telegram"]}
+    )
+    service.complete(pipeline.session, media_lead, req, PipelineTeam.MEDIA)
+    event_id, _ = service.publish(pipeline.session, ai_lead, req, open_registration=True)
+    pipeline.session.commit()
+
+    event = pipeline.session.get(Events, event_id)
+    assert event is not None
+
+    # 1. update_full_event with moving dates exercises booking_lock + check_bookable + FollowUps
+    update_payload = UpdateEventModel(
+        event=Events_model(
+            name="Moved Workshop",
+            description=event.description or "desc",
+            location_type=event.location_type.value,
+            location=event.location,
+            start_datetime=datetime(2026, 7, 23, 18, 0),
+            end_datetime=datetime(2026, 7, 24, 20, 0),
+            status=event.status.value,
+            image_url=event.image_url,
+            is_official=event.is_official,
+            level=event.level.value if event.level else None,
+        ),
+        actions=[
+            event_actions_model(
+                action_id=pipeline.tier["department_action_id"], ar_action_name="Dept", department_id=ai.id
+            ),
+            event_actions_model(action_id=pipeline.tier["member_action_id"], ar_action_name="Member"),
+        ],
+        attendance_points=25,
+    )
+    updated, edit_fu = events_service.update_full_event(pipeline.session, event_id, update_payload, ai_lead)
+    assert updated.name == "Moved Workshop"
+    assert edit_fu.notion == [req]
+    assert edit_fu.calendar == [req.id]
+    assert edit_fu.refresh_points_cache is True
+
+    # 2. update_event_status: cancel -> FollowUps has notion, calendar, reset_cache
+    cancelled, cancel_fu, google_sync = events_service.update_event_status(
+        pipeline.session, event_id, UpdateEventStatus_model(status="cancelled"), ai_lead
+    )
+    assert cancelled.status == EventsStatus.CANCELLED
+    assert cancel_fu.notion == [req] and cancel_fu.calendar == [req.id] and cancel_fu.reset_cache is True
+    assert google_sync is None
+
+    # 3. update_event_status: restore -> holds booking_lock, calls check_bookable, returns FollowUps
+    restored, restore_fu, _ = events_service.update_event_status(
+        pipeline.session, event_id, UpdateEventStatus_model(status="published", open_registration=True), ai_lead
+    )
+    assert restored.status == EventsStatus.PUBLISHED
+    assert restore_fu.notion == [req] and restore_fu.calendar == [req.id] and restore_fu.reset_cache is True

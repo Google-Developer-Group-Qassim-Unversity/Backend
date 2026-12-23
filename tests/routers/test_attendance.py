@@ -112,7 +112,7 @@ def test_edit_attendance_points_is_absolute_and_event_scoped(admin_client, db_se
     from app.DB.schema import Modifications
 
     refresh = Mock()
-    monkeypatch.setattr("app.routers.events.refresh_attendance_points_cache", refresh)
+    monkeypatch.setattr("app.leaderboard_cache.refresh_attendance_points_cache", refresh)
     event_id = create_attendance_ready_event(admin_client)
     other_id = create_attendance_ready_event(admin_client, name="Other event")
     log = log_queries.get_attendable_logs(db_session, event_id)
@@ -155,7 +155,7 @@ def test_edit_attendance_points_is_absolute_and_event_scoped(admin_client, db_se
 def test_edit_attendance_points_back_to_base_removes_adjustment(admin_client, db_session, seed_refs, monkeypatch):
     from app.DB.schema import Modifications
 
-    monkeypatch.setattr("app.routers.events.refresh_attendance_points_cache", lambda: None)
+    monkeypatch.setattr("app.leaderboard_cache.refresh_attendance_points_cache", lambda: None)
     event_id = create_attendance_ready_event(admin_client)
     details = admin_client.get(f"/events/{event_id}/details").json()
     payload = {"event": details["event"], "actions": details["actions"], "attendance_points": 25}
