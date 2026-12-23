@@ -15,7 +15,7 @@ from app.config import MissingSettingError, config
 logger = logging.getLogger(__name__)
 
 
-def reset_leaderboard_cache(*, tag: str | None = None, timeout: float = 30.0) -> dict:
+def reset_leaderboard_cache(*, tag: str | None = None, timeout: float = 2.0) -> dict:
     """Reset the leaderboard data cache, optionally limited to a tag.
 
     Returns:

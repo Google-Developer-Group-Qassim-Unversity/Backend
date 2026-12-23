@@ -43,6 +43,7 @@ from app.config import config
 from app.exceptions import DepartmentForbidden, IncompleteRequest, NotFound, PipelineConflict
 from app.services import event_briefs
 from app.services import event_deliverables
+from app.services.event_follow_ups import FollowUps
 from app.services import event_pipeline_clock as clock
 from app.services import google_meet
 from app.services import pipeline_history as history
@@ -529,10 +530,10 @@ def book(
     start: date,
     end: date,
     bumps: dict[str, BumpOutcome] | None = None,
-) -> tuple[EventRequests, list[EventRequests], list[PendingEmail | None]]:
+) -> tuple[EventRequests, FollowUps]:
     """Create a draft holding ``start``..``end`` for 24 hours. Call inside ``booking_lock``.
 
-    Returns the request, the requests it bumped (see ``bump``) and their emails.
+    Returns the request and its post-commit ``FollowUps`` (including bumped requests).
     """
     require_request_for(caller, department_id)
     if session.get(Departments, department_id) is None:
@@ -559,7 +560,7 @@ def book(
     _changed(session, request)
     logger.info("Request %s booked %s..%s for department %s", request.id, start, end, department_id)
     emails = [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
-    return request, bumped, emails
+    return request, FollowUps(emails=emails, notion=list(bumped), calendar=[*(r.id for r in bumped), request.id])
 
 
 def redate(
@@ -569,14 +570,13 @@ def redate(
     start: date,
     end: date,
     bumps: dict[str, BumpOutcome] | None = None,
-) -> tuple[list[EventRequests], list[PendingEmail | None]]:
+) -> FollowUps:
     """Give a request new dates. Call inside ``booking_lock``.
 
     A draft gets a fresh 24-hour hold. A request that lost its dates can be
     re-dated by anyone holding ``pipeline.request`` for its department; moving
     dates on a request that still holds them requires ``pipeline.redate`` (dept)
-    or ``pipeline.redate_any`` (club). Returns the requests it bumped and their
-    emails.
+    or ``pipeline.redate_any`` (club). Returns post-commit ``FollowUps``.
     """
     if request.stage in (EventRequestStage.PUBLISHED, EventRequestStage.CANCELLED):
         raise PipelineConflict("not_redatable", "This request can no longer change its dates")
@@ -690,7 +690,14 @@ def redate(
     _changed(session, request)
     session.flush()
     logger.info("Request %s re-dated to %s..%s", request.id, start, end)
-    return bumped, emails
+    meet_sync: list[tuple[str, dict, str, str | None]] = []
+    if (old_start, old_end) != (request.start_date, request.end_date):
+        if logistics is not None and logistics.deliverable and logistics.deliverable.get("meet_event_id"):
+            title, description = meet_title(request, logistics)
+            meet_sync.append((request.id, dict(logistics.deliverable), title, description))
+    return FollowUps(
+        emails=emails, notion=[*bumped, request], calendar=[*(r.id for r in bumped), request.id], meet_sync=meet_sync
+    )
 
 
 def can_cancel_for(caller: Caller, department_id: int) -> bool:
@@ -706,13 +713,12 @@ def can_cancel(caller: Caller, request: EventRequests) -> bool:
     )
 
 
-def cancel(session: Session, caller: Caller, request: EventRequests) -> list[PendingEmail | None]:
+def cancel(session: Session, caller: Caller, request: EventRequests) -> FollowUps:
     """Drop a request, wherever it is in the pipeline.
 
     It gives up its dates, so the days are free again, and stops every team's
     work on it: each team it had reached is told, and Design's Notion card says
     it was cancelled. It stays readable until someone deletes it for good.
-    Returns the teams' emails, to send once this commits.
     """
     if not can_cancel_for(caller, request.department_id):
         raise DepartmentForbidden(request.department_id)
@@ -755,31 +761,32 @@ def cancel(session: Session, caller: Caller, request: EventRequests) -> list[Pen
     pipeline_event.drop(session, request)
     session.flush()
     logger.info("Request %s cancelled at %s by member %s", request.id, was.value, caller.member.id)
-    return emails
+    return FollowUps(emails=emails, notion=[request], calendar=[request.id])
 
 
 def can_delete(caller: Caller, request: EventRequests) -> bool:
     return request.stage == EventRequestStage.CANCELLED and can_cancel_for(caller, request.department_id)
 
 
-def delete(session: Session, caller: Caller, request: EventRequests) -> str | None:
+def delete(session: Session, caller: Caller, request: EventRequests) -> FollowUps:
     """Delete a cancelled request for good. Its history stays, with this as the last entry.
 
-    Returns the id of Design's Notion card, if it had one, to move to the trash
-    once this commits.
+    Queues moving Design's Notion card to the trash and clearing any pending
+    calendar entry once this commits.
     """
     if not can_cancel_for(caller, request.department_id):
         raise DepartmentForbidden(request.department_id)
     if not can_delete(caller, request):
         raise PipelineConflict("not_cancelled", "Only a cancelled request can be deleted; cancel it first")
+    request_id = request.id
     design = get_task(request, PipelineTeam.DESIGN)
     page_id = design.notion_page_id if design else None
     history.record(session, PipelineHistoryAction.REQUEST_DELETED, caller.member, request)
     # Cancelling took its entry off already; this only matters if that write is still pending.
     _changed(session, request)
     queries.delete_request(session, request)
-    logger.info("Request %s deleted by member %s", request.id, caller.member.id)
-    return page_id
+    logger.info("Request %s deleted by member %s", request_id, caller.member.id)
+    return FollowUps(trash_notion_pages=[page_id] if page_id else [], calendar=[request_id])
 
 
 # --------------------------------------------------------------------------- details
@@ -799,7 +806,7 @@ def partner_options(session: Session) -> Sequence[Departments]:
     return [] if semester is None else department_queries.get_semester_departments(session, semester.id)
 
 
-def update_details(session: Session, caller: Caller, request: EventRequests, fields: dict) -> None:
+def update_details(session: Session, caller: Caller, request: EventRequests, fields: dict) -> FollowUps:
     """Save any subset of the event details. Nothing is required until submit."""
     require_request_for(caller, request.department_id)
     if not can_edit(caller, request):
@@ -834,6 +841,7 @@ def update_details(session: Session, caller: Caller, request: EventRequests, fie
     history.record(session, PipelineHistoryAction.DETAILS_EDITED, caller.member, request)
     _changed(session, request)
     session.flush()
+    return FollowUps(notion=[request], calendar=[request.id])
 
 
 def check_official_eligibility(
@@ -957,7 +965,7 @@ def ensure_task(session: Session, request: EventRequests, team: PipelineTeam) ->
     return task
 
 
-def save_brief(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, brief: dict) -> None:
+def save_brief(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, brief: dict) -> FollowUps:
     """Save a draft brief as it is. Submit checks it."""
     require_request_for(caller, request.department_id)
     if team not in BRIEF_TEAMS:
@@ -970,13 +978,14 @@ def save_brief(session: Session, caller: Caller, request: EventRequests, team: P
     history.record(session, PipelineHistoryAction.BRIEF_EDITED, caller.member, request, {"team": team.value})
     _changed(session, request)
     session.flush()
+    return FollowUps(notion=[request], calendar=[request.id])
 
 
-def submit(session: Session, caller: Caller, request: EventRequests) -> list[PendingEmail | None]:
+def submit(session: Session, caller: Caller, request: EventRequests) -> FollowUps:
     """Send a complete draft to Design and Logistics at the same moment.
 
     From here on the dates stay taken without a hold. Both teams get a
-    notification; returns their emails, to send once this commits.
+    notification and email once this commits.
     """
     require_request_for(caller, request.department_id)
     if request.stage != EventRequestStage.DRAFT:
@@ -1006,9 +1015,10 @@ def submit(session: Session, caller: Caller, request: EventRequests) -> list[Pen
     _changed(session, request)
     session.flush()
     logger.info("Request %s submitted to Design and Logistics", request.id)
-    return [
+    emails = [
         reach_team(session, caller, request, team, PipelineNotificationKind.REQUEST_RECEIVED) for team in BRIEF_TEAMS
     ]
+    return FollowUps(emails=emails, notion=[request], calendar=[request.id])
 
 
 def reach_team(
@@ -1053,7 +1063,7 @@ def can_return(session: Session, caller: Caller, request: EventRequests) -> bool
     )
 
 
-def return_request(session: Session, caller: Caller, request: EventRequests, notes: str) -> PendingEmail | None:
+def return_request(session: Session, caller: Caller, request: EventRequests, notes: str) -> FollowUps:
     if not can_return(session, caller, request):
         require_team(session, caller, PipelineTeam.DESIGN)
         raise PipelineConflict("cannot_return", "Design can return a request once, within two days of receiving it")
@@ -1072,9 +1082,10 @@ def return_request(session: Session, caller: Caller, request: EventRequests, not
     _changed(session, request)
     session.flush()
     logger.info("Request %s returned by Design", request.id)
-    return notifications.department_email(
+    email = notifications.department_email(
         session, request.department_id, request, PipelineNotificationKind.RETURNED, caller.member, notes
     )
+    return FollowUps(emails=[email], notion=[request], calendar=[request.id])
 
 
 def late_days(due: datetime, now: datetime) -> int:
@@ -1116,7 +1127,7 @@ def get_penalty(session: Session, request: EventRequests) -> PipelinePenalties |
     return session.scalar(select(PipelinePenalties).where(PipelinePenalties.request_id == request.id))
 
 
-def resubmit(session: Session, caller: Caller, request: EventRequests) -> PendingEmail | None:
+def resubmit(session: Session, caller: Caller, request: EventRequests) -> FollowUps:
     """The team fixed its returned request; it goes back to Design. Late costs points."""
     require_request_for(caller, request.department_id)
     if request.stage != EventRequestStage.RETURNED:
@@ -1143,7 +1154,8 @@ def resubmit(session: Session, caller: Caller, request: EventRequests) -> Pendin
     _changed(session, request)
     session.flush()
     logger.info("Request %s resubmitted to Design", request.id)
-    return reach_team(session, caller, request, PipelineTeam.DESIGN, PipelineNotificationKind.REQUEST_RECEIVED)
+    email = reach_team(session, caller, request, PipelineTeam.DESIGN, PipelineNotificationKind.REQUEST_RECEIVED)
+    return FollowUps(emails=[email], notion=[request], calendar=[request.id])
 
 
 # While the teams are working on it (plus post-publish revisions when a task was reopened).
@@ -1172,10 +1184,14 @@ def _require_open_task(session: Session, caller: Caller, request: EventRequests,
 
 def save_deliverable(
     session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, deliverable: dict
-) -> None:
+) -> FollowUps:
     """Save Logistics' confirmation or Media's shares as a draft, while the part is open. Finishing checks it.
 
     Design hands over its poster through its own upload instead.
+
+    Decision: saving a draft deliverable intentionally triggers no Notion,
+    calendar, Meet, or cache sync. Deliverables remain editable drafts until
+    ``complete()`` validates and applies them to the request and event.
     """
     if team not in (PipelineTeam.LOGISTICS, PipelineTeam.MEDIA):
         raise PipelineConflict("no_form", f"The {team.value} team hands over no form", 422)
@@ -1188,6 +1204,7 @@ def save_deliverable(
     if team == PipelineTeam.LOGISTICS:
         history.record(session, PipelineHistoryAction.CONFIRMATION_EDITED, caller.member, request)
     session.flush()
+    return FollowUps()
 
 
 # --------------------------------------------------------------------------- Meet links
@@ -1265,6 +1282,37 @@ def set_meet_link(
     return replaced, push_kicked
 
 
+def generate_meet_link(session: Session, caller: Caller, request_id: str) -> tuple[EventRequests, FollowUps]:
+    """Create a Meet room outside any DB lock, then lock and attach it to the request.
+
+    Commits inside the lock so any DB failure rolls back and drops the stray
+    calendar event; the caller passes the returned ``FollowUps`` to
+    ``finish(..., commit=False)``.
+    """
+    request = get_request_for(session, caller, request_id)
+    schedule = check_meet_generation(session, caller, request)
+    title, description = meet_title(request, get_task(request, PipelineTeam.LOGISTICS))
+    cohost_emails = [request.presenter_email] if request.presenter_email else ()
+    try:
+        meeting = google_meet.create_meeting(title, description, schedule, cohost_emails=cohost_emails)
+    except google_meet.MeetError as error:
+        logger.error("Request %s: Google refused the Meet link (%s)", request_id, error)
+        raise PipelineConflict("meet_failed", f"Google could not create the link: {error}", 502) from error
+    try:
+        request = get_request_for(session, caller, request_id, lock=True)
+        replaced, push_kicked = set_meet_link(session, caller, request, meeting)
+        is_published = request.stage == EventRequestStage.PUBLISHED
+        session.commit()
+    except Exception:
+        session.rollback()
+        # Nothing refers to the event any more; a stray one on the calendar would only confuse.
+        drop_meeting(meeting.event_id)
+        raise
+    return request, FollowUps(
+        drop_meet=[replaced] if replaced else [], calendar=[request.id], push=push_kicked, reset_cache=is_published
+    )
+
+
 def drop_meeting(event_id: str | None) -> None:
     """Delete a Google Meet calendar event that the confirmation no longer points at. Best effort."""
     if not event_id:
@@ -1332,7 +1380,7 @@ def check_poster_upload(session: Session, caller: Caller, request: EventRequests
         raise PipelineConflict("cannot_upload_poster", f"The request is {request.stage.value}; its poster is final")
 
 
-def set_poster(session: Session, caller: Caller, request: EventRequests, url: str) -> list[PendingEmail | None]:
+def set_poster(session: Session, caller: Caller, request: EventRequests, url: str) -> FollowUps:
     """Design's deliverable: the poster, already stored. Syncs the draft or live event immediately."""
     check_poster_upload(session, caller, request)
     task = get_task(request, PipelineTeam.DESIGN)
@@ -1375,7 +1423,9 @@ def set_poster(session: Session, caller: Caller, request: EventRequests, url: st
     _changed(session, request)
     session.flush()
     logger.info("Request %s: Design uploaded the poster %s", request.id, url)
-    return emails
+    return FollowUps(
+        emails=emails, notion=[request], calendar=[request.id], reset_cache=request.stage == EventRequestStage.PUBLISHED
+    )
 
 
 def can_upload_template(caller: Caller, request: EventRequests) -> bool:
@@ -1391,7 +1441,9 @@ def check_template_upload(session: Session, caller: Caller, request: EventReques
         raise PipelineConflict("cannot_upload_template", "The template can't change any more")
 
 
-def set_template(session: Session, caller: Caller, request: EventRequests, url: str | None, name: str | None) -> None:
+def set_template(
+    session: Session, caller: Caller, request: EventRequests, url: str | None, name: str | None
+) -> FollowUps:
     """Design's presentation template: a stored file (with its name) or a link; ``None`` removes it."""
     check_template_upload(session, caller, request)
     task = get_task(request, PipelineTeam.DESIGN)
@@ -1404,13 +1456,16 @@ def set_template(session: Session, caller: Caller, request: EventRequests, url: 
     _changed(session, request)
     session.flush()
     logger.info("Request %s: Design %s the template", request.id, "set" if url else "removed")
+    return FollowUps(refresh_points_cache=request.stage == EventRequestStage.PUBLISHED)
 
 
 def can_tick(caller: Caller, request: EventRequests, team: PipelineTeam) -> bool:
     return caller.access.can(TEAM_PERMS[team]) and pipeline_kpi.can_tick(request, team)
 
 
-def tick(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, item: str, done: bool) -> None:
+def tick(
+    session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, item: str, done: bool
+) -> FollowUps:
     """The team ticks (or unticks) one of its extras; a published event's points follow."""
     require_team(session, caller, team)
     pipeline_kpi.set_tick(request, team, item, done, caller.member)
@@ -1418,6 +1473,7 @@ def tick(session: Session, caller: Caller, request: EventRequests, team: Pipelin
     _changed(session, request)
     session.flush()
     logger.info("Request %s: %s %s '%s'", request.id, team.value, "ticked" if done else "unticked", item)
+    return FollowUps(refresh_points_cache=request.stage == EventRequestStage.PUBLISHED)
 
 
 def _apply_confirmation(
@@ -1476,7 +1532,7 @@ def _apply_confirmation(
     )
 
 
-def complete(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam) -> list[PendingEmail | None]:
+def complete(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam) -> FollowUps:
     """A team finishes its part. Design done sends the request to Media; all three done makes it ready.
 
     Design finishes once it has uploaded the poster; Media's shares must
@@ -1488,6 +1544,9 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
     _require_open_task(session, caller, request, team)
     now = clock.now()
     task = get_task(request, team)
+    old_meet_event_id = (
+        (task.deliverable or {}).get("meet_event_id") if team == PipelineTeam.LOGISTICS and task is not None else None
+    )
     emails: list[PendingEmail | None] = []
     if team == PipelineTeam.LOGISTICS:
         emails.append(_apply_confirmation(session, caller, request, task))  # type: ignore[arg-type]
@@ -1547,7 +1606,26 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
     _changed(session, request)
     session.flush()
     logger.info("Request %s: %s done", request.id, team.value)
-    return emails
+    drop_meet: list[str] = []
+    meet_sync: list[tuple[str, dict, str, str | None]] = []
+    is_logistics_published = False
+    if team == PipelineTeam.LOGISTICS:
+        new_meet_event_id = (task.deliverable or {}).get("meet_event_id") if task is not None else None
+        if old_meet_event_id and old_meet_event_id != new_meet_event_id:
+            drop_meet.append(old_meet_event_id)
+        if task is not None and task.deliverable and new_meet_event_id:
+            title, description = meet_title(request, task)
+            meet_sync.append((request.id, dict(task.deliverable), title, description))
+        is_logistics_published = request.stage == EventRequestStage.PUBLISHED
+    return FollowUps(
+        emails=emails,
+        notion=[request],
+        calendar=[request.id],
+        meet_sync=meet_sync,
+        drop_meet=drop_meet,
+        push=is_logistics_published,
+        reset_cache=is_logistics_published,
+    )
 
 
 def inbox(session: Session, caller: Caller, team: PipelineTeam | None) -> list[tuple[EventRequests, EventRequestTasks]]:
@@ -1577,8 +1655,14 @@ def can_edit_event(caller: Caller, request: EventRequests) -> bool:
     return caller.access.can(Perm.PIPELINE_EDIT_EVENT_SETTINGS, request.department_id) and pipeline_event.holds(request)
 
 
-def save_event_settings(session: Session, caller: Caller, request: EventRequests, changes: dict) -> None:
-    """Set the draft event's level and who sees its meeting link."""
+def save_event_settings(session: Session, caller: Caller, request: EventRequests, changes: dict) -> FollowUps:
+    """Set the draft event's level and who sees its meeting link.
+
+    Decision: saving draft event settings intentionally triggers no Notion,
+    calendar, or cache sync. Neither ``level`` nor ``meeting_url_visibility``
+    appears on Design's Notion card or Google Calendar, and the event is still
+    an unpublished draft excluded from the Website cache.
+    """
     caller.access.require(Perm.PIPELINE_EDIT_EVENT_SETTINGS, request.department_id)
     if not can_edit_event(caller, request):
         if request.event_id is None:
@@ -1588,6 +1672,7 @@ def save_event_settings(session: Session, caller: Caller, request: EventRequests
     if changed:
         history.record(session, PipelineHistoryAction.DETAILS_EDITED, caller.member, request, {"event": changed})
     session.flush()
+    return FollowUps()
 
 
 # --------------------------------------------------------------------------- publish
@@ -1607,7 +1692,9 @@ def can_publish(caller: Caller, request: EventRequests) -> bool:
     return can_publish_early(caller, request)
 
 
-def publish(session: Session, caller: Caller, request: EventRequests, open_registration: bool = True) -> int:
+def publish(
+    session: Session, caller: Caller, request: EventRequests, open_registration: bool = True
+) -> tuple[int, FollowUps]:
     """Publish the request's event: the draft it has had since submit goes public, open, as it is.
 
     Everything on it came from the request and what the teams handed over
@@ -1677,4 +1764,4 @@ def publish(session: Session, caller: Caller, request: EventRequests, open_regis
     logger.info(
         "Request %s published as event %s by member %s (early=%s)", request.id, event.id, caller.member.id, early
     )
-    return event.id
+    return event.id, FollowUps(notion=[request], calendar=[request.id], reset_cache=True)
