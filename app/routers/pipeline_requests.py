@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 import uuid
 
 from sqlalchemy.orm import object_session
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile, status
 
 from app.DB import event_pipeline as queries
 from app.DB.schema import (
@@ -62,6 +62,7 @@ from app.services import event_briefs
 from app.services import event_deliverables
 from app.services import event_pipeline as service
 from app.services import event_pipeline_clock as clock
+from app.services import event_qr
 from app.services import google_meet
 from app.services import pipeline_amendment
 from app.services import pipeline_calendar
@@ -204,6 +205,7 @@ def request_event(session, request: EventRequests) -> RequestEvent | None:
         image_url=event.image_url,
         meeting_url=event.meeting_url,
         is_official=bool(event.is_official),
+        public_url=event_qr.event_public_url(event.id),
         **pipeline_event.settings(session, event),
     )
 
@@ -273,6 +275,7 @@ def detail(session, caller: Caller, request: EventRequests) -> EventRequestDetai
         submitted_at=request.submitted_at,
         updated_at=request.updated_at,
         event_id=request.event_id,
+        event_url=event_qr.event_public_url(request.event_id) if request.event_id is not None else None,
         event=request_event(session, request),
         can_edit=service.can_edit(caller, request),
         tasks=[task_response(request, task, caller) for task in request.tasks],
@@ -775,3 +778,21 @@ def publish_event_request(
     except Exception as cache_error:
         logger.error(cache_error)
     return detail(session, caller, request)
+
+
+@router.get("/{request_id}/qr", status_code=status.HTTP_200_OK, response_class=Response)
+def get_event_request_qr(
+    request_id: str, session: DB, caller: CurrentCaller, format: Annotated[Literal["png", "svg"], Query()] = "png"
+):
+    """Download a scannable QR code pointing to the request's public event page."""
+    request = service.get_request_for(session, caller, request_id)
+    if request.event_id is None:
+        raise PipelineConflict(
+            "no_event", "Submit the request first to generate an event link and QR code", status.HTTP_409_CONFLICT
+        )
+    payload, media_type = event_qr.render_event_qr(request.event_id, fmt=format)
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'inline; filename="event-{request.event_id}-qr.{format}"'},
+    )

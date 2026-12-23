@@ -84,16 +84,35 @@ def test_submit_creates_the_card_with_the_brief(pipeline, board, world):
     assert props["Where"]["select"]["name"] == "Hybrid"
     assert props["Requested by"]["rich_text"][0]["text"]["content"].startswith("Leader")
     assert props["Request"]["url"].endswith(f"/pipeline/requests/{request_id}")
+    detail = pipeline.client.get(f"/pipeline/requests/{request_id}").json()
+    expected_event_url = detail["event_url"]
+    assert expected_event_url is not None and expected_event_url.endswith(f"/events/{detail['event_id']}")
+    assert detail["event"]["public_url"] == expected_event_url
+    assert props["Event link"]["url"] == expected_event_url
     assert "Designer" not in props  # theirs
-    # The body is one synced block holding the brief.
+    # The body is one synced block holding the brief, event link, and QR image.
     [block] = created["children"]
     assert block["type"] == "synced_block"
+    children = block["synced_block"]["children"]
     body = " ".join(
-        piece["text"]["content"]
-        for child in block["synced_block"]["children"]
-        for piece in child[child["type"]].get("rich_text", [])
+        piece["text"]["content"] for child in children for piece in child[child["type"]].get("rich_text", [])
     )
     assert "A robot" in body and "Join us" in body and "Leader" in body
+    assert expected_event_url in body
+    qr_images = [c for c in children if c["type"] == "image"]
+    assert len(qr_images) == 1
+    assert qr_images[0]["image"]["external"]["url"].endswith(f"/event-qr/event-{detail['event_id']}.png")
+
+    # QR endpoint returns valid PNG and SVG for the submitted request
+    png_resp = pipeline.client.get(f"/pipeline/requests/{request_id}/qr")
+    assert png_resp.status_code == 200
+    assert png_resp.headers["content-type"] == "image/png"
+    assert png_resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+    svg_resp = pipeline.client.get(f"/pipeline/requests/{request_id}/qr?format=svg")
+    assert svg_resp.status_code == 200
+    assert svg_resp.headers["content-type"] == "image/svg+xml"
+    assert b"<svg" in svg_resp.content
 
     persist(request_id)
     task = design_task(pipeline, request_id)

@@ -278,6 +278,7 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "POST /pipeline/requests": "admin.access",
     "GET /pipeline/requests": "admin.access",
     "GET /pipeline/requests/{request_id}": "admin.access",
+    "GET /pipeline/requests/{request_id}/qr": "admin.access",
     "PUT /pipeline/requests/{request_id}/dates": "admin.access",
     "PUT /pipeline/requests/{request_id}/details": "admin.access",
     "PUT /pipeline/requests/{request_id}/event": "admin.access",

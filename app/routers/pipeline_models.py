@@ -333,6 +333,7 @@ class RequestEvent(BaseModel):
     meeting_url_visibility: Literal["public", "accepted", "hidden"]
     # Whether the event takes registrations at all (the request's registration is not "none").
     takes_registrations: bool
+    public_url: str | None = None
 
 
 class EventSettingsRequest(BaseModel):
@@ -398,6 +399,8 @@ class EventRequestDetail(EventRequestSummary):
     submitted_at: UtcDateTime | None
     updated_at: UtcDateTime
     event_id: int | None
+    # Public Website URL for the event once created at submit (Row 3 / GDG-49).
+    event_url: str | None = None
     # The event, from submit on (``event_id`` is set then too); null before the first submit.
     event: RequestEvent | None = None
     can_edit: bool
