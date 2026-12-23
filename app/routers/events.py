@@ -64,6 +64,7 @@ from app.DB.schema import (
     Events,
     EventHistoryAction,
     EventRequests,
+    EventRequestLocationScope,
     EventRequestStage,
     EventsLocationType,
     EventsMeetingUrlVisibility,
@@ -439,6 +440,15 @@ def update_event(
             )
 
         linked_request = pipeline_queries.get_request_for_event(session, event_id)
+        if (
+            bool(event_data.event.is_official)
+            and linked_request is not None
+            and linked_request.location_scope == EventRequestLocationScope.OUTSIDE
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Official events must be on-site at the university (off-campus events cannot be marked official)",
+            )
         is_linked_published = linked_request is not None and linked_request.stage == EventRequestStage.PUBLISHED
         new_start_date = event_data.event.start_datetime.date()
         new_end_date = event_data.event.end_datetime.date()

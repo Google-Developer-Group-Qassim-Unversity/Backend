@@ -119,3 +119,69 @@ def test_pipeline_blocks_official_for_online_or_off_campus_requests(pipeline):
     bad_confirm = pipeline.client.post(f"/pipeline/requests/{official_id}/tasks/logistics/complete")
     assert bad_confirm.status_code == 422
     assert bad_confirm.json()["code"] == "official_not_allowed"
+
+
+def test_redate_and_direct_event_edit_cannot_bypass_official_rules(pipeline):
+    from tests.pipeline_support import finish
+
+    design, logistics, media = (pipeline.department(n) for n in ("Design", "Logistics", "Media"))
+    ai = pipeline.department("AI")
+    ai_leader = pipeline.officer(ai)
+    admin = pipeline.person("Admin")
+    pipeline.sign_in(ai_leader)
+
+    # 1. Submitted hybrid official event (2026-07-20 on_site, 2026-07-21 online)
+    # cannot be redated to keep only the online day.
+    hybrid_id = book_complete(pipeline, ai)
+    assert submit(pipeline, hybrid_id).status_code == 200
+    pipeline.sign_in(admin, super_admin=True)
+    bad_redate = pipeline.client.put(
+        f"/pipeline/requests/{hybrid_id}/dates", json={"start_date": "2026-07-21", "end_date": "2026-07-21"}
+    )
+    assert bad_redate.status_code == 422
+    assert bad_redate.json()["code"] == "official_not_allowed"
+
+    # 2. A published off-campus event cannot be flipped to is_official=1 via PUT /events/{id}.
+    assert pipeline.client.post(f"/pipeline/requests/{hybrid_id}/cancel").status_code == 200
+    outside_id = book_complete(pipeline, ai)
+    assert (
+        pipeline.client.put(
+            f"/pipeline/requests/{outside_id}/details",
+            json={**COMPLETE_DETAILS, **pipeline.tier, "location_scope": "outside", "is_official": False},
+        ).status_code
+        == 200
+    )
+    assert submit(pipeline, outside_id).status_code == 200
+    for team in ("design", "logistics", "media"):
+        assert finish(pipeline, outside_id, team).status_code == 200
+    pub = pipeline.client.post(f"/pipeline/requests/{outside_id}/publish")
+    assert pub.status_code == 200, pub.text
+    event_id = pub.json()["event_id"]
+
+    details = pipeline.client.get(f"/events/{event_id}/details").json()
+    ev = details["event"]
+    update_payload = {
+        "event": {
+            "name": ev["name"],
+            "description": ev["description"],
+            "location_type": ev["location_type"],
+            "location": ev["location"],
+            "start_datetime": ev["start_datetime"],
+            "end_datetime": ev["end_datetime"],
+            "status": ev["status"],
+            "level": ev["level"],
+            "image_url": ev["image_url"],
+            "is_official": 1,
+        },
+        "actions": [
+            {
+                "action_id": a["action_id"],
+                "ar_action_name": a["ar_action_name"],
+                **({"department_id": a["department_id"]} if a.get("department_id") else {}),
+            }
+            for a in details["actions"]
+        ],
+    }
+    bad_edit = pipeline.client.put(f"/events/{event_id}", json=update_payload)
+    assert bad_edit.status_code == 422
+    assert "off-campus" in bad_edit.json()["detail"].lower()

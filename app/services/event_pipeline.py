@@ -617,6 +617,7 @@ def redate(
             for day_key in new_days:
                 kept.setdefault(day_key, fallback)
         request.day_modes = kept or None
+    check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
     # Keep Logistics' saved confirmation dates aligned so draft/event projection never drifts.
     logistics = get_task(request, PipelineTeam.LOGISTICS)
     if logistics is not None and logistics.deliverable is not None:
@@ -1607,6 +1608,7 @@ def publish(session: Session, caller: Caller, request: EventRequests, open_regis
         raise PipelineConflict("not_ready", "Only a request every team has finished can be published")
     if request.start_date is None:
         raise PipelineConflict("no_dates", "This request has no dates")
+    check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
     if request.department_action_id is None or request.member_action_id is None:
         raise PipelineConflict("no_points_tier", "Pick the points tier in the request's details first")
     check_points_tier(session, request.department_action_id, request.member_action_id)
