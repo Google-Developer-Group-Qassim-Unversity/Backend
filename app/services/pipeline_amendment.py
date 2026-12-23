@@ -39,6 +39,7 @@ from app.services import (
     pipeline_notifications as notifications,
     pipeline_notion as notion,
 )
+from app.services.event_follow_ups import FollowUps
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.dependencies import Caller
 from app.services.pipeline_notifications import PendingEmail
@@ -276,18 +277,6 @@ def _split_location(location: str | None) -> tuple[str | None, str | None]:
     return parts[0] or None, None
 
 
-@dataclass
-class AmendResult:
-    bumped: list[EventRequests] = field(default_factory=list)
-    emails: list[PendingEmail | None] = field(default_factory=list)
-    push_kicked: bool = False
-    meet_sync: tuple[str, dict, str, str | None] | None = None
-    meet_room_sync: tuple[str, str | None, str | None] | None = None
-    dropped_meet_event_id: str | None = None
-    cache_reset: bool = False
-    points_cache_refresh: bool = False
-
-
 def _utc_iso(dt) -> str:
     """Serialize naive UTC timestamps with a trailing Z so browsers never parse them as local time."""
     text = dt.isoformat()
@@ -311,7 +300,7 @@ def _stage_after_reopen(stage: EventRequestStage, reopened: set[PipelineTeam]) -
 # --------------------------------------------------------------------------- amend
 
 
-def amend(session: Session, caller: Caller, request: EventRequests, fields: dict) -> AmendResult:
+def amend(session: Session, caller: Caller, request: EventRequests, fields: dict) -> FollowUps:
     """Amend any subset of a submitted or published request's facts in one atomic step.
 
     Call inside ``event_pipeline.booking_lock`` whenever ``start_date`` or
@@ -550,7 +539,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
 
     asked_for_action = bool(requested_actions) and any(a != "none" for a in requested_actions.values())
     if not changes and not settings_changes and not asked_for_action:
-        return AmendResult()
+        return FollowUps()
 
     # 9. Smart impact defaults + optional caller overrides
     actor_is_logistics = caller.access.holds(Perm.PIPELINE_LOGISTICS)
@@ -741,24 +730,23 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     points_cache_refresh = is_published and any(
         c["field"] in {"points_tier", "start_date", "end_date"} for c in changes
     )
-    return AmendResult(
-        bumped=bumped,
+    return FollowUps(
         emails=emails,
-        push_kicked=push_kicked,
-        meet_sync=meet_sync,
-        meet_room_sync=meet_room_sync,
-        dropped_meet_event_id=dropped_meet_event_id,
-        cache_reset=is_published,
-        points_cache_refresh=points_cache_refresh,
+        notion=[*bumped, request],
+        calendar=[*(r.id for r in bumped), request.id],
+        meet_sync=[meet_sync] if meet_sync is not None else [],
+        meet_room_sync=[meet_room_sync] if meet_room_sync is not None else [],
+        drop_meet=[dropped_meet_event_id] if dropped_meet_event_id else [],
+        push=push_kicked,
+        reset_cache=is_published,
+        refresh_points_cache=points_cache_refresh,
     )
 
 
 # --------------------------------------------------------------------------- standalone task reopen
 
 
-def reopen_task(
-    session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, reason: str
-) -> list[PendingEmail | None]:
+def reopen_task(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, reason: str) -> FollowUps:
     """Reopen a finished team's task directly, keeping its deliverable intact."""
     if not can_reopen_tasks(caller, request):
         raise PermissionDenied(Perm.PIPELINE_REOPEN_TASKS.value)
@@ -807,7 +795,7 @@ def reopen_task(
     pipeline_calendar.mark(session, request)
     session.flush()
     logger.info("Request %s: %s task reopened by member %s", request.id, team.value, caller.member.id)
-    return emails
+    return FollowUps(emails=emails, notion=[request], calendar=[request.id])
 
 
 # --------------------------------------------------------------------------- sync back from /events edits
