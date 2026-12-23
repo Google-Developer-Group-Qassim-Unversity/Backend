@@ -354,6 +354,16 @@ def _google_meet_response(request: httpx.Request) -> httpx.Response:
             return httpx.Response(
                 200, json={"name": "spaces/jQCFfuBOdN5z", "meetingUri": MEET_URL, "meetingCode": MEET_CODE}
             )
+        if request.method == "POST" and path.startswith("/v2/spaces/") and path.endswith("/members"):
+            body = json.loads(request.content or b"{}")
+            return httpx.Response(
+                200,
+                json={
+                    "name": "spaces/jQCFfuBOdN5z/members/member-1",
+                    "email": body.get("email"),
+                    "role": body.get("role"),
+                },
+            )
         if request.method == "PATCH" and path.startswith("/v2/spaces/"):
             return httpx.Response(200, json={"name": "spaces/jQCFfuBOdN5z"})
     raise AssertionError(f"Unexpected Google call: {request.method} {request.url}")

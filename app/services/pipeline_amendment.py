@@ -282,6 +282,7 @@ class AmendResult:
     emails: list[PendingEmail | None] = field(default_factory=list)
     push_kicked: bool = False
     meet_sync: tuple[str, dict, str, str | None] | None = None
+    meet_room_sync: tuple[str, str | None, str | None] | None = None
     dropped_meet_event_id: str | None = None
     cache_reset: bool = False
     points_cache_refresh: bool = False
@@ -713,19 +714,18 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     notion.mark(session, request, reopened=("design" in reopened_teams))
     pipeline_calendar.mark(session, request)
 
-    # 15. Prepare Google Meet calendar sync if needed
+    # 15. Prepare Google Meet calendar & presenter co-host sync if needed
     meet_sync = None
-    if (
-        logistics is not None
-        and logistics.deliverable
-        and logistics.deliverable.get("meet_event_id")
-        and any(
+    meet_room_sync = None
+    if logistics is not None and logistics.deliverable and logistics.deliverable.get("meet_event_id"):
+        if any(
             c["field"] in {"start_date", "end_date", "daily_start_time", "daily_end_time", "title", "description"}
             for c in changes
-        )
-    ):
-        meet_title, meet_desc = pipeline.meet_title(request, logistics)
-        meet_sync = (request.id, dict(logistics.deliverable), meet_title, meet_desc)
+        ):
+            meet_title, meet_desc = pipeline.meet_title(request, logistics)
+            meet_sync = (request.id, dict(logistics.deliverable), meet_title, meet_desc)
+        if any(c["field"] == "presenter_email" for c in changes) and logistics.deliverable.get("meet_link"):
+            meet_room_sync = (request.id, logistics.deliverable.get("meet_link"), request.presenter_email)
 
     session.flush()
     logger.info(
@@ -745,6 +745,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
         emails=emails,
         push_kicked=push_kicked,
         meet_sync=meet_sync,
+        meet_room_sync=meet_room_sync,
         dropped_meet_event_id=dropped_meet_event_id,
         cache_reset=is_published,
         points_cache_refresh=points_cache_refresh,
@@ -902,6 +903,7 @@ class EventSyncBackResult:
     request: EventRequests
     emails: list[PendingEmail | None] = field(default_factory=list)
     meet_sync: tuple[str, dict, str, str | None] | None = None
+    meet_room_sync: tuple[str, str | None, str | None] | None = None
     dropped_meet_event_id: str | None = None
 
 
