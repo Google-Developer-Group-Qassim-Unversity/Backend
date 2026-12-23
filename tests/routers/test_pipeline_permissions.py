@@ -96,6 +96,7 @@ def test_two_departments_with_the_name_leave_the_team_unset(pipeline, dept):
             "Media",
             {
                 Perm.PIPELINE_MEDIA,
+                Perm.EVENTS_MEDIA_UPLOAD,
                 Perm.EMAILS_DIRECT,
                 Perm.EMAILS_BLAST,
                 Perm.EMAILS_LOGS,

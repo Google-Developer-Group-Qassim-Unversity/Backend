@@ -89,6 +89,8 @@ class EventsContentLinkKind(str, enum.Enum):
     SLIDES = "slides"
     RECORDING = "recording"
     OTHER = "other"
+    REPORT = "report"
+    PHOTO = "photo"
 
 
 class EventsStatus(str, enum.Enum):

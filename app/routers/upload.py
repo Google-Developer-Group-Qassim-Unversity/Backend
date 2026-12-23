@@ -2,7 +2,7 @@ import logging
 import mimetypes
 import os
 import uuid
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile, status
@@ -15,7 +15,7 @@ from app.config import config
 from app.DB import events as event_queries
 from app.DB.schema import EventContentLinks, EventHistoryAction, EventsContentLinkKind
 from app.dependencies import DB
-from app.exceptions import DriveIntegrationNotConfigured
+from app.exceptions import DriveIntegrationNotConfigured, PermissionDenied
 from app.helpers import CurrentMember
 from app.leaderboard_cache import reset_leaderboard_cache_best_effort
 from app.routers.models import (
@@ -23,6 +23,7 @@ from app.routers.models import (
     DriveStorageQuotaResponse_model,
     EventContentLink_model,
     NotFoundResponse,
+    _validate_content_label,
 )
 from app.routers.responses import AttachmentUploadResponse, UploadResponse
 from app.services import event_history, event_pipeline_clock
@@ -30,6 +31,7 @@ from app.services.push import cases as push_cases
 from app.services.push import delivery as push_delivery
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.departments import event_departments
+from app.services.permissions.dependencies import CurrentCaller
 from app.services.permissions.guards import Require, Staff
 
 
@@ -259,6 +261,155 @@ def upload_drive_slides(
         background_tasks.add_task(push_delivery.kick)
     event_queries.set_download_url(link)
     logger.info(f"Event [{event.id}] drive slide uploaded: link [{link.id}], file [{drive_file_id}]")
+    reset_leaderboard_cache_best_effort()
+    return link
+
+
+ALLOWED_REPORT_EXTENSIONS = {".pdf", ".docx", ".doc", ".pptx", ".ppt", ".xlsx"}
+ALLOWED_REPORT_CONTENT_TYPES = {
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/octet-stream",
+}
+MAX_REPORT_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB
+
+ALLOWED_PHOTO_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_PHOTO_CONTENT_TYPES = {"image/png", "image/jpeg", "image/webp"}
+MAX_PHOTO_SIZE_BYTES = 15 * 1024 * 1024  # 15 MB
+
+
+@router.post(
+    "/event-media/",
+    status_code=status.HTTP_201_CREATED,
+    response_model=EventContentLink_model,
+    responses={
+        404: {"model": NotFoundResponse, "description": "Event not found"},
+        409: {"model": ConflictResponse, "description": "A link with this label already exists"},
+        413: {"description": "File exceeds the size limit"},
+        422: {"description": "Unsupported file type or invalid label"},
+    },
+    dependencies=[Depends(Staff)],
+)
+def upload_event_media(
+    file: Annotated[UploadFile, File()],
+    event_id: Annotated[int, Query(...)],
+    kind: Annotated[Literal["report", "photo"], Query(...)],
+    session: DB,
+    caller: CurrentCaller,
+    client: R2Client,
+    label: Annotated[str | None, Query()] = None,
+    published: Annotated[bool, Query()] = False,
+):
+    """Upload a post-event report or photo to R2 and attach it as an EventContentLinks row."""
+    if not caller.access.can(Perm.EVENTS_MEDIA_UPLOAD) and not caller.access.can(Perm.EVENTS_EDIT):
+        raise PermissionDenied(Perm.EVENTS_MEDIA_UPLOAD.value)
+
+    event = event_queries.get_event_by_id(session, event_id)
+    dept_ids = frozenset(event_queries.get_event_department_ids(session, event.id))
+    if not caller.access.can(Perm.EVENTS_MEDIA_UPLOAD) and not caller.access.can_any(Perm.EVENTS_EDIT, dept_ids):
+        raise PermissionDenied(Perm.EVENTS_MEDIA_UPLOAD.value)
+
+    filename = file.filename or kind
+    ext = os.path.splitext(filename)[1].lower()
+    content_type = (file.content_type or "").lower()
+
+    if kind == "report":
+        if ext not in ALLOWED_REPORT_EXTENSIONS or (content_type and content_type not in ALLOWED_REPORT_CONTENT_TYPES):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Only report files (PDF, Word, PowerPoint, or Excel) are supported",
+            )
+        max_bytes = MAX_REPORT_SIZE_BYTES
+        prefix = f"event-reports/event-{event.id}"
+        default_label = "Report"
+    else:
+        if ext not in ALLOWED_PHOTO_EXTENSIONS or (content_type and content_type not in ALLOWED_PHOTO_CONTENT_TYPES):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Only image files (PNG, JPEG, or WebP) are supported",
+            )
+        max_bytes = MAX_PHOTO_SIZE_BYTES
+        prefix = f"event-photos/event-{event.id}"
+        default_label = "Photo"
+
+    content = file.file.read(max_bytes + 1)
+    if not content:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="Uploaded file is empty")
+    if len(content) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"File exceeds the {max_bytes // (1024 * 1024)}MB limit",
+        )
+
+    if label is not None:
+        try:
+            final_label = _validate_content_label(label)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
+        if event_queries.is_content_link_label_taken(session, event.id, final_label):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A content link with this label already exists for this event",
+            )
+    else:
+        base = clean_filename_for_label(file.filename) if file.filename else default_label
+        final_label = base
+        counter = 2
+        while event_queries.is_content_link_label_taken(session, event.id, final_label):
+            final_label = f"{base} ({counter})"
+            counter += 1
+
+    key = f"{prefix}/{uuid.uuid4()}{ext}"
+    client.put_object(
+        Bucket=config.R2_BUCKET_NAME, Key=key, Body=content, ContentType=file.content_type or "application/octet-stream"
+    )
+    url = f"{config.R2_PUBLIC_URL.rstrip('/')}/{key}"
+
+    try:
+        link = EventContentLinks(
+            event_id=event.id,
+            label=final_label,
+            url=url,
+            kind=EventsContentLinkKind(kind),
+            published=1 if published else 0,
+            published_at=event_pipeline_clock.now() if published else None,
+            created_by=caller.member.id,
+        )
+        session.add(link)
+        event_history.record(
+            session,
+            event.id,
+            EventHistoryAction.CONTENT_LINK_CHANGED,
+            caller.member,
+            {"content_link": [None, _content_link_snapshot(link)]},
+        )
+        session.commit()
+        session.refresh(link)
+    except IntegrityError as exc:
+        session.rollback()
+        try:
+            client.delete_object(Bucket=config.R2_BUCKET_NAME, Key=key)
+        except Exception:
+            pass
+        if not event_queries.is_duplicate_label_error(exc):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="A content link with this label already exists for this event"
+        )
+    except Exception:
+        session.rollback()
+        try:
+            client.delete_object(Bucket=config.R2_BUCKET_NAME, Key=key)
+        except Exception:
+            pass
+        raise
+
+    event_queries.set_download_url(link)
+    logger.info(f"Event [{event.id}] {kind} uploaded: link [{link.id}], key [{key}]")
     reset_leaderboard_cache_best_effort()
     return link
 
