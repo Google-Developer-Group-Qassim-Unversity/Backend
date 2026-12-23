@@ -75,6 +75,7 @@ class Perm(StrEnum):
     PIPELINE_EDIT_EVENT_SETTINGS = "pipeline.edit_event_settings"
     PIPELINE_EDIT_PUBLISHED = "pipeline.edit_published"
     PIPELINE_PUBLISH_EARLY = "pipeline.publish_early"
+    PIPELINE_DELETE_ANY = "pipeline.delete_any"
     # Department KPI points (GDG-59)
     KPI_VIEW = "kpi.view"
     KPI_TARGETS = "kpi.targets"
@@ -166,6 +167,7 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.PIPELINE_PUBLISH_EARLY: PermInfo(
         "club", "Publish a request before all teams finish", "نشر طلب قبل إنهاء كل الفرق"
     ),
+    Perm.PIPELINE_DELETE_ANY: PermInfo("club", "Cancel and delete any department's booking", "إلغاء وحذف حجز أي قسم"),
     Perm.KPI_VIEW: PermInfo("club", "See the teams' delivery points", "عرض نقاط تسليم الفرق"),
     Perm.KPI_TARGETS: PermInfo("club", "Set departments' monthly target points", "تحديد نقاط الهدف الشهري للأقسام"),
     Perm.MAGAZINES_MANAGE: PermInfo("club", "Manage club magazines", "إدارة مجلات النادي"),
@@ -185,7 +187,7 @@ OFFICER_ROLES: frozenset[str] = frozenset({"leader", "vp"})
 # shared and department permissions. The team is found by name (app/DB/pipeline_teams.py).
 TEAM_PERMISSIONS: dict[PipelineTeam, frozenset[Perm]] = {
     PipelineTeam.DESIGN: frozenset({Perm.PIPELINE_DESIGN}),
-    PipelineTeam.LOGISTICS: frozenset({Perm.PIPELINE_LOGISTICS, Perm.PIPELINE_BANS}),
+    PipelineTeam.LOGISTICS: frozenset({Perm.PIPELINE_LOGISTICS, Perm.PIPELINE_BANS, Perm.PIPELINE_DELETE_ANY}),
     PipelineTeam.MEDIA: frozenset(
         {Perm.PIPELINE_MEDIA, Perm.EMAILS_DIRECT, Perm.EMAILS_BLAST, Perm.EMAILS_LOGS, Perm.NOTIFICATIONS_BROADCAST}
     ),

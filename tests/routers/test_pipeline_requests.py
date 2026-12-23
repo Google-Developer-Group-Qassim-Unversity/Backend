@@ -292,3 +292,50 @@ def test_a_super_admin_keeps_one_live_hold_per_department(pipeline, world):
     response = book(pipeline, world["ai"], "2026-07-25", "2026-07-25")
     assert response.status_code == 409
     assert response.json()["code"] == "hold_exists"
+
+
+def test_logistics_and_granted_members_can_cancel_and_delete_other_departments_bookings(pipeline, world):
+    from app.DB.schema import PermissionGrants
+    from app.services.permissions.catalogue import Perm
+
+    # AI books a draft hold; Logistics can see, cancel, and permanently delete it.
+    pipeline.sign_in(world["ai_leader"])
+    request_id = book(pipeline, world["ai"]).json()["id"]
+    url = f"/pipeline/requests/{request_id}"
+
+    pipeline.sign_in(world["logistics_leader"])
+    detail = pipeline.client.get(url)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["actions"]["can_cancel"] is True
+    assert detail.json()["actions"]["can_delete"] is False
+
+    cancelled = pipeline.client.post(f"{url}/cancel")
+    assert cancelled.status_code == 200, cancelled.text
+    assert cancelled.json()["stage"] == "cancelled"
+    assert cancelled.json()["actions"]["can_delete"] is True
+
+    deleted = pipeline.client.delete(url)
+    assert deleted.status_code == 200, deleted.text
+    assert pipeline.client.get(url).status_code == 404
+
+    # A plain member without the permission is denied, and granting pipeline.delete_any enables it.
+    pipeline.sign_in(world["ai_leader"])
+    request_id_2 = book(pipeline, world["ai"]).json()["id"]
+    url_2 = f"/pipeline/requests/{request_id_2}"
+
+    helper = pipeline.join(pipeline.person("Helper"), world["cyber"])
+    pipeline.sign_in(helper)
+    assert pipeline.client.post(f"{url_2}/cancel").status_code == 403
+
+    pipeline.session.add(
+        PermissionGrants(
+            member_id=helper.id,
+            department_id=world["cyber"].id,
+            semester_id=pipeline.semester_id,
+            permission=Perm.PIPELINE_DELETE_ANY.value,
+            granted_by=world["ai_leader"].id,
+        )
+    )
+    pipeline.session.flush()
+    assert pipeline.client.post(f"{url_2}/cancel").status_code == 200
+    assert pipeline.client.delete(url_2).status_code == 200

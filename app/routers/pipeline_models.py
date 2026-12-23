@@ -289,7 +289,7 @@ class RequestActions(BaseModel):
     can_upload_poster: bool = False
     # Logistics can have a Meet link made on the club's calendar while it confirms (needs the organizer account set up).
     can_generate_meet: bool = False
-    # The requesting department drops it at any stage before publish, then deletes it for good.
+    # The requesting department (or a ``pipeline.delete_any`` holder) drops it before publish, then deletes it for good.
     can_cancel: bool = False
     can_delete: bool = False
     # Anyone holding ``pipeline.edit_event_settings`` sets its draft event's own settings.

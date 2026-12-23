@@ -178,6 +178,7 @@ CLUB_OVERSIGHT_PERMS = (
     Perm.PIPELINE_EDIT_CONFIRMATION,
     Perm.PIPELINE_REOPEN_TASKS,
     Perm.PIPELINE_PUBLISH_EARLY,
+    Perm.PIPELINE_DELETE_ANY,
 )
 
 # Department-scoped pipeline permissions.
@@ -690,9 +691,14 @@ def redate(
     return bumped, emails
 
 
+def can_cancel_for(caller: Caller, department_id: int) -> bool:
+    """Whether the caller can cancel or delete this department's requests."""
+    return can_request_for(caller, department_id) or caller.access.can(Perm.PIPELINE_DELETE_ANY)
+
+
 def can_cancel(caller: Caller, request: EventRequests) -> bool:
-    """The requesting department (and a super admin) can drop a request at any stage before it is published."""
-    return can_request_for(caller, request.department_id) and request.stage not in (
+    """The requesting department, or a ``pipeline.delete_any`` holder, can drop a request before publish."""
+    return can_cancel_for(caller, request.department_id) and request.stage not in (
         EventRequestStage.PUBLISHED,
         EventRequestStage.CANCELLED,
     )
@@ -706,7 +712,8 @@ def cancel(session: Session, caller: Caller, request: EventRequests) -> list[Pen
     it was cancelled. It stays readable until someone deletes it for good.
     Returns the teams' emails, to send once this commits.
     """
-    require_request_for(caller, request.department_id)
+    if not can_cancel_for(caller, request.department_id):
+        raise DepartmentForbidden(request.department_id)
     if not can_cancel(caller, request):
         raise PipelineConflict("not_cancellable", f"A {request.stage.value} request cannot be cancelled")
     was = request.stage
@@ -750,7 +757,7 @@ def cancel(session: Session, caller: Caller, request: EventRequests) -> list[Pen
 
 
 def can_delete(caller: Caller, request: EventRequests) -> bool:
-    return request.stage == EventRequestStage.CANCELLED and can_request_for(caller, request.department_id)
+    return request.stage == EventRequestStage.CANCELLED and can_cancel_for(caller, request.department_id)
 
 
 def delete(session: Session, caller: Caller, request: EventRequests) -> str | None:
@@ -759,7 +766,8 @@ def delete(session: Session, caller: Caller, request: EventRequests) -> str | No
     Returns the id of Design's Notion card, if it had one, to move to the trash
     once this commits.
     """
-    require_request_for(caller, request.department_id)
+    if not can_cancel_for(caller, request.department_id):
+        raise DepartmentForbidden(request.department_id)
     if not can_delete(caller, request):
         raise PipelineConflict("not_cancelled", "Only a cancelled request can be deleted; cancel it first")
     design = get_task(request, PipelineTeam.DESIGN)
