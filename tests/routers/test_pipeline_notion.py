@@ -68,6 +68,12 @@ def persist(request_id):
 
 def test_submit_creates_the_card_with_the_brief(pipeline, board, world):
     request_id = book_complete(pipeline, world["ai"])
+    # Before submit, event_url is None and the QR endpoint returns 409 no_event.
+    draft_detail = pipeline.client.get(f"/pipeline/requests/{request_id}").json()
+    assert draft_detail["event_url"] is None
+    draft_qr = pipeline.client.get(f"/pipeline/requests/{request_id}/qr")
+    assert draft_qr.status_code == 409 and draft_qr.json()["code"] == "no_event"
+
     assert submit(pipeline, request_id).status_code == 200
 
     # The board's columns go first (read the title column, push the rest), once; then the page.
@@ -101,7 +107,7 @@ def test_submit_creates_the_card_with_the_brief(pipeline, board, world):
     assert expected_event_url in body
     qr_images = [c for c in children if c["type"] == "image"]
     assert len(qr_images) == 1
-    assert qr_images[0]["image"]["external"]["url"].endswith(f"/event-qr/event-{detail['event_id']}.png")
+    assert qr_images[0]["image"]["external"]["url"].endswith(f"/event-qr/testing/event-{detail['event_id']}.png")
 
     # QR endpoint returns valid PNG and SVG for the submitted request
     png_resp = pipeline.client.get(f"/pipeline/requests/{request_id}/qr")
@@ -113,6 +119,12 @@ def test_submit_creates_the_card_with_the_brief(pipeline, board, world):
     assert svg_resp.status_code == 200
     assert svg_resp.headers["content-type"] == "image/svg+xml"
     assert b"<svg" in svg_resp.content
+
+    # Unrelated department cannot download another department's QR code.
+    other = pipeline.department("Cyber")
+    pipeline.sign_in(pipeline.officer(other))
+    assert pipeline.client.get(f"/pipeline/requests/{request_id}/qr").status_code == 403
+    pipeline.sign_in(world["people"]["ai"])
 
     persist(request_id)
     task = design_task(pipeline, request_id)

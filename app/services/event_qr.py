@@ -12,14 +12,21 @@ from app.config import config
 logger = logging.getLogger(__name__)
 
 
-def event_public_url(event_id: int) -> str:
-    """Public Website URL for an event."""
-    return f"{config.MEMBER_APP_URL.rstrip('/')}/events/{event_id}"
+def event_public_url(event_id: int) -> str | None:
+    """Public Website URL for an event, or None if ``MEMBER_APP_URL`` is unset."""
+    try:
+        base = config.MEMBER_APP_URL.rstrip("/")
+    except Exception:
+        return None
+    return f"{base}/events/{event_id}" if base else None
 
 
 def render_event_qr(event_id: int, fmt: Literal["png", "svg"] = "png") -> tuple[bytes, str]:
     """Render a crisp QR code for ``event_public_url(event_id)`` as PNG or SVG bytes."""
-    qr = segno.make(event_public_url(event_id), error="m")
+    url = event_public_url(event_id)
+    if not url:
+        raise ValueError("MEMBER_APP_URL is not configured")
+    qr = segno.make(url, error="m")
     buf = io.BytesIO()
     if fmt == "svg":
         qr.save(buf, kind="svg", scale=10, border=2, xmldecl=True)
@@ -46,10 +53,11 @@ def ensure_event_qr_url(event_id: int) -> str | None:
         bucket = config.R2_BUCKET_NAME
     except Exception:
         return None
-    if not public_base or not bucket:
+    if not public_base or not bucket or not event_public_url(event_id):
         return None
 
-    key = f"event-qr/event-{event_id}.png"
+    # Scope by ENV because staging and production share one R2 bucket and have overlapping event IDs.
+    key = f"event-qr/{config.ENV}/event-{event_id}.png"
     try:
         png_bytes, content_type = render_event_qr(event_id, fmt="png")
         _r2_client().put_object(Bucket=bucket, Key=key, Body=png_bytes, ContentType=content_type)

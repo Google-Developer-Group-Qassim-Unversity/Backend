@@ -790,6 +790,10 @@ def get_event_request_qr(
         raise PipelineConflict(
             "no_event", "Submit the request first to generate an event link and QR code", status.HTTP_409_CONFLICT
         )
+    if not event_qr.event_public_url(request.event_id):
+        raise PipelineConflict(
+            "member_app_url_not_set", "Public website URL is not configured", status.HTTP_503_SERVICE_UNAVAILABLE
+        )
     payload, media_type = event_qr.render_event_qr(request.event_id, fmt=format)
     return Response(
         content=payload,
