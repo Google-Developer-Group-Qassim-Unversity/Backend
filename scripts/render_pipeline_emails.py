@@ -39,6 +39,7 @@ _DATE_CHANGES = (
     {"field": "start_date", "from": "2026-12-14", "to": "2026-12-21"},
     {"field": "end_date", "from": "2026-12-15", "to": "2026-12-22"},
 )
+_DATES_LOST = tuple({"field": ch["field"], "from": ch["from"], "to": None} for ch in _DATE_CHANGES)
 
 
 def samples() -> list[pipeline_email.Content]:
@@ -81,8 +82,9 @@ def samples() -> list[pipeline_email.Content]:
             reason="المسرح تحت الصيانة.",
         ),
         content(Kind.CANCELLED, "التصميم"),
-        content(Kind.HOLD_EXPIRED, "الفعاليات", start=None, end=None, by=None),
-        content(Kind.OVERRIDDEN, "الفعاليات"),
+        content(Kind.HOLD_EXPIRED, "الفعاليات", start=None, end=None, by=None, changes=_DATES_LOST),
+        content(Kind.OVERRIDDEN, "الفعاليات", start=None, end=None, changes=_DATES_LOST),
+        content(Kind.OVERRIDDEN, "الفعاليات", start=None, end=None, changes=_DATES_LOST, cancelled=True),
         content(Kind.REQUEST_AMENDED, "الإعلام", changes=({"field": "poster", "from": "old", "to": "updated"},)),
         content(
             Kind.TASK_REOPENED,
@@ -95,15 +97,19 @@ def samples() -> list[pipeline_email.Content]:
     ]
 
 
+def _name(c: pipeline_email.Content) -> str:
+    return f"{c.kind.value}_cancelled" if c.kind == Kind.OVERRIDDEN and c.cancelled else c.kind.value
+
+
 def write(out: Path) -> list[tuple[pipeline_email.Content, str]]:
     out.mkdir(parents=True, exist_ok=True)
     rendered = [(c, pipeline_email.render(c)) for c in samples()]
     frames = []
     for c, body in rendered:
-        (out / f"{c.kind.value}.html").write_text(body, encoding="utf-8")
+        (out / f"{_name(c)}.html").write_text(body, encoding="utf-8")
         frames.append(
-            f"<h3>{c.kind.value} · {html.escape(pipeline_email.subject(c.kind, c.title))}</h3>"
-            f'<iframe src="{c.kind.value}.html" style="width:640px;height:900px;border:1px solid #ccc"></iframe>'
+            f"<h3>{_name(c)} · {html.escape(pipeline_email.subject(c.kind, c.title, c.cancelled))}</h3>"
+            f'<iframe src="{_name(c)}.html" style="width:640px;height:900px;border:1px solid #ccc"></iframe>'
         )
     (out / "index.html").write_text(
         '<meta charset="utf-8"><body style="font-family:sans-serif">' + "".join(frames), encoding="utf-8"
@@ -116,7 +122,7 @@ async def send(rendered: list[tuple[pipeline_email.Content, str]]) -> None:
     for c, body in rendered:
         await call_blast_api(
             ["pipeline-email-preview@example.com"],
-            f"[{config.ENV}] " + pipeline_email.subject(c.kind, c.title),
+            f"[{config.ENV}] " + pipeline_email.subject(c.kind, c.title, c.cancelled),
             body,
             EmailProvider.GOOGLE,
             None,
@@ -124,7 +130,7 @@ async def send(rendered: list[tuple[pipeline_email.Content, str]]) -> None:
             [],
             on_behalf_of=None,
         )
-        logger.info("Sent %s", c.kind.value)
+        logger.info("Sent %s", _name(c))
 
 
 def main() -> int:

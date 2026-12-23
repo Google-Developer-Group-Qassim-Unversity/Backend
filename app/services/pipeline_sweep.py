@@ -124,7 +124,12 @@ def expire_holds(session: Session, now: datetime, result: SweepResult) -> None:
         pipeline_calendar.mark(session, request)
         # Sent on behalf of whoever booked it, though nobody clicked anything.
         email = notifications.department_email(
-            session, request.department_id, request, PipelineNotificationKind.HOLD_EXPIRED, request.requester
+            session,
+            request.department_id,
+            request,
+            PipelineNotificationKind.HOLD_EXPIRED,
+            request.requester,
+            changes=[{"field": field, "from": day, "to": None} for field, day in lost.items()],
         )
         if email:
             email.clicked = False
