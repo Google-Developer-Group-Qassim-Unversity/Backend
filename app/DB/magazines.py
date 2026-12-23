@@ -17,10 +17,14 @@ def list_magazines(session: Session, *, include_hidden: bool = False) -> list[Ma
 
 
 def get_magazine_by_id_or_slug(session: Session, identifier: str) -> Magazines | None:
+    if not identifier.isascii():
+        return None
     return session.scalar(select(Magazines).where(or_(Magazines.id == identifier, Magazines.slug == identifier)))
 
 
 def get_magazine_by_id(session: Session, magazine_id: str) -> Magazines | None:
+    if not magazine_id.isascii():
+        return None
     return session.get(Magazines, magazine_id)
 
 

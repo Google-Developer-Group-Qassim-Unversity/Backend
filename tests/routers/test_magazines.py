@@ -25,6 +25,9 @@ def test_seeded_magazines_are_listed_newest_first_and_resolvable_by_slug(client:
     assert_2xx(by_id)
     assert by_id.json()["slug"] == "gdg-volume-1"
 
+    # Non-ASCII identifier returns 404 (never a MySQL ascii_bin collation error)
+    assert_not_found(client.get("/magazines/مجلة"))
+
 
 def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient, client: TestClient):
     with _as(ADMIN, FAKE_ADMIN_CREDENTIALS):

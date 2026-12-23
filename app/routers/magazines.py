@@ -23,9 +23,9 @@ SLUG_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 
 
 def _slugify(title: str) -> str:
-    ascii_part = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    ascii_part = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:100].strip("-")
     if ascii_part:
-        return ascii_part[:100]
+        return ascii_part
     return f"magazine-{new_id()[:8]}"
 
 
