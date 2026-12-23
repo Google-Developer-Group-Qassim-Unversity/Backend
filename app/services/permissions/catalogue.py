@@ -31,6 +31,7 @@ class Perm(StrEnum):
     EVENTS_CREATE = "events.create"
     EVENTS_EDIT = "events.edit"
     EVENTS_DELETE = "events.delete"
+    EVENTS_MEDIA_UPLOAD = "events.media_upload"
     ATTENDANCE_TAKE = "attendance.take"
     ATTENDANCE_BACKFILL = "attendance.backfill"
     ATTENDANCE_COPY = "attendance.copy"
@@ -102,6 +103,9 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.EVENTS_CREATE: PermInfo("dept", "Create events", "إنشاء الفعاليات"),
     Perm.EVENTS_EDIT: PermInfo("dept", "Edit events", "تعديل الفعاليات"),
     Perm.EVENTS_DELETE: PermInfo("club", "Delete events (super admins only)", "حذف الفعاليات (المشرف العام فقط)"),
+    Perm.EVENTS_MEDIA_UPLOAD: PermInfo(
+        "club", "Upload and manage event reports and photos", "رفع وإدارة تقارير وصور الفعاليات"
+    ),
     Perm.ATTENDANCE_TAKE: PermInfo("dept", "Take attendance", "تسجيل الحضور"),
     Perm.ATTENDANCE_BACKFILL: PermInfo("dept", "Import attendance", "استيراد الحضور"),
     Perm.ATTENDANCE_COPY: PermInfo("club", "Copy attendance between events", "نسخ الحضور بين الفعاليات"),
@@ -187,7 +191,14 @@ TEAM_PERMISSIONS: dict[PipelineTeam, frozenset[Perm]] = {
     PipelineTeam.DESIGN: frozenset({Perm.PIPELINE_DESIGN}),
     PipelineTeam.LOGISTICS: frozenset({Perm.PIPELINE_LOGISTICS, Perm.PIPELINE_BANS}),
     PipelineTeam.MEDIA: frozenset(
-        {Perm.PIPELINE_MEDIA, Perm.EMAILS_DIRECT, Perm.EMAILS_BLAST, Perm.EMAILS_LOGS, Perm.NOTIFICATIONS_BROADCAST}
+        {
+            Perm.PIPELINE_MEDIA,
+            Perm.EVENTS_MEDIA_UPLOAD,
+            Perm.EMAILS_DIRECT,
+            Perm.EMAILS_BLAST,
+            Perm.EMAILS_LOGS,
+            Perm.NOTIFICATIONS_BROADCAST,
+        }
     ),
 }
 

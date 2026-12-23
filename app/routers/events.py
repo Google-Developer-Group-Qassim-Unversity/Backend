@@ -56,7 +56,7 @@ from time import perf_counter
 from typing import Annotated, Literal
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select
-from app.exceptions import DataIntegrityError, DriveIntegrationNotConfigured, RegistrationNotSupported
+from app.exceptions import DataIntegrityError, DriveIntegrationNotConfigured, PermissionDenied, RegistrationNotSupported
 from app.dependencies import DB
 from sqlalchemy.orm import Session
 from app.DB import event_pipeline as pipeline_queries
@@ -65,6 +65,7 @@ from app.DB.schema import (
     EventHistoryAction,
     EventRequests,
     EventRequestStage,
+    EventsContentLinkKind,
     EventsLocationType,
     EventsMeetingUrlVisibility,
     EventsStatus,
@@ -90,7 +91,7 @@ from app.services.push import delivery as push_delivery
 from app.routers.responses import DetailResponse
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.dependencies import CurrentAccess, CurrentCaller
-from app.services.permissions.guards import Require, SuperAdmin
+from app.services.permissions.guards import Require, Staff, SuperAdmin
 from app.services import event_deletion
 from app.services import pipeline_event
 from app.services.permissions.departments import event_departments
@@ -968,8 +969,28 @@ _content_link_snapshot = events_queries.content_link_snapshot
 _duplicate_label_error = events_queries.is_duplicate_label_error
 
 
+MEDIA_CONTENT_KINDS = frozenset({EventsContentLinkKind.REPORT, EventsContentLinkKind.PHOTO})
+
+
 def _label_taken_response(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
+def _require_content_link_access(session: Session, caller: CurrentCaller, event_id: int) -> bool:
+    """Verify caller holds ``events.edit`` for the event or ``events.media_upload``.
+
+    Returns True when the caller has full ``events.edit`` for this event, or
+    False when they only hold ``events.media_upload`` (report/photo kinds only).
+    """
+    if not caller.access.can(Perm.EVENTS_EDIT) and not caller.access.can(Perm.EVENTS_MEDIA_UPLOAD):
+        raise PermissionDenied(Perm.EVENTS_EDIT.value)
+    events_queries.get_event_by_id(session, event_id)
+    dept_ids = frozenset(events_queries.get_event_department_ids(session, event_id))
+    if caller.access.can_any(Perm.EVENTS_EDIT, dept_ids):
+        return True
+    if caller.access.can(Perm.EVENTS_MEDIA_UPLOAD):
+        return False
+    raise PermissionDenied(Perm.EVENTS_EDIT.value)
 
 
 @router.post(
@@ -980,17 +1001,21 @@ def _label_taken_response(detail: str) -> HTTPException:
         404: {"model": NotFoundResponse, "description": "Event not found"},
         409: {"model": ConflictResponse, "description": "A link with this label already exists"},
     },
-    dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
+    dependencies=[Depends(Staff)],
 )
 def create_event_content_link(
     event_id: int,
     link_data: CreateEventContentLink_model,
     session: DB,
-    member: CurrentMember,
+    caller: CurrentCaller,
     background_tasks: BackgroundTasks,
 ):
-    """Manually paste a link to event content (Drive/YouTube) with the display
-    label shown to members; published immediately."""
+    """Manually paste a link to event content (Drive/YouTube/report/photo) with the display
+    label shown to members; published immediately unless ``published=false``."""
+    can_edit = _require_content_link_access(session, caller, event_id)
+    if not can_edit and link_data.kind not in MEDIA_CONTENT_KINDS:
+        raise PermissionDenied(Perm.EVENTS_EDIT.value)
+    member = caller.member
     if events_queries.is_content_link_label_taken(session, event_id, link_data.label):
         raise _label_taken_response("A content link with this label already exists for this event")
     # The unique index backstops the check above: two racing creates cannot
@@ -1031,22 +1056,29 @@ def create_event_content_link(
         404: {"model": NotFoundResponse, "description": "Link not found"},
         409: {"model": ConflictResponse, "description": "A link with this label already exists"},
     },
-    dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
+    dependencies=[Depends(Staff)],
 )
 def update_event_content_link(
     event_id: int,
     link_id: UUID,
     link_data: UpdateEventContentLink_model,
     session: DB,
-    member: CurrentMember,
+    caller: CurrentCaller,
     background_tasks: BackgroundTasks,
 ):
     """Edit a content link's label/url/kind/published state. Links stay
     editable and deletable forever - nothing here clears or locks them."""
+    can_edit = _require_content_link_access(session, caller, event_id)
     existing = events_queries.get_content_link(session, event_id, str(link_id))
     if not existing:
         logger.error(f"HTTP 404: Content link [{link_id}] not found for event [{event_id}]")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Content link not found")
+    if not can_edit and (
+        existing.kind not in MEDIA_CONTENT_KINDS
+        or (link_data.kind is not None and link_data.kind not in MEDIA_CONTENT_KINDS)
+    ):
+        raise PermissionDenied(Perm.EVENTS_EDIT.value)
+    member = caller.member
     before = _content_link_snapshot(existing)
     if link_data.label is not None and events_queries.is_content_link_label_taken(
         session, event_id, link_data.label, exclude_id=str(link_id)
@@ -1084,19 +1116,24 @@ def update_event_content_link(
     status_code=status.HTTP_200_OK,
     response_model=DetailResponse,
     responses={404: {"model": NotFoundResponse, "description": "Link not found"}},
-    dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
+    dependencies=[Depends(Staff)],
 )
-def delete_event_content_link(event_id: int, link_id: UUID, session: DB, member: CurrentMember):
+def delete_event_content_link(event_id: int, link_id: UUID, session: DB, caller: CurrentCaller):
     """Hard delete; a deleted link is gone from the event detail response."""
-    link = events_queries.delete_event_content_link(session, event_id, str(link_id))
+    can_edit = _require_content_link_access(session, caller, event_id)
+    link = events_queries.get_content_link(session, event_id, str(link_id))
     if not link:
         logger.error(f"HTTP 404: Content link [{link_id}] not found for event [{event_id}]")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Content link not found")
+    if not can_edit and link.kind not in MEDIA_CONTENT_KINDS:
+        raise PermissionDenied(Perm.EVENTS_EDIT.value)
+    session.delete(link)
+    session.flush()
     event_history.record(
         session,
         event_id,
         EventHistoryAction.CONTENT_LINK_CHANGED,
-        member,
+        caller.member,
         {"content_link": [_content_link_snapshot(link), None]},
     )
     session.commit()
