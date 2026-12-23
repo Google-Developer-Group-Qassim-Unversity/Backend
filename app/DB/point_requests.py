@@ -17,6 +17,8 @@ def _base_query():
 
 
 def get_point_request_by_id(session: Session, request_id: str, *, for_update: bool = False) -> PointRequests | None:
+    if not request_id.isascii():
+        return None
     stmt = _base_query().where(PointRequests.id == request_id).execution_options(populate_existing=True)
     if for_update:
         stmt = stmt.with_for_update()
