@@ -34,6 +34,7 @@ class Perm(StrEnum):
     ATTENDANCE_TAKE = "attendance.take"
     ATTENDANCE_BACKFILL = "attendance.backfill"
     ATTENDANCE_COPY = "attendance.copy"
+    ATTENDANCE_FEEDBACK_VIEW = "attendance.feedback_view"
     FORMS_MANAGE = "forms.manage"
     SUBMISSIONS_REVIEW = "submissions.review"
     SUBMISSIONS_RECOMMEND = "submissions.recommend"
@@ -102,6 +103,7 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.ATTENDANCE_TAKE: PermInfo("dept", "Take attendance", "تسجيل الحضور"),
     Perm.ATTENDANCE_BACKFILL: PermInfo("dept", "Import attendance", "استيراد الحضور"),
     Perm.ATTENDANCE_COPY: PermInfo("club", "Copy attendance between events", "نسخ الحضور بين الفعاليات"),
+    Perm.ATTENDANCE_FEEDBACK_VIEW: PermInfo("dept", "View member feedback on attendance", "عرض تقييمات الأعضاء للحضور"),
     Perm.FORMS_MANAGE: PermInfo("dept", "Manage registration forms", "إدارة نماذج التسجيل"),
     Perm.SUBMISSIONS_REVIEW: PermInfo("dept", "Review registrations", "مراجعة التسجيلات"),
     Perm.SUBMISSIONS_RECOMMEND: PermInfo("club", "Recommend applicants for events", "ترشيح المتقدمين للفعاليات"),

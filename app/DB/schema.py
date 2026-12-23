@@ -2369,3 +2369,32 @@ class Magazines(Base):
     )
 
     creator: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[created_by])
+
+
+class AttendanceFeedback(Base):
+    """Member rating and comment on an event they attended (GDG-26)."""
+
+    __tablename__ = "attendance_feedback"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_attendance_feedback_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(["member_id"], ["members.id"], name="fk_attendance_feedback_member", ondelete="CASCADE"),
+        CheckConstraint("rating >= 1 AND rating <= 5", name="ck_attendance_feedback_rating"),
+        UniqueConstraint("event_id", "member_id", name="uq_attendance_feedback_event_member"),
+        Index("ix_attendance_feedback_event_id", "event_id"),
+        Index("fk_attendance_feedback_member", "member_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    event_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    member_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    rating: Mapped[int] = mapped_column(TINYINT(unsigned=True), nullable=False)
+    comment: Mapped[Optional[str]] = mapped_column(TEXT)
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
+    )
+
+    event: Mapped["Events"] = relationship("Events")
+    member: Mapped["Members"] = relationship("Members")
