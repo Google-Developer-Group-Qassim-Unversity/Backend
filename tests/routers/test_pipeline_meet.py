@@ -97,13 +97,21 @@ def test_logistics_gets_a_link_for_the_confirmed_times(pipeline, world, organize
     members = google_calls(pipeline, "POST", "meet.googleapis.com")
     assert len(members) == 1
     assert members[0].path == "/v2/spaces/jQCFfuBOdN5z/members"
-    assert members[0].json == {"email": body["details"]["presenter_email"].lower(), "role": "COHOST"}
+    # Moderation is enabled FIRST, then COHOST is added, then remaining restrictions (presentRestriction).
+    meet_calls = [c for c in pipeline.outbound.calls if c.url.host == "meet.googleapis.com"]
+    assert meet_calls[0].method == "GET" and meet_calls[0].path == "/v2/spaces/abc-mnop-xyz"
+    assert meet_calls[1].method == "PATCH" and meet_calls[1].params["updateMask"] == "config.moderation"
+    assert meet_calls[1].json == {"config": {"moderation": "ON"}}
+    assert meet_calls[2].method == "POST" and meet_calls[2].path == "/v2/spaces/jQCFfuBOdN5z/members"
+    assert meet_calls[2].json == {"email": body["details"]["presenter_email"].lower(), "role": "COHOST"}
+    assert (
+        meet_calls[3].method == "PATCH"
+        and meet_calls[3].params["updateMask"] == "config.moderationRestrictions.presentRestriction"
+    )
+    assert meet_calls[3].json == {"config": {"moderationRestrictions": {"presentRestriction": "HOSTS_ONLY"}}}
 
-    # The room is set up setting by setting, moderation first, each by its leaf field.
     settings = google_calls(pipeline, "PATCH", "meet.googleapis.com")
     assert [c.params["updateMask"] for c in settings] == [mask for mask, _ in google_meet.MEET_SETTINGS]
-    assert settings[0].json == {"config": {"moderation": "ON"}}
-    assert settings[1].json == {"config": {"moderationRestrictions": {"presentRestriction": "HOSTS_ONLY"}}}
     assert all(c.path == "/v2/spaces/jQCFfuBOdN5z" for c in settings)
 
     generated = [h for h in response.json()["history"] if h["action"] == "confirmation_edited"]
@@ -146,13 +154,14 @@ def test_a_refused_room_setting_does_not_lose_the_link(pipeline, world, organize
     assert logistics_task(response.json())["deliverable"]["meet_link"] == MEET_URL
 
 
-def test_refused_cohost_falls_back_to_no_present_restriction(pipeline, world, organizer):
+def test_refused_cohost_falls_back_to_no_present_restriction(pipeline, world, organizer, caplog):
     pipeline.outbound.stub(
         "/v2/spaces/jQCFfuBOdN5z/members",
         status_code=403,
         json={"error": {"code": 403, "message": "External co-hosts not allowed"}},
     )
-    response = generate(pipeline, world)
+    with caplog.at_level("WARNING", logger="app.services.google_meet"):
+        response = generate(pipeline, world)
     assert response.status_code == 200, response.text
     assert logistics_task(response.json())["deliverable"]["meet_link"] == MEET_URL
 
@@ -162,6 +171,51 @@ def test_refused_cohost_falls_back_to_no_present_restriction(pipeline, world, or
         if c.params["updateMask"] == "config.moderationRestrictions.presentRestriction"
     )
     assert present_patch.json == {"config": {"moderationRestrictions": {"presentRestriction": "NO_RESTRICTION"}}}
+    # Raw presenter email must not be written into warning logs.
+    presenter_email = response.json()["details"]["presenter_email"].lower()
+    assert presenter_email not in caplog.text
+
+
+def test_missing_presenter_email_skips_cohost_and_allows_anyone_to_present(pipeline, world, organizer):
+    from app.DB.schema import EventRequests
+
+    req = pipeline.session.get(EventRequests, world["request_id"])
+    assert req is not None
+    req.presenter_email = None
+    pipeline.session.flush()
+
+    response = generate(pipeline, world)
+    assert response.status_code == 200, response.text
+    assert google_calls(pipeline, "POST", "meet.googleapis.com") == []
+    present_patch = next(
+        c
+        for c in google_calls(pipeline, "PATCH", "meet.googleapis.com")
+        if c.params["updateMask"] == "config.moderationRestrictions.presentRestriction"
+    )
+    assert present_patch.json == {"config": {"moderationRestrictions": {"presentRestriction": "NO_RESTRICTION"}}}
+
+
+def test_amending_presenter_email_syncs_meet_room_cohost(pipeline, world, organizer):
+    assert generate(pipeline, world).status_code == 200
+    pipeline.outbound.calls.clear()
+
+    admin = pipeline.person("Admin")
+    pipeline.sign_in(admin, super_admin=True)
+    amended = pipeline.client.post(
+        url(world, "/amend"), json={"presenter_email": "new.speaker@example.com", "reason": "Speaker changed"}
+    )
+    assert amended.status_code == 200, amended.text
+
+    members = google_calls(pipeline, "POST", "meet.googleapis.com")
+    assert len(members) == 1
+    assert members[0].path == "/v2/spaces/jQCFfuBOdN5z/members"
+    assert members[0].json == {"email": "new.speaker@example.com", "role": "COHOST"}
+    present_patch = next(
+        c
+        for c in google_calls(pipeline, "PATCH", "meet.googleapis.com")
+        if c.params["updateMask"] == "config.moderationRestrictions.presentRestriction"
+    )
+    assert present_patch.json == {"config": {"moderationRestrictions": {"presentRestriction": "HOSTS_ONLY"}}}
 
 
 def test_google_refusing_the_event_is_a_clean_error(pipeline, world, organizer):

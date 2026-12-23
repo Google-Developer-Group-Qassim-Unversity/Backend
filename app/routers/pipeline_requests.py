@@ -427,6 +427,8 @@ def amend_event_request(
     pipeline_calendar.sync_after_commit(background_tasks, request.id)
     if result.meet_sync is not None:
         background_tasks.add_task(service.sync_meeting, *result.meet_sync)
+    if result.meet_room_sync is not None:
+        background_tasks.add_task(service.sync_meeting_presenter, *result.meet_room_sync)
     if result.dropped_meet_event_id:
         background_tasks.add_task(service.drop_meeting, result.dropped_meet_event_id)
     if result.push_kicked:

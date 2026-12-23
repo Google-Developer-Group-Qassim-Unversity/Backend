@@ -31,7 +31,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -260,15 +260,28 @@ def delete_meeting(event_id: str) -> None:
 # --------------------------------------------------------------------------- the room
 
 
+def meeting_code_from_url(meet_link: str | None) -> str | None:
+    """Extract the Meet code (e.g. ``abc-mnop-xyz``) from a Google Meet URL."""
+    if not meet_link:
+        return None
+    parts = urlsplit(meet_link.strip())
+    if (parts.hostname or "").lower() != "meet.google.com":
+        return None
+    code = parts.path.strip("/")
+    return code if code and "/" not in code else None
+
+
 def apply_settings(meeting_code: str, *, cohost_emails: Sequence[str] = ()) -> list[str]:
     """Set the room up (``MEET_SETTINGS``) and add presenters as COHOSTs, best effort.
 
-    If every requested presenter is added as a COHOST, screen sharing stays
-    ``HOSTS_ONLY`` so attendees cannot hijack the screen. If no presenter email
-    is supplied or Google refuses a co-host (e.g. Workspace policy on an
-    external Gmail address), ``presentRestriction`` falls back to
-    ``NO_RESTRICTION`` so the presenter is never blocked from sharing their
-    screen. Returns what Google refused, for the log.
+    Moderation is enabled first because Meet API v2 requires it before adding
+    COHOST members or configuring moderation restrictions. If every requested
+    presenter is added as a COHOST, screen sharing stays ``HOSTS_ONLY`` so
+    attendees cannot hijack the screen. If no presenter email is supplied or
+    Google refuses a co-host (e.g. Workspace policy on an external Gmail
+    address), ``presentRestriction`` falls back to ``NO_RESTRICTION`` so the
+    presenter is never blocked from sharing their screen. Returns what Google
+    refused, for the log.
     """
     failed: list[str] = []
     try:
@@ -280,6 +293,14 @@ def apply_settings(meeting_code: str, *, cohost_emails: Sequence[str] = ()) -> l
         logger.warning("Meet %s: could not look the room up, settings skipped (%s)", meeting_code, error)
         return [f"space: {error}"]
 
+    # 1. Moderation must be ON before adding COHOST members or setting moderationRestrictions.
+    first_mask, first_body = MEET_SETTINGS[0]
+    try:
+        _call("PATCH", f"{MEET_API}/{name}", {"config": first_body}, {"updateMask": first_mask})
+    except MeetError as error:
+        failed.append(f"{first_mask}: {error}")
+
+    # 2. Add each presenter as COHOST; if none supplied or any refused, allow anyone to present.
     emails = list(dict.fromkeys(e.strip().lower() for e in cohost_emails if e and e.strip()))
     all_cohosts_added = bool(emails)
     for email in emails:
@@ -289,10 +310,11 @@ def apply_settings(meeting_code: str, *, cohost_emails: Sequence[str] = ()) -> l
             if error.status == 409:
                 continue
             all_cohosts_added = False
-            failed.append(f"cohost({email}): {error}")
+            failed.append(f"cohost: {error}")
 
+    # 3. Apply remaining settings, choosing presentRestriction from whether co-hosts succeeded.
     present_restriction = "HOSTS_ONLY" if all_cohosts_added else "NO_RESTRICTION"
-    for mask, body in MEET_SETTINGS:
+    for mask, body in MEET_SETTINGS[1:]:
         if mask == "config.moderationRestrictions.presentRestriction":
             body = {"moderationRestrictions": {"presentRestriction": present_restriction}}
         try:

@@ -1266,6 +1266,18 @@ def sync_meeting(request_id: str, task_deliverable: dict, title: str, descriptio
         )
 
 
+def sync_meeting_presenter(request_id: str, meet_link: str | None, presenter_email: str | None) -> None:
+    """After presenter_email is amended on a generated Meet room: update COHOST / presentRestriction, best effort."""
+    meeting_code = google_meet.meeting_code_from_url(meet_link)
+    if not meeting_code or not google_meet.config.meet_enabled:
+        return
+    cohosts = (presenter_email,) if presenter_email else ()
+    try:
+        google_meet.apply_settings(meeting_code, cohost_emails=cohosts)
+    except Exception:
+        logger.exception("Request %s: could not sync Meet room presenter for %s", request_id, meeting_code)
+
+
 # Design can replace the poster from review onward, including after publish.
 POSTER_STAGES = WORKING_STAGES | {EventRequestStage.READY, EventRequestStage.PUBLISHED}
 
