@@ -99,6 +99,7 @@ def test_actions_migration_backfills_flags_skips_missing_pairs_drops_views_and_d
             } <= views_restored
 
         command.upgrade(config, AFTER)
+        command.upgrade(config, "head")
         command.check(config)
     finally:
         engine.dispose()

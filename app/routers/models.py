@@ -543,6 +543,21 @@ class MemberStats_model(BaseClassModel):
     female: int
 
 
+class ApplicantDepartment_model(BaseClassModel):
+    department_id: int
+    department_name: str
+    ar_department_name: str
+    roles: list[str] = []
+
+
+class SubmissionRecommendation_model(BaseClassModel):
+    id: str
+    recommended_by_id: int
+    recommended_by_name: str
+    note: str | None = None
+    created_at: datetime
+
+
 class Get_Submission_model(BaseClassModel):
     member: Member_model
     submission_id: int
@@ -555,6 +570,9 @@ class Get_Submission_model(BaseClassModel):
     event_id: int
     form_id: int
     google_form_id: str | None = None
+    is_admin: bool = False
+    admin_departments: list[ApplicantDepartment_model] = []
+    recommendations: list[SubmissionRecommendation_model] = []
 
 
 class Create_Google_Submission_model(BaseClassModel):

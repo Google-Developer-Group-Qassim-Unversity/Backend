@@ -256,6 +256,32 @@ class Actions(Base):
     logs: Mapped[list["Logs"]] = relationship("Logs", back_populates="action", passive_deletes=True)
 
 
+class EventRecommendations(Base):
+    """Event-scoped admin recommendation of an applicant (GDG-41)."""
+
+    __tablename__ = "event_recommendations"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_event_recommendations_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(["member_id"], ["members.id"], name="fk_event_recommendations_member", ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["recommended_by"], ["members.id"], name="fk_event_recommendations_recommended_by", ondelete="CASCADE"
+        ),
+        UniqueConstraint(
+            "event_id", "member_id", "recommended_by", name="uq_event_recommendations_event_member_recommender"
+        ),
+        Index("ix_event_recommendations_event_member", "event_id", "member_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    event_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    member_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    recommended_by: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    note: Mapped[Optional[str]] = mapped_column(String(300))
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+
+
 class CompositeActions(Base):
     """Points tiers: paired (department action, member action) rows offered by GET /actions and the events pipeline."""
 

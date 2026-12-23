@@ -19,6 +19,7 @@ from app.DB.schema import (
     ActionsActionType,
     EmailLogs,
     EmailLogsEmailType,
+    EventRecommendations,
     Events,
     EventsLocationType,
     EventsStatus,
@@ -358,9 +359,34 @@ def _leaderboard_ids(client) -> set[int]:
     return {row["member_id"] for row in response.json()}
 
 
-def test_deleting_an_account_anonymizes_the_member_and_deletes_the_sign_in(sign_in, outbound, db_session):
+def test_deleting_an_account_anonymizes_the_member_and_deletes_the_sign_in(sign_in, outbound, db_session, seed_refs):
     member, event_id = _onboarded_member_with_history(sign_in, outbound, db_session)
     member_id = member.id
+    # Recommendations both about and written by this member must be cleared on deletion,
+    # while unrelated recommendations on the same event stay intact.
+    db_session.add_all(
+        [
+            EventRecommendations(
+                event_id=event_id,
+                member_id=member_id,
+                recommended_by=seed_refs.ahmed.id,
+                note="Great applicant, call 0501234567",
+            ),
+            EventRecommendations(
+                event_id=event_id,
+                member_id=seed_refs.sara.id,
+                recommended_by=member_id,
+                note="Recommended by deleting member",
+            ),
+            EventRecommendations(
+                event_id=event_id,
+                member_id=seed_refs.sara.id,
+                recommended_by=seed_refs.ahmed.id,
+                note="Unrelated recommendation",
+            ),
+        ]
+    )
+    db_session.commit()
     profile = card(db_session, member_id)
     assert profile is not None
     profile_uuid = profile.uuid
@@ -385,6 +411,10 @@ def test_deleting_an_account_anonymizes_the_member_and_deletes_the_sign_in(sign_
     assert (
         db_session.scalar(select(func.count()).select_from(Submissions).where(Submissions.member_id == member_id)) == 0
     )
+    remaining_recs = db_session.scalars(
+        select(EventRecommendations).where(EventRecommendations.event_id == event_id)
+    ).all()
+    assert [(r.member_id, r.recommended_by) for r in remaining_recs] == [(seed_refs.sara.id, seed_refs.ahmed.id)]
     log = db_session.scalar(select(EmailLogs).where(EmailLogs.event_id == event_id))
     assert log is not None and (log.member_id, log.data) == (None, None)
     points = db_session.scalar(select(func.count()).select_from(MembersLogs).where(MembersLogs.member_id == member_id))
