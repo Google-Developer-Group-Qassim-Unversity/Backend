@@ -28,6 +28,7 @@ from app.DB.schema import (
     BookingBlocks,
     BumpOutcome,
     Departments,
+    EventRequestLocationScope,
     EventRequests,
     EventRequestStage,
     EventRequestTasks,
@@ -617,6 +618,7 @@ def redate(
             for day_key in new_days:
                 kept.setdefault(day_key, fallback)
         request.day_modes = kept or None
+    check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
     # Keep Logistics' saved confirmation dates aligned so draft/event projection never drifts.
     logistics = get_task(request, PipelineTeam.LOGISTICS)
     if logistics is not None and logistics.deliverable is not None:
@@ -815,6 +817,10 @@ def update_details(session: Session, caller: Caller, request: EventRequests, fie
     for key in ("is_official",):
         if key in fields and fields[key] is not None:
             fields[key] = int(fields[key])
+    next_official = fields.get("is_official", request.is_official)
+    next_scope = fields.get("location_scope", request.location_scope)
+    next_modes = fields.get("day_modes", request.day_modes)
+    check_official_eligibility(next_official, next_scope, next_modes)
     if fields.get("department_action_id") is not None or fields.get("member_action_id") is not None:
         check_points_tier(session, fields.get("department_action_id"), fields.get("member_action_id"))
     for key, value in fields.items():
@@ -828,6 +834,24 @@ def update_details(session: Session, caller: Caller, request: EventRequests, fie
     history.record(session, PipelineHistoryAction.DETAILS_EDITED, caller.member, request)
     _changed(session, request)
     session.flush()
+
+
+def check_official_eligibility(
+    is_official: bool | int | None, location_scope: EventRequestLocationScope | str | None, day_modes: dict | None
+) -> None:
+    """Official certificates are only allowed for on-site university events (Row 4)."""
+    if not is_official:
+        return
+    scope_val = location_scope.value if isinstance(location_scope, EventRequestLocationScope) else location_scope
+    if scope_val == EventRequestLocationScope.OUTSIDE.value:
+        raise PipelineConflict(
+            "official_not_allowed", "Official events must be held inside the university (not off-campus)", 422
+        )
+    modes = set((day_modes or {}).values())
+    if modes and "on_site" not in modes:
+        raise PipelineConflict(
+            "official_not_allowed", "Official events must be on-site at the university (not online)", 422
+        )
 
 
 def check_points_tier(session: Session, department_action_id: int | None, member_action_id: int | None) -> None:
@@ -964,6 +988,7 @@ def submit(session: Session, caller: Caller, request: EventRequests) -> list[Pen
     missing = event_briefs.missing_fields(request)
     if missing:
         raise IncompleteRequest(missing)
+    check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
     now = clock.now()
     request.stage = EventRequestStage.IN_REVIEW
     request.submitted_at = now
@@ -1099,6 +1124,7 @@ def resubmit(session: Session, caller: Caller, request: EventRequests) -> Pendin
     missing = event_briefs.missing_fields(request)
     if missing:
         raise IncompleteRequest(missing)
+    check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
     now = clock.now()
     penalty = record_penalty(session, request, now)
     history.record(
@@ -1408,6 +1434,7 @@ def _apply_confirmation(
     missing = event_deliverables.missing(PipelineTeam.LOGISTICS, confirmation, changes)
     if missing:
         raise IncompleteRequest(missing)
+    check_official_eligibility(request.is_official, request.location_scope, confirmation.day_modes)
     assert confirmation.start_date and confirmation.end_date
     if not changes:
         # Nothing differs, so there is nothing to explain; a stale reason is not kept.
@@ -1601,6 +1628,7 @@ def publish(session: Session, caller: Caller, request: EventRequests, open_regis
         raise PipelineConflict("not_ready", "Only a request every team has finished can be published")
     if request.start_date is None:
         raise PipelineConflict("no_dates", "This request has no dates")
+    check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
     if request.department_action_id is None or request.member_action_id is None:
         raise PipelineConflict("no_points_tier", "Pick the points tier in the request's details first")
     check_points_tier(session, request.department_action_id, request.member_action_id)

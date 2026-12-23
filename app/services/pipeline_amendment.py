@@ -459,6 +459,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
             setattr(request, key, fields[key])
     if "is_official" in fields and fields["is_official"] is not None:
         request.is_official = int(bool(fields["is_official"]))
+    pipeline.check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
 
     if partners is not None:
         if request.department_id in partners:

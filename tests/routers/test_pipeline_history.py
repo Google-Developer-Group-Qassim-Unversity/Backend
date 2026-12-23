@@ -112,6 +112,7 @@ def test_typing_in_a_form_is_one_row_per_person(pipeline, world):
 
 
 def test_dates_logistics_moved_say_from_what_to_what(pipeline, world):
+    assert pipeline.client.put(url(world, "/details"), json={"is_official": False}).status_code == 200
     submit(pipeline, world["request_id"])
     pipeline.sign_in(world["people"]["logistics"])
     tasks = pipeline.client.get(url(world)).json()["tasks"]

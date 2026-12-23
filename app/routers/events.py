@@ -64,6 +64,7 @@ from app.DB.schema import (
     Events,
     EventHistoryAction,
     EventRequests,
+    EventRequestLocationScope,
     EventRequestStage,
     EventsContentLinkKind,
     EventsLocationType,
@@ -367,6 +368,14 @@ def _person(member: Members | None) -> dict | None:
     return {"member_id": member.id, "name": member.name} if member else None
 
 
+def _check_official_event(is_official: int | bool | None, location_type: EventsLocationType) -> None:
+    if bool(is_official) and location_type == EventsLocationType.ONLINE:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Official events must be on-site at the university (not online)",
+        )
+
+
 @router.post(
     "/",
     status_code=status.HTTP_201_CREATED,
@@ -376,6 +385,7 @@ def _person(member: Members | None) -> dict | None:
 )
 def create_event(event_data: createEvent_model, session: DB, member: CurrentMember, access: CurrentAccess):
     access.require(Perm.EVENTS_CREATE, event_data.department_id)
+    _check_official_event(event_data.event.is_official, event_data.event.location_type)
     try:
         logger.info("Member [%s] creating New Event and Associated Form", member.id)
         new_event, _ = create_full_event(session, event_data, responsible_member_id=member.id, created_by=member.id)
@@ -423,6 +433,7 @@ def update_event(
     try:
         logger.info(f"Updating Event [{event_id}]")
         # 1. Validate event dates early before locking
+        _check_official_event(event_data.event.is_official, event_data.event.location_type)
         if event_data.event.end_datetime < event_data.event.start_datetime:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -430,6 +441,15 @@ def update_event(
             )
 
         linked_request = pipeline_queries.get_request_for_event(session, event_id)
+        if (
+            bool(event_data.event.is_official)
+            and linked_request is not None
+            and linked_request.location_scope == EventRequestLocationScope.OUTSIDE
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Official events must be on-site at the university (off-campus events cannot be marked official)",
+            )
         is_linked_published = linked_request is not None and linked_request.stage == EventRequestStage.PUBLISHED
         new_start_date = event_data.event.start_datetime.date()
         new_end_date = event_data.event.end_datetime.date()

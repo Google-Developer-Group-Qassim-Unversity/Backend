@@ -107,6 +107,7 @@ def test_submitting_makes_the_draft_event_from_the_request(pipeline, world):
 
 
 def test_the_event_follows_what_the_teams_hand_over(pipeline, world):
+    assert pipeline.client.put(f"{world['url']}/details", json={"is_official": False}).status_code == 200
     submit(pipeline, world["request_id"])
     as_admin(pipeline, world)
     url = world["url"]
