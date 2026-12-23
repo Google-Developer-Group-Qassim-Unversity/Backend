@@ -25,6 +25,7 @@ from app.DB import departments as department_queries
 from app.DB import event_pipeline as queries
 from app.DB import actions as action_queries
 from app.DB.schema import (
+    Members,
     BookingBlocks,
     BumpOutcome,
     Departments,
@@ -66,6 +67,8 @@ MAX_CALENDAR_DAYS = 120
 # The longest event one request can book.
 MAX_BOOKING_DAYS = 4
 HOLD = timedelta(hours=24)
+# How long before a hold ends its department is warned.
+HOLD_WARNING = timedelta(hours=4)
 
 # Official working hours: Sunday to Thursday, 08:00 to 15:00 (Python weekday: Monday is 0).
 OFFICIAL_DAYS = {6, 0, 1, 2, 3}
@@ -215,6 +218,7 @@ def has_pipeline_access(caller: Caller) -> bool:
         or any(caller.access.can(p) for p in TEAM_PERMS.values())
         or any(caller.access.can(p) for p in CLUB_OVERSIGHT_PERMS)
         or caller.access.can(Perm.PIPELINE_BANS)
+        or caller.access.can(Perm.PIPELINE_ANSWER_EXCEPTIONS)
         or caller.access.can(Perm.PIPELINE_OVERRIDE_LOCKOUT)
     )
 
@@ -481,6 +485,7 @@ def bump(
             task.opened_at = None
             task.done_at = None
             task.done_by = None
+            _drop_holder(task)
             if task.team == PipelineTeam.LOGISTICS:
                 task.deliverable = None
                 task.deliverable_version = None
@@ -499,7 +504,7 @@ def bump(
     )
 
 
-def _check_one_live_hold(session: Session, department_id: int, ignore_id: str | None = None) -> None:
+def check_one_live_hold(session: Session, department_id: int, ignore_id: str | None = None) -> None:
     held = [
         r for r in queries.get_department_drafts_with_hold(session, department_id, clock.now()) if r.id != ignore_id
     ]
@@ -524,11 +529,20 @@ def book(
     require_request_for(caller, department_id)
     if session.get(Departments, department_id) is None:
         raise NotFound("Department", department_id)
-    _check_one_live_hold(session, department_id)
+    check_one_live_hold(session, department_id)
     bumped = check_bookable(session, caller, start, end, None, bumps or {})
+    request = hold(session, caller.member, department_id, start, end, requested_by=caller.member.id)
+    emails = [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
+    return request, FollowUps(emails=emails, notion=list(bumped), calendar=[*(r.id for r in bumped), request.id])
+
+
+def hold(
+    session: Session, actor: Members, department_id: int, start: date, end: date, *, requested_by: int
+) -> EventRequests:
+    """A new draft holding ``start``..``end`` for 24 hours. The caller checked the days, inside ``booking_lock``."""
     request = EventRequests(
         department_id=department_id,
-        requested_by=caller.member.id,
+        requested_by=requested_by,
         stage=EventRequestStage.DRAFT,
         start_date=start,
         end_date=end,
@@ -539,14 +553,13 @@ def book(
     history.record(
         session,
         PipelineHistoryAction.BOOKED,
-        caller.member,
+        actor,
         request,
         {"start_date": start.isoformat(), "end_date": end.isoformat()},
     )
     _changed(session, request)
     logger.info("Request %s booked %s..%s for department %s", request.id, start, end, department_id)
-    emails = [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
-    return request, FollowUps(emails=emails, notion=list(bumped), calendar=[*(r.id for r in bumped), request.id])
+    return request
 
 
 def redate(
@@ -576,7 +589,7 @@ def redate(
         raise DepartmentForbidden(request.department_id)
     is_draft = request.stage == EventRequestStage.DRAFT
     if is_draft:
-        _check_one_live_hold(session, request.department_id, ignore_id=request.id)
+        check_one_live_hold(session, request.department_id, ignore_id=request.id)
     old_start, old_end = request.start_date, request.end_date
     bumped = check_bookable(session, caller, start, end, request.id, bumps or {})
     history.record(
@@ -593,6 +606,7 @@ def redate(
     request.start_date = start
     request.end_date = end
     request.hold_expires_at = clock.now() + HOLD if is_draft else None
+    request.hold_warned_at = None
     request.undated_reason = None
     # Keep modes for overlapping days; on a submitted request fill newly added days with the prior mode pattern.
     if old_modes:
@@ -1166,6 +1180,45 @@ def _require_open_task(session: Session, caller: Caller, request: EventRequests,
                 "cannot_complete", f"The request is {request.stage.value}; there is nothing to mark done"
             )
         raise PipelineConflict("cannot_complete", f"The {team.value} part is not open")
+
+
+def _drop_holder(task: EventRequestTasks) -> None:
+    task.taken_by = None
+    task.taken_at = None
+    task.expected_on = None
+
+
+def take(
+    session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, expected_on: date | None
+) -> FollowUps:
+    """The caller says they have the team's part, and when they expect to finish it. Taking it again moves it to them.
+
+    It is on the task itself, not in the history: shipped app builds know every history action by name.
+    """
+    _require_open_task(session, caller, request, team)
+    if expected_on is not None and expected_on < clock.today():
+        raise PipelineConflict("expected_in_past", "The expected day has passed", 422)
+    task = get_task(request, team)
+    assert task is not None
+    if task.taken_by != caller.member.id:
+        task.taken_by = caller.member.id
+        task.taken_at = clock.now()
+    task.expected_on = expected_on
+    session.flush()
+    session.expire(task, ["taken_by_member"])
+    logger.info("Request %s: %s taken by member %s, expected %s", request.id, team.value, caller.member.id, expected_on)
+    return FollowUps()
+
+
+def leave(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam) -> FollowUps:
+    """Nobody has the team's part any more."""
+    _require_open_task(session, caller, request, team)
+    task = get_task(request, team)
+    assert task is not None
+    _drop_holder(task)
+    session.flush()
+    session.expire(task, ["taken_by_member"])
+    return FollowUps()
 
 
 def save_deliverable(

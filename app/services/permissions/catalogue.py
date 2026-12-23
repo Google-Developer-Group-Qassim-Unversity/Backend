@@ -29,6 +29,7 @@ class Perm(StrEnum):
     CLUB_STRUCTURE_VIEW = "club_structure.view"
     # Events and attendance
     EVENTS_CREATE = "events.create"
+    EVENTS_CREATE_DIRECT = "events.create_direct"
     EVENTS_EDIT = "events.edit"
     EVENTS_DELETE = "events.delete"
     EVENTS_MEDIA_UPLOAD = "events.media_upload"
@@ -76,6 +77,7 @@ class Perm(StrEnum):
     PIPELINE_EDIT_PUBLISHED = "pipeline.edit_published"
     PIPELINE_PUBLISH_EARLY = "pipeline.publish_early"
     PIPELINE_DELETE_ANY = "pipeline.delete_any"
+    PIPELINE_ANSWER_EXCEPTIONS = "pipeline.answer_exceptions"
     # Department KPI points (GDG-59)
     KPI_VIEW = "kpi.view"
     KPI_TARGETS = "kpi.targets"
@@ -100,7 +102,13 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.EVENTS_VIEW: PermInfo("club", "See events", "عرض الفعاليات"),
     Perm.MEMBERS_VIEW: PermInfo("club", "See members", "عرض الأعضاء"),
     Perm.CLUB_STRUCTURE_VIEW: PermInfo("club", "See the club structure", "عرض الهيكل التنظيمي"),
-    Perm.EVENTS_CREATE: PermInfo("dept", "Create events", "إنشاء الفعاليات"),
+    # Only the iOS builds that create events themselves still use it (docs/DIRECT_EVENTS_COMPAT.md).
+    Perm.EVENTS_CREATE: PermInfo(
+        "dept", "Create events from older app versions", "إنشاء الفعاليات من نسخ التطبيق القديمة"
+    ),
+    Perm.EVENTS_CREATE_DIRECT: PermInfo(
+        "dept", "Create an event without booking or the teams", "إنشاء فعالية بدون حجز وبدون الفرق"
+    ),
     Perm.EVENTS_EDIT: PermInfo("dept", "Edit events", "تعديل الفعاليات"),
     Perm.EVENTS_DELETE: PermInfo("club", "Delete events (super admins only)", "حذف الفعاليات (المشرف العام فقط)"),
     Perm.EVENTS_MEDIA_UPLOAD: PermInfo(
@@ -170,6 +178,9 @@ CATALOGUE: dict[Perm, PermInfo] = {
         "club", "Publish a request before all teams finish", "نشر طلب قبل إنهاء كل الفرق"
     ),
     Perm.PIPELINE_DELETE_ANY: PermInfo("club", "Cancel and delete any department's booking", "إلغاء وحذف حجز أي قسم"),
+    Perm.PIPELINE_ANSWER_EXCEPTIONS: PermInfo(
+        "club", "Answer requests for closed or late days", "الرد على طلبات الاستثناء للأيام المغلقة أو القريبة"
+    ),
     Perm.KPI_VIEW: PermInfo("club", "See the teams' delivery points", "عرض نقاط تسليم الفرق"),
     Perm.KPI_TARGETS: PermInfo("club", "Set departments' monthly target points", "تحديد نقاط الهدف الشهري للأقسام"),
     Perm.MAGAZINES_MANAGE: PermInfo("club", "Manage club magazines", "إدارة مجلات النادي"),
@@ -189,7 +200,9 @@ OFFICER_ROLES: frozenset[str] = frozenset({"leader", "vp"})
 # shared and department permissions. The team is found by name (app/DB/pipeline_teams.py).
 TEAM_PERMISSIONS: dict[PipelineTeam, frozenset[Perm]] = {
     PipelineTeam.DESIGN: frozenset({Perm.PIPELINE_DESIGN}),
-    PipelineTeam.LOGISTICS: frozenset({Perm.PIPELINE_LOGISTICS, Perm.PIPELINE_BANS, Perm.PIPELINE_DELETE_ANY}),
+    PipelineTeam.LOGISTICS: frozenset(
+        {Perm.PIPELINE_LOGISTICS, Perm.PIPELINE_BANS, Perm.PIPELINE_DELETE_ANY, Perm.PIPELINE_ANSWER_EXCEPTIONS}
+    ),
     PipelineTeam.MEDIA: frozenset(
         {
             Perm.PIPELINE_MEDIA,

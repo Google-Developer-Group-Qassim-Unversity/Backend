@@ -1590,6 +1590,8 @@ class EventRequests(Base):
     start_date: Mapped[Optional[datetime.date]] = mapped_column(Date)
     end_date: Mapped[Optional[datetime.date]] = mapped_column(Date)
     hold_expires_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # When the department was told its hold is about to end. Cleared by every new hold.
+    hold_warned_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     undated_reason: Mapped[Optional[EventRequestUndatedReason]] = mapped_column(_enum(EventRequestUndatedReason))
 
     title: Mapped[Optional[str]] = mapped_column(VARCHAR(150, charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
@@ -1693,7 +1695,9 @@ class EventRequestTasks(Base):
             ["request_id"], ["event_requests.id"], name="fk_event_request_tasks_request", ondelete="CASCADE"
         ),
         ForeignKeyConstraint(["done_by"], ["members.id"], name="fk_event_request_tasks_done_by", ondelete="RESTRICT"),
+        ForeignKeyConstraint(["taken_by"], ["members.id"], name="fk_event_request_tasks_taken_by", ondelete="SET NULL"),
         Index("fk_event_request_tasks_done_by", "done_by"),
+        Index("fk_event_request_tasks_taken_by", "taken_by"),
         Index("uq_event_request_tasks_team", "request_id", "team", unique=True),
         Index("ix_event_request_tasks_team_status", "team", "status"),
     )
@@ -1709,6 +1713,10 @@ class EventRequestTasks(Base):
     deliverable: Mapped[Optional[dict]] = mapped_column(JSON)
     deliverable_version: Mapped[Optional[int]] = mapped_column(SMALLINT(unsigned=True))
     opened_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # Who in the team is working on it, since when, and the day they expect to finish.
+    taken_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    taken_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    expected_on: Mapped[Optional[datetime.date]] = mapped_column(Date)
     # Who marked this team's part done, and when.
     done_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     done_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
@@ -1727,7 +1735,65 @@ class EventRequestTasks(Base):
     # whether it first finished on time, and the bonus grant holding its points.
     kpi: Mapped[Optional[dict]] = mapped_column(JSON)
 
-    done_by_member: Mapped[Optional["Members"]] = relationship("Members")
+    done_by_member: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[done_by])
+    # Every list row names the holder.
+    taken_by_member: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[taken_by], lazy="selectin")
+
+
+class BookingExceptionStatus(str, enum.Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    DECLINED = "declined"
+    WITHDRAWN = "withdrawn"
+
+
+class BookingExceptions(Base):
+    """A department asking for days it can't book itself: too soon, or closed.
+
+    Whoever holds ``pipeline.answer_exceptions`` answers. Approving books the days for the
+    department as an ordinary draft (``request_id``), with the usual 24-hour hold.
+    """
+
+    __tablename__ = "booking_exceptions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["department_id"], ["departments.id"], name="fk_booking_exceptions_department", ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["requested_by"], ["members.id"], name="fk_booking_exceptions_requested_by", ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["answered_by"], ["members.id"], name="fk_booking_exceptions_answered_by", ondelete="SET NULL"
+        ),
+        ForeignKeyConstraint(
+            ["request_id"], ["event_requests.id"], name="fk_booking_exceptions_request", ondelete="SET NULL"
+        ),
+        CheckConstraint("end_date >= start_date", name="ck_booking_exceptions_dates"),
+        Index("ix_booking_exceptions_status", "status", "requested_at"),
+        Index("ix_booking_exceptions_department", "department_id", "requested_at"),
+        Index("fk_booking_exceptions_requested_by", "requested_by"),
+        Index("fk_booking_exceptions_answered_by", "answered_by"),
+        Index("fk_booking_exceptions_request", "request_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    department_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    start_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(TEXT(charset="utf8mb4", collation="utf8mb4_0900_ai_ci"), nullable=False)
+    status: Mapped[BookingExceptionStatus] = mapped_column(
+        _enum(BookingExceptionStatus), nullable=False, server_default=text("'pending'")
+    )
+    requested_by: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    requested_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    answered_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    answered_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    answer: Mapped[Optional[str]] = mapped_column(TEXT(charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
+    request_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
+
+    department: Mapped["Departments"] = relationship("Departments")
+    requester: Mapped["Members"] = relationship("Members", foreign_keys=[requested_by])
+    answerer: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[answered_by])
 
 
 class PipelineNotificationKind(str, enum.Enum):
@@ -1747,6 +1813,8 @@ class PipelineNotificationKind(str, enum.Enum):
     REQUEST_AMENDED = "request_amended"
     # An editor reopened this team's finished task after a change.
     TASK_REOPENED = "task_reopened"
+    # The draft's 24-hour hold is about to run out. Emailed only: shipped app builds don't know the kind.
+    HOLD_ENDING = "hold_ending"
 
 
 class PipelineNotifications(Base):
