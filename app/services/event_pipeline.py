@@ -495,22 +495,8 @@ def bump(
         request,
         PipelineNotificationKind.OVERRIDDEN,
         caller.member,
-        _BUMP_NOTES[outcome].format(start=lost["start_date"], end=lost["end_date"]),
+        changes=[{"field": field, "from": day, "to": None} for field, day in lost.items()],
     )
-
-
-_BUMP_NOTES = {
-    BumpOutcome.RESCHEDULE: (
-        "حجز مشرف عام تواريخكم ({start} → {end}) لفعالية أخرى. عاد طلبكم مسودة بلا تواريخ، وكل بياناته محفوظة؛ "
-        "احجزوا تواريخ جديدة ثم أرسلوه من جديد.\n"
-        "A super admin booked your dates ({start} → {end}) for another event. Your request is a draft again with "
-        "no dates, everything in it kept; book new dates and submit it again."
-    ),
-    BumpOutcome.CANCEL: (
-        "حجز مشرف عام تواريخكم ({start} → {end}) لفعالية أخرى، وأُلغي طلبكم.\n"
-        "A super admin booked your dates ({start} → {end}) for another event, and your request was cancelled."
-    ),
-}
 
 
 def _check_one_live_hold(session: Session, department_id: int, ignore_id: str | None = None) -> None:
@@ -1404,7 +1390,12 @@ def set_poster(session: Session, caller: Caller, request: EventRequests, url: st
         notifications.notify(session, request.department_id, request, PipelineNotificationKind.REQUEST_AMENDED, payload)
         emails.append(
             notifications.department_email(
-                session, request.department_id, request, PipelineNotificationKind.REQUEST_AMENDED, caller.member
+                session,
+                request.department_id,
+                request,
+                PipelineNotificationKind.REQUEST_AMENDED,
+                caller.member,
+                changes=payload["changes"],
             )
         )
         media_task = get_task(request, PipelineTeam.MEDIA)
@@ -1416,7 +1407,12 @@ def set_poster(session: Session, caller: Caller, request: EventRequests, url: st
                 )
                 emails.append(
                     notifications.department_email(
-                        session, media_dept.id, request, PipelineNotificationKind.REQUEST_AMENDED, caller.member
+                        session,
+                        media_dept.id,
+                        request,
+                        PipelineNotificationKind.REQUEST_AMENDED,
+                        caller.member,
+                        changes=payload["changes"],
                     )
                 )
     notion.mark(session, request)

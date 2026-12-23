@@ -4,7 +4,7 @@
   for that department sees it; each person marks their own read.
 - ``department_email`` prepares the email for a department. Every current
   member of the department is a recipient, permission or not. Every kind
-  uses the one layout in ``pipeline_email``.
+  is worded in ``pipeline_email`` and laid out by ``system_email``.
 
 Staging and local development never reach the department: every send
 there goes to whoever clicked instead (``app/services/email_redirect.py``).
@@ -31,10 +31,12 @@ from app.DB.schema import (
     EmailLogsEmailType,
     EmailProvider,
     EventRequests,
+    EventRequestStage,
     Members,
     PipelineNotificationKind,
     PipelineNotificationReads,
     PipelineNotifications,
+    PipelineTeam,
 )
 from app.semesters import current_semester
 from app.services import pipeline_email
@@ -93,6 +95,7 @@ def _content(
     changes: list[dict] | None,
     reason: str | None,
     by: str | None,
+    team: PipelineTeam | None,
 ) -> pipeline_email.Content:
     return pipeline_email.Content(
         kind=kind,
@@ -106,6 +109,8 @@ def _content(
         changes=tuple(changes or ()),
         reason=reason,
         by=by,
+        cancelled=request.stage == EventRequestStage.CANCELLED,
+        team=team,
     )
 
 
@@ -122,7 +127,7 @@ def department_email(
     """The email for every current member of ``department_id``, sent on ``triggered_by``'s behalf.
 
     ``changes`` and ``reason`` are what Logistics confirmed differently, or what an
-    amendment changed, and why. The layout lives in ``pipeline_email``.
+    amendment changed, and why. The wording lives in ``pipeline_email``.
     """
     departments = team_queries.get_departments(session, {department_id})
     department = departments[0] if departments else None
@@ -130,8 +135,9 @@ def department_email(
     members = [m for m in department_members(session, department_id) if m.email]
     # The sweep sends hold expiries on the booker's behalf, but nobody did anything.
     by = None if kind == PipelineNotificationKind.HOLD_EXPIRED else triggered_by.name
-    content = _content(request, kind, department_name, note, changes, reason, by)
-    subject = pipeline_email.subject(kind, content.title)
+    team = next((t for t, d in team_queries.get_teams(session).items() if d.id == department_id), None)
+    content = _content(request, kind, department_name, note, changes, reason, by, team)
+    subject = pipeline_email.subject(content)
     body = pipeline_email.render(content)
     data = {"pipeline": {"request_id": request.id, "kind": kind.value, "department_id": department_id}}
 

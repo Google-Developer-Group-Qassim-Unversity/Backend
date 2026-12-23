@@ -6,6 +6,7 @@ app-password routing.
 """
 
 import logging
+import re
 import smtplib
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -17,9 +18,11 @@ from botocore.exceptions import ClientError
 
 from app.config import config
 from app.DB.schema import EmailLogsFromAddress, EmailProvider
-from app.services.certificate import EMAIL_TEMPLATE_PATH
+from app.services.certificate import ASSETS_DIR, EMAIL_TEMPLATE_PATH
 
 logger = logging.getLogger(__name__)
+
+EMAIL_ART_DIR = ASSETS_DIR / "email"
 
 SMTP_HOST = "smtp.gmail.com"
 SMTP_PORT = 587
@@ -194,6 +197,19 @@ def send_certificate_email(
     _dispatch(msg, provider, from_address, log_label=f"Email to {recipient}")
 
 
+def _set_html(msg: EmailMessage, html_content: str) -> None:
+    """Add the HTML part, with the pictures it names as ``cid:<name>`` attached inside it.
+
+    The names are the files in ``assets/email``; any other ``cid:`` is left alone.
+    """
+    msg.add_alternative(html_content, subtype="html")
+    html_part = msg.get_payload()[-1]  # type: ignore[index]
+    for name in sorted(set(re.findall(r'src="cid:([a-z-]+)"', html_content))):
+        picture = EMAIL_ART_DIR / f"{name}.png"
+        if picture.is_file():
+            html_part.add_related(picture.read_bytes(), maintype="image", subtype="png", cid=f"<{name}>")  # type: ignore[union-attr]
+
+
 def _build_blast_message(
     sender: str,
     recipients: list[str],
@@ -212,7 +228,7 @@ def _build_blast_message(
         msg.set_content(preview_text)
     else:
         msg.set_content("This email contains HTML. Please view it in an HTML-compatible client.")
-    msg.add_alternative(html_content, subtype="html")
+    _set_html(msg, html_content)
 
     for content, filename, content_type in attachments or []:
         maintype, _, subtype = (content_type or "application/octet-stream").partition("/")
@@ -282,7 +298,7 @@ def send_custom_html_email(
     msg["To"] = recipient
     msg["Subject"] = subject
     msg.set_content("This email contains HTML. Please view it in an HTML-compatible client.")
-    msg.add_alternative(html_content, subtype="html")
+    _set_html(msg, html_content)
 
     for content, filename, content_type in attachments or []:
         maintype, _, subtype = (content_type or "application/octet-stream").partition("/")
