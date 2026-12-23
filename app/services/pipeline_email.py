@@ -77,7 +77,7 @@ COPY: dict[Kind, Copy] = {
     Kind.CANCELLED: Copy(
         "cancelled",
         "انلغى طلب الفعالية",
-        "تقدرون توقفون شغلكم عليها.",
+        "تقدرون توقفون شغلكم عليه.",
         "This event request was cancelled. You can stop working on it.",
         button="شوف الطلب الملغي",
     ),
