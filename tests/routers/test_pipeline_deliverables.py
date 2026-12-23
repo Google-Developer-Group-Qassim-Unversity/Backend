@@ -96,6 +96,10 @@ def test_only_logistics_fills_in_the_confirmation(pipeline, world):
 
 
 def test_confirming_other_dates_moves_the_request_and_tells_the_department(pipeline, world):
+    req = pipeline.session.get(EventRequests, world["request_id"])
+    assert req is not None
+    req.is_official = 0
+    pipeline.session.flush()
     response = finish_with(
         pipeline, world, start_date="2026-07-22", end_date="2026-07-22", day_modes={"2026-07-22": "online"}
     )
@@ -136,6 +140,11 @@ def test_logistics_cannot_move_a_request_onto_a_taken_day(pipeline, world):
     )
     assert taken.status_code == 201
     pipeline.sign_in(world["people"]["logistics"])
+
+    req = pipeline.session.get(EventRequests, world["request_id"])
+    assert req is not None
+    req.is_official = 0
+    pipeline.session.flush()
 
     response = finish_with(
         pipeline, world, start_date="2026-07-23", end_date="2026-07-23", day_modes={"2026-07-23": "online"}
