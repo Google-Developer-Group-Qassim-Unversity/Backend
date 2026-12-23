@@ -91,14 +91,15 @@ def finish(
         raise ValueError("BackgroundTasks is required when FollowUps contains async tasks")
 
     if background_tasks is not None:
+        # Tasks run one after another and a failed email drops the rest, so the calendar goes first.
+        for request_id in dict.fromkeys(r for r in follow_ups.calendar if r):
+            pipeline_calendar.sync_after_commit(background_tasks, request_id)
         if follow_ups.emails:
             pipeline_notifications.send_after_commit(session, background_tasks, follow_ups.emails)
         for request in _unique_requests(follow_ups.notion):
             pipeline_notion.sync_after_commit(background_tasks, request)
         for page_id in dict.fromkeys(p for p in follow_ups.trash_notion_pages if p):
             background_tasks.add_task(pipeline_notion.trash_card, page_id)
-        for request_id in dict.fromkeys(r for r in follow_ups.calendar if r):
-            pipeline_calendar.sync_after_commit(background_tasks, request_id)
         if follow_ups.meet_sync or follow_ups.meet_room_sync or follow_ups.drop_meet:
             from app.services import event_pipeline
 

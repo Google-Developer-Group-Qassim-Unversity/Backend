@@ -1,6 +1,7 @@
 """Unit and integration tests for FollowUps and finish() (Section C, PR 1)."""
 
 import ast
+import asyncio
 import inspect
 from datetime import date
 from pathlib import Path
@@ -106,11 +107,11 @@ def test_finish_dispatches_and_deduplicates_every_follow_up(monkeypatch):
     finish(session, bg, follow_ups, commit=True)
     session.commit.assert_called_once()
     assert calls == [
+        ("calendar", "req-a"),
+        ("calendar", "req-b"),
         ("emails", [None]),
         ("notion", "req-a"),
         ("notion", "req-b"),
-        ("calendar", "req-a"),
-        ("calendar", "req-b"),
         ("reset_cache", True),
         ("refresh_points_cache", True),
     ]
@@ -127,6 +128,30 @@ def test_finish_dispatches_and_deduplicates_every_follow_up(monkeypatch):
     # Passing background_tasks=None when async tasks are queued fails loudly.
     with pytest.raises(ValueError):
         finish(session, None, FollowUps(calendar=["req-a"]), commit=False)
+
+
+def test_failed_email_does_not_stop_the_calendar_sync(monkeypatch):
+    synced: list[str] = []
+
+    def failing_email():
+        raise RuntimeError("mail is down")
+
+    monkeypatch.setattr(
+        event_follow_ups.pipeline_notifications,
+        "send_after_commit",
+        lambda session, bg, emails: bg.add_task(failing_email),
+    )
+    monkeypatch.setattr(
+        event_follow_ups.pipeline_calendar,
+        "sync_after_commit",
+        lambda bg, request_id: bg.add_task(synced.append, request_id),
+    )
+
+    bg = BackgroundTasks()
+    finish(MagicMock(), bg, FollowUps(emails=[None], calendar=["req-a"]))
+    with pytest.raises(RuntimeError, match="mail is down"):
+        asyncio.run(bg())
+    assert synced == ["req-a"]
 
 
 def test_pipeline_service_writes_return_expected_follow_ups(pipeline):
