@@ -13,7 +13,7 @@ from pydantic import Field, field_validator, model_validator
 
 from app.clients import R2Client
 from app.DB import magazines as magazines_queries
-from app.DB.schema import Magazines, MagazineFiles, MagazineFileStatus, new_id
+from app.DB.schema import MagazineDirection, Magazines, MagazineFiles, MagazineFileStatus, new_id
 from app.dependencies import DB
 from app.exceptions import MagazineFileRejected
 from app.helpers import CurrentMember
@@ -46,6 +46,7 @@ class MagazineFileResponse(BaseClassModel):
     pages_ready: int
     page_width: int
     page_height: int
+    direction: MagazineDirection
     pdf_url: str
     page_images: list[str]
     thumbnails: list[str]
@@ -75,6 +76,8 @@ class CreateMagazineRequest(BaseClassModel):
 
     file_id: str | None = Field(default=None, min_length=1, max_length=36)
     cover_page: int | None = Field(default=None, ge=1)
+    # Which way an uploaded magazine's pages turn. Worked out from the PDF when left out.
+    direction: MagazineDirection | None = None
     slug: str | None = Field(default=None, min_length=1, max_length=120, pattern=SLUG_PATTERN)
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(default="", max_length=5000)
@@ -133,14 +136,15 @@ class CreateMagazineRequest(BaseClassModel):
                 raise ValueError("send either file_id, or pdf_url with cover_image and pages")
         elif any(value is None for value in links):
             raise ValueError("pdf_url, cover_image and pages are required without file_id")
-        elif self.cover_page is not None:
-            raise ValueError("cover_page needs file_id")
+        elif self.cover_page is not None or self.direction is not None:
+            raise ValueError("cover_page and direction need file_id")
         return self
 
 
 class UpdateMagazineRequest(BaseClassModel):
     file_id: str | None = Field(default=None, min_length=1, max_length=36)
     cover_page: int | None = Field(default=None, ge=1)
+    direction: MagazineDirection | None = None
     slug: str | None = Field(default=None, min_length=1, max_length=120, pattern=SLUG_PATTERN)
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=5000)
@@ -204,6 +208,7 @@ def _serialize_file(file: MagazineFiles, *, stalled: bool = False) -> MagazineFi
         pages_ready=file.pages_ready,
         page_width=file.page_width,
         page_height=file.page_height,
+        direction=file.direction,
         pdf_url=magazine_files.pdf_url(file),
         page_images=[magazine_files.page_url(file, page) for page in ready],
         thumbnails=[magazine_files.thumb_url(file, page) for page in ready],
@@ -340,6 +345,7 @@ def create_magazine(payload: CreateMagazineRequest, actor: CurrentMember, sessio
     file = _ready_file(session, payload.file_id) if payload.file_id is not None else None
     if file is not None:
         cover_page = payload.cover_page or 1
+        file.direction = payload.direction or file.direction
         content = {
             "file": file,
             "cover_page": cover_page,
@@ -417,6 +423,10 @@ def update_magazine(magazine_id: str, payload: UpdateMagazineRequest, session: D
             raise MagazineFileRejected("no_uploaded_pdf", "Only an uploaded PDF has pages to pick a cover from")
         magazine.cover_page = payload.cover_page
         magazine.cover_image = _cover_url(magazine.file, payload.cover_page)
+    if payload.direction is not None:
+        if magazine.file is None:
+            raise MagazineFileRejected("no_uploaded_pdf", "Only an uploaded PDF has pages that turn")
+        magazine.file.direction = payload.direction
 
     session.commit()
     session.refresh(magazine)

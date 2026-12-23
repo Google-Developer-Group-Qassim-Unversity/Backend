@@ -5,7 +5,7 @@ from datetime import date
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
-from app.DB.schema import Magazines, MagazineFiles, MagazineFileStatus
+from app.DB.schema import MagazineDirection, Magazines, MagazineFiles, MagazineFileStatus
 
 # Each finished page updates the row, so a longer silence means the server
 # restarted halfway and nothing is working on the file any more.
@@ -32,6 +32,7 @@ def create_file(
         pages_ready=0,
         page_width=page_width,
         page_height=page_height,
+        direction=MagazineDirection.RTL,
         created_by=created_by,
     )
     session.add(file)

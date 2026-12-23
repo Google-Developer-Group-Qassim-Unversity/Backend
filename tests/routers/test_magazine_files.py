@@ -86,6 +86,9 @@ def test_the_cover_and_the_pdf_can_be_changed_later(clerk_client: TestClient, fa
     assert_unprocessable(beyond)
     assert beyond.json()["code"] == "no_such_page"
 
+    assert moved["file"]["direction"] == "rtl"
+    assert clerk_client.patch(url, json={"direction": "ltr"}).json()["file"]["direction"] == "ltr"
+
     replaced = clerk_client.patch(url, json={"file_id": second}).json()
     assert (replaced["file"]["id"], replaced["pages"], replaced["cover_page"]) == (second, 2, 1)
     assert second in replaced["pdf_url"] and second in replaced["cover_image"]

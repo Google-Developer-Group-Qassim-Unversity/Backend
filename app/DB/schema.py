@@ -2348,6 +2348,13 @@ class MagazineFileStatus(str, enum.Enum):
     FAILED = "failed"
 
 
+class MagazineDirection(str, enum.Enum):
+    """Which way the pages turn. ``rtl`` puts page 3 to the left of page 2, as in an Arabic book."""
+
+    RTL = "rtl"
+    LTR = "ltr"
+
+
 class MagazineFiles(Base):
     """A magazine PDF in our storage and the page images made from it.
 
@@ -2371,6 +2378,11 @@ class MagazineFiles(Base):
     pages_ready: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False, server_default=text("'0'"))
     page_width: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
     page_height: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    direction: Mapped[MagazineDirection] = mapped_column(
+        Enum(MagazineDirection, values_callable=lambda cls: [member.value for member in cls]),
+        nullable=False,
+        server_default=text("'rtl'"),
+    )
     created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")

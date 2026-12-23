@@ -18,8 +18,9 @@ from PIL import Image
 from app.config import config
 from app.DB import magazines as magazines_queries
 from app.DB.main import db_session
-from app.DB.schema import MagazineFiles, MagazineFileStatus
+from app.DB.schema import MagazineDirection, MagazineFiles, MagazineFileStatus
 from app.exceptions import MagazineFileRejected
+from app.services import magazine_direction
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,8 @@ def inspect(path: Path) -> tuple[int, int, int]:
     return pages, max(1, round(width * scale)), max(1, round(height * scale))
 
 
-def _render_page(document: pdfium.PdfDocument, index: int) -> Image.Image:
+def _render_page(document: pdfium.PdfDocument, index: int) -> tuple[Image.Image, str]:
+    """The page as a picture, and its text."""
     with _pdfium_lock:
         page = document[index]
         try:
@@ -90,7 +92,10 @@ def _render_page(document: pdfium.PdfDocument, index: int) -> Image.Image:
             # Copied out of PDFium's own memory, which goes away with the bitmap.
             image = bitmap.to_pil().convert("RGB")
             bitmap.close()
-            return image
+            textpage = page.get_textpage()
+            text = textpage.get_text_range()
+            textpage.close()
+            return image, text
         finally:
             page.close()
 
@@ -117,7 +122,8 @@ def _store(client: Any, file_id: str, name: str, body: Any, content_type: str, *
     )
 
 
-def _render_and_store(client: Any, file_id: str, file_name: str, path: Path) -> None:
+def _render_and_store(client: Any, file_id: str, file_name: str, path: Path) -> MagazineDirection:
+    """Store everything, and say which way the pages turn."""
     with path.open("rb") as pdf:
         _store(
             client, file_id, "magazine.pdf", pdf, "application/pdf", ContentDisposition=_content_disposition(file_name)
@@ -126,19 +132,30 @@ def _render_and_store(client: Any, file_id: str, file_name: str, path: Path) -> 
     with _pdfium_lock:
         document = pdfium.PdfDocument(path)
         pages = len(document)
+    edges: list[magazine_direction.Edges] = []
+    text = ""
     try:
         for number in range(1, pages + 1):
-            image = _render_page(document, number - 1)
+            image, page_text = _render_page(document, number - 1)
             _store(client, file_id, f"page-{number:03d}.webp", _webp(image), "image/webp")
             image.thumbnail((THUMB_LONG_SIDE, THUMB_LONG_SIDE))
+            edges.append(magazine_direction.edges(image))
+            text += page_text
             _store(client, file_id, f"thumb-{number:03d}.webp", _webp(image), "image/webp")
             _record(file_id, pages_ready=number)
     finally:
         with _pdfium_lock:
             document.close()
+    return magazine_direction.detect(edges, text)
 
 
-def _record(file_id: str, *, pages_ready: int | None = None, status: MagazineFileStatus | None = None) -> None:
+def _record(
+    file_id: str,
+    *,
+    pages_ready: int | None = None,
+    status: MagazineFileStatus | None = None,
+    direction: MagazineDirection | None = None,
+) -> None:
     with db_session() as session:
         file = magazines_queries.get_file(session, file_id)
         if file is None:
@@ -147,14 +164,16 @@ def _record(file_id: str, *, pages_ready: int | None = None, status: MagazineFil
             file.pages_ready = pages_ready
         if status is not None:
             file.status = status
+        if direction is not None:
+            file.direction = direction
         session.commit()
 
 
 def process(client: Any, file_id: str, file_name: str, path: Path) -> None:
     """Background task: store the PDF and its pages. Removes the temporary copy at ``path``."""
     try:
-        _render_and_store(client, file_id, file_name, path)
-        _record(file_id, status=MagazineFileStatus.READY)
+        direction = _render_and_store(client, file_id, file_name, path)
+        _record(file_id, status=MagazineFileStatus.READY, direction=direction)
     except Exception:
         logger.exception("Magazine file %s could not be processed", file_id)
         _record(file_id, status=MagazineFileStatus.FAILED)

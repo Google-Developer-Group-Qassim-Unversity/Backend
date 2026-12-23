@@ -30,6 +30,7 @@ def upgrade() -> None:
         sa.Column("pages_ready", mysql.INTEGER(unsigned=True), nullable=False, server_default=sa.text("'0'")),
         sa.Column("page_width", mysql.INTEGER(unsigned=True), nullable=False),
         sa.Column("page_height", mysql.INTEGER(unsigned=True), nullable=False),
+        sa.Column("direction", sa.Enum("rtl", "ltr"), nullable=False, server_default="rtl"),
         sa.Column("created_by", mysql.INTEGER(unsigned=True), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),
         sa.Column(
