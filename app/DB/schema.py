@@ -2356,6 +2356,7 @@ class Magazines(Base):
     title: Mapped[str] = mapped_column(String(200), nullable=False)
     description: Mapped[Optional[str]] = mapped_column(TEXT)
     pdf_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    download_url: Mapped[Optional[str]] = mapped_column(String(500))
     cover_image: Mapped[str] = mapped_column(String(500), nullable=False)
     publish_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
     pages: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
