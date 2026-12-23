@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import select
 
 from app.DB import members as member_queries
+from app.DB import attendances
 from app.DB.schema import (
     Departments,
     EventRequests,
@@ -18,7 +19,6 @@ from app.DB.schema import (
     FormType,
     MemberDevices,
     MemberNotificationPrefs,
-    MembersLogs,
     PushEnvironment,
     PushKind,
     PushNotifications,
@@ -26,7 +26,8 @@ from app.DB.schema import (
 )
 from app.services.pipeline_sweep import SweepResult, run_sweep
 from app.services.push import triggers
-from tests.push_support import add_device, attendance_log, deliver, make_event, make_member, register, set_prefs
+from tests.event_support import attend
+from tests.push_support import add_device, pays, deliver, make_event, make_member, register, set_prefs
 from tests.utils import assert_2xx
 
 
@@ -115,7 +116,7 @@ def mark(client, event_id, member_id, day=1):
 
 def test_staff_attendance_pushes_the_days_points(admin_client, db_session, push_on, apns_mock, frozen):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0), end=datetime(2026, 7, 19, 18, 0))
-    log = attendance_log(db_session, event, points=5)
+    pays(db_session, event, points=5)
     member = app_user(db_session)
     db_session.commit()
 
@@ -125,8 +126,8 @@ def test_staff_attendance_pushes_the_days_points(admin_client, db_session, push_
 
     found = rows(db_session, PushKind.POINTS)
     assert [r.dedupe_key for r in found] == [
-        f"points:{log.id}:{member.id}:2026-07-18",
-        f"points:{log.id}:{member.id}:2026-07-19",
+        f"points:day:{event.days[0].id}:{member.id}",
+        f"points:day:{event.days[1].id}:{member.id}",
     ]
     assert found[0].payload["ar"]["title"] == "\u2066+5\u2069 نقاط"
     assert found[0].payload["en"]["body"] == "\u2068Intro to ML\u2069 · added to your balance"
@@ -134,20 +135,18 @@ def test_staff_attendance_pushes_the_days_points(admin_client, db_session, push_
     assert {r.status for r in found} == {PushStatus.SENT}
 
 
-def test_points_include_the_logs_bonus(db_session, push_on):
-    from app.DB.schema import Modifications, ModificationsType
-
+def test_a_points_push_includes_the_events_own_adjustment(admin_client, db_session, push_on, apns_mock, frozen):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
-    log = attendance_log(db_session, event, points=5)
-    db_session.add(Modifications(log_id=log.id, type=ModificationsType.BONUS, value=3))
-    db_session.add(Modifications(log_id=log.id, type=ModificationsType.DISCOUNT, value=1))
-    db_session.flush()
-    assert triggers.log_points(db_session, log.id) == 7
+    pays(db_session, event, points=5).adjustment = 2
+    member = app_user(db_session)
+    db_session.commit()
+    mark(admin_client, event.id, member.id)
+    assert rows(db_session, PushKind.POINTS)[0].payload["en"]["title"].count("+7") == 1
 
 
 def test_no_points_push_without_the_app_or_with_the_switch_off(admin_client, db_session, push_on):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
-    attendance_log(db_session, event)
+    pays(db_session, event)
     no_app, muted = make_member(db_session), app_user(db_session, points=False)
     dev_build = make_member(db_session)
     add_device(db_session, dev_build, environment=PushEnvironment.DEVELOPMENT)
@@ -159,7 +158,7 @@ def test_no_points_push_without_the_app_or_with_the_switch_off(admin_client, db_
 
 def test_nothing_is_queued_while_push_is_off(admin_client, db_session):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
-    attendance_log(db_session, event)
+    pays(db_session, event)
     member = app_user(db_session)
     db_session.commit()
     mark(admin_client, event.id, member.id)
@@ -273,12 +272,12 @@ def test_each_day_of_a_multi_day_event_gets_its_reminder(db_session, push_on):
 
 def test_reminders_skip_pending_registrations_check_ins_and_unattended_events(db_session, push_on):
     event = make_event(db_session, start=datetime(2026, 7, 20, 13, 0))
-    log = attendance_log(db_session, event)
+    pays(db_session, event)
     accepted, pending, checked_in = app_user(db_session), app_user(db_session), app_user(db_session)
     register(db_session, event, accepted)
     register(db_session, event, pending, accepted=False)
     register(db_session, event, checked_in)
-    db_session.add(MembersLogs(member_id=checked_in.id, log_id=log.id, date=datetime(2026, 7, 20, 11, 0)))
+    attend(db_session, event, checked_in.id)
     for status, location, form in (
         (EventsStatus.DRAFT, EventsLocationType.ON_SITE, FormType.REGISTRATION),
         (EventsStatus.CANCELLED, EventsLocationType.ON_SITE, FormType.REGISTRATION),
@@ -312,8 +311,7 @@ def test_a_rescheduled_event_drops_the_old_reminder(db_session, push_on, apns_mo
     register(db_session, event, app_user(db_session))
     db_session.commit()
     sweep(db_session, frozen.now)
-    event.start_datetime = datetime(2026, 7, 20, 14, 0)
-    event.end_datetime = datetime(2026, 7, 20, 16, 0)
+    event.days[0].starts_at, event.days[0].ends_at = datetime(2026, 7, 20, 14, 0), datetime(2026, 7, 20, 16, 0)
     db_session.commit()
     deliver()
     assert rows(db_session, PushKind.REMINDER)[0].last_error == "event_changed"
@@ -454,7 +452,7 @@ def test_deleting_an_account_removes_phones_switches_and_every_notification(db_s
 
 def test_removed_attendance_drops_the_waiting_points_push(admin_client, db_session, push_on, frozen):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
-    attendance_log(db_session, event)
+    pays(db_session, event)
     member = app_user(db_session)
     db_session.commit()
     frozen.set(datetime(2026, 7, 20, 20, 0))  # 23:00 Riyadh: held until 08:00
@@ -476,7 +474,7 @@ def test_a_failing_push_never_blocks_the_attendance(admin_client, db_session, pu
     from app.services.push import outbox
 
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
-    log = attendance_log(db_session, event)
+    pays(db_session, event)
     member = app_user(db_session)
     db_session.commit()
 
@@ -486,7 +484,7 @@ def test_a_failing_push_never_blocks_the_attendance(admin_client, db_session, pu
     monkeypatch.setattr(outbox, "enqueue", broken)
     mark(admin_client, event.id, member.id)
     db_session.expire_all()
-    assert db_session.scalars(select(MembersLogs).where(MembersLogs.log_id == log.id)).all()
+    assert attendances.member_ids_of_event(db_session, event.id) == [member.id]
 
 
 def test_a_failing_push_rule_never_stops_the_sweep(db_session, push_on, frozen, monkeypatch):

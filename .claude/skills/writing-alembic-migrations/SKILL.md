@@ -45,7 +45,8 @@ Alembic from treating the database views in `VIEWS` as tables.
 
 MySQL commits every DDL statement on its own, so a migration that fails halfway leaves a half-changed
 schema and the deploy can't simply retry. Put every check that can fail first and raise before the
-first `op.create_table` or `op.alter_column`. `_check_fake_event_dependencies()` in
+first `op.create_table` or `op.alter_column`. The API is stopped while a migration runs, so nothing
+writes meanwhile, and a slow one is a long outage. `_check_fake_event_dependencies()` in
 `alembic/versions/a7b8c9d0e1f2_separate_bonuses_from_events.py` is the model to follow.
 
 Production data has shapes the tests never made. The bonuses migration failed on staging because of

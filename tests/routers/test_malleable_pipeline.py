@@ -509,8 +509,8 @@ def test_amending_a_published_request_keeps_events_page_edits_it_did_not_touch(p
     ev = publish_ready(pipeline, world)
     # An Events page edit from before the two-way sync existed: the request never heard of it.
     ev.location = "Hall 9"
-    ev.start_datetime = datetime(2026, 7, 23, 16, 0)
-    ev.end_datetime = datetime(2026, 7, 24, 18, 0)
+    for day, date in zip(ev.days, (23, 24), strict=True):
+        day.starts_at, day.ends_at = datetime(2026, 7, date, 16, 0), datetime(2026, 7, date, 18, 0)
     ev.meeting_url = None
     pipeline.session.flush()
 
@@ -534,6 +534,31 @@ def test_amending_a_published_request_keeps_events_page_edits_it_did_not_touch(p
     ev = event_of(pipeline, world["request_id"])
     assert ev.location == "Hall 9 · B2"
     assert ev.start_datetime == datetime(2026, 7, 23, 16, 0)
+
+
+def test_separate_days_survive_a_logistics_revision(pipeline, world):
+    ev = publish_ready(pipeline, world)
+    details = pipeline.client.get(f"/events/{ev.id}/details").json()
+    separate = [("2026-07-20T10:00:00", "2026-07-20T12:00:00"), ("2026-07-23T18:00:00", "2026-07-23T20:00:00")]
+    res = pipeline.client.put(
+        f"/events/{ev.id}",
+        json={
+            "event": details["event"],
+            "actions": details["actions"],
+            "days": [{"starts_at": starts, "ends_at": ends} for starts, ends in separate],
+        },
+    )
+    assert res.status_code == 200, res.text
+
+    # Every date the request holds has a mode, so Logistics can finish again without inventing days.
+    res = pipeline.client.post(f"{world['url']}/tasks/logistics/reopen", json={"reason": "Check the hall"})
+    assert res.status_code == 200, res.text
+    task = next(t for t in res.json()["tasks"] if t["team"] == "logistics")
+    assert set(task["deliverable"]["day_modes"]) == {"2026-07-20", "2026-07-21", "2026-07-22", "2026-07-23"}
+    done = pipeline.client.post(f"{world['url']}/tasks/logistics/complete", json=task["deliverable"])
+    assert done.status_code == 200, done.text
+    ev = event_of(pipeline, world["request_id"])
+    assert [(d.starts_at.isoformat(), d.ends_at.isoformat()) for d in ev.days] == separate
 
 
 def test_reopening_logistics_or_media_takes_a_ready_request_back_to_media_only(pipeline, world):

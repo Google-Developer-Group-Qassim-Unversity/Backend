@@ -805,8 +805,8 @@ def _pull_from_event(request: EventRequests, event: Events) -> tuple[bool, str |
 
     Returns ``(poster_changed, dropped_meet_event_id)``.
     """
-    new_start = event.start_datetime.date()
-    new_end = event.end_datetime.date()
+    dates = [day.starts_at.date() for day in event.days]
+    new_start, new_end = dates[0], dates[-1]
     new_mode = "online" if event.location_type == EventsLocationType.ONLINE else "on_site"
 
     request.title = event.name
@@ -819,12 +819,14 @@ def _pull_from_event(request: EventRequests, event: Events) -> tuple[bool, str |
 
     # Preserve existing day modes on overlapping days for hybrid events when staying on-site.
     prev_modes = dict(request.day_modes or {})
+    # The request books every date from its start to its end, so the dates between separate days need a mode too.
+    held = {d.isoformat() for d in dates}
     new_days = [d.isoformat() for d in pipeline.days_between(new_start, new_end)]
     if new_mode == "online":
         request.day_modes = {d: "online" for d in new_days}
     else:
-        rebuilt = {d: prev_modes.get(d, "on_site") for d in new_days}
-        if "on_site" not in rebuilt.values():
+        rebuilt = {d: prev_modes.get(d, "on_site") if d in held else "on_site" for d in new_days}
+        if "on_site" not in {rebuilt[d] for d in held}:
             rebuilt = {d: "on_site" for d in new_days}
         request.day_modes = rebuilt
 

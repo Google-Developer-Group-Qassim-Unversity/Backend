@@ -247,6 +247,47 @@ class EventNotFound(NotFound):
         super().__init__("Event", id)
 
 
+class EventDayNotFound(NotFound):
+    code = "event_day_not_found"
+
+    def __init__(self, id: str):
+        super().__init__("Event day", id)
+
+
+class InvalidEventDays(KnownHttpException):
+    """An event cannot be on these days."""
+
+    code = "invalid_days"
+
+    def __init__(self, detail: str):
+        super().__init__(status_code=422, detail=detail)
+
+
+class DayHasAttendance(KnownHttpException):
+    """An edit would remove a day somebody attended."""
+
+    code = "day_has_attendance"
+
+    def __init__(self, count: int, dates: list[date]):
+        super().__init__(
+            status_code=409,
+            detail=f"{count} attendance records are on the days this removes ({', '.join(d.isoformat() for d in dates)}). "
+            "Remove that attendance first, or move the day instead.",
+        )
+
+
+class SeparateDays(KnownHttpException):
+    """A start and an end cannot describe the new days of an event whose days do not simply follow each other."""
+
+    code = "separate_days"
+
+    def __init__(self):
+        super().__init__(
+            status_code=409,
+            detail="This event is on separate days. Change its days one by one, or move the whole event together.",
+        )
+
+
 class ActionNotFound(NotFound):
     def __init__(self, id: str | int):
         super().__init__("Action", id)

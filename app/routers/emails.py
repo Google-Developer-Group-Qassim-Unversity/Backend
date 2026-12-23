@@ -7,7 +7,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 import time
 
-from app.DB import events as events_queries, logs as log_queries
+from app.DB import attendances as attendance_queries, events as events_queries
 from app.DB import emails as email_queries
 from app.DB.main import db_session
 from urllib.parse import quote
@@ -176,7 +176,7 @@ def send_certificates(event_id: int, requesting_member: CurrentMember, backgroun
     event = events_queries.get_event_by_id(session, event_id)
     logger.info(f"Found event: [{event.name}]")
 
-    attendance = log_queries.get_event_attendance(session, event_id, "exclusive_all")
+    attendance = attendance_queries.for_event(session, event, every_day=True)
     logger.info(f"Found [{len(attendance)}] attendees who attended all days for event [{event.name}]")
 
     date_str = format_event_date(event)
@@ -347,8 +347,8 @@ def send_direct_email(
     response_model=CertificateEligibleCountResponse,
 )
 def get_certificate_eligible_count(event_id: int, session: DB):
-    events_queries.get_event_by_id(session, event_id)  # 404s if the event does not exist
-    attendance = log_queries.get_event_attendance(session, event_id, "exclusive_all")
+    event = events_queries.get_event_by_id(session, event_id)
+    attendance = attendance_queries.for_event(session, event, every_day=True)
     already_sent = email_queries.get_members_who_received_certificate(session, event_id)
     already_sent_ids = {m["id"] for m in already_sent}
     eligible = [r for r in attendance if r.Member.id not in already_sent_ids]
@@ -410,7 +410,7 @@ def download_certificate(
 ):
     event = events_queries.get_event_by_id(session, event_id)
 
-    attendance = log_queries.get_event_attendance(session, event_id, "exclusive_all")
+    attendance = attendance_queries.for_event(session, event, every_day=True)
     attended_member_ids = {r.Member.id for r in attendance}
 
     if member.id not in attended_member_ids:

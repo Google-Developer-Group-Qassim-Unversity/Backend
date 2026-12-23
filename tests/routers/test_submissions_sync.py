@@ -11,6 +11,8 @@ row says what happened.
 """
 
 import httplib2
+from datetime import datetime
+
 import pytest
 from fastapi.testclient import TestClient
 from google.auth.exceptions import RefreshError, TransportError
@@ -23,6 +25,7 @@ from app.exceptions import BadGateway, GoogleFormAuthExpired, NotFound, ServiceU
 from app.services.form_responses import FormAccess, RecordedFormResponses, reraise_mapped, get_form_responses
 from app.services.form_sync import extract_email_answer, sync_form_submissions, sync_manual_form_submissions
 from tests.utils import assert_2xx, semester_id_on
+from tests.event_support import days
 
 GOOGLE_FORM_ID = "google-form-abc"
 
@@ -87,8 +90,7 @@ def linked_form(db_session):
         name="form sync event",
         location_type=EventsLocationType.ONLINE,
         location="space",
-        start_datetime="2026-06-29 00:00:00",
-        end_datetime="2026-06-29 00:00:00",
+        days=days(datetime(2026, 6, 29), datetime(2026, 6, 29)),
         semester_id=semester_id_on(db_session, "2026-06-29"),
         status=EventsStatus.PUBLISHED,
     )

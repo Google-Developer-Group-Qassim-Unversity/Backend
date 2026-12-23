@@ -87,18 +87,6 @@ def test_update_can_hide_an_action(admin_points_client: TestClient):
     assert response.json()["is_hidden"] is True
 
 
-def test_create_and_update_is_attendable(admin_points_client: TestClient):
-    created = create(admin_points_client, action_type="member", is_attendable=True)
-    assert created["is_attendable"] is True
-
-    by_id = {a["id"]: a for a in admin_points_client.get("/actions/all").json()}
-    assert by_id[created["id"]]["is_attendable"] is True
-
-    toggled = admin_points_client.put(f"/actions/{created['id']}", json={"is_attendable": False})
-    assert_2xx(toggled)
-    assert toggled.json()["is_attendable"] is False
-
-
 def test_categorised_actions_reads_composite_pairs_from_db_and_excludes_them_from_singles(
     client: TestClient, db_session, seed_refs
 ):

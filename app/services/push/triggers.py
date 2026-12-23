@@ -7,10 +7,9 @@ time-based rules: ``reminder`` (an hour before each event day) and
 ``new_event`` (an event that became open). A member's own QR check-in queues
 nothing; the app shows its own success screen.
 
-Event times are Riyadh wall clock, our columns UTC (``clock``). Attendance
-rows (``members_logs.date``) are written with the process clock, so their
-day is read exactly as ``is_member_marked_for_day`` reads it: the stored value
-through ``get_effective_date``, never converted.
+Event times are Riyadh wall clock, our columns UTC (``clock``). Which day an
+attendance is for is stored on it (``attendances.event_day_id``), never worked
+out from a time.
 
 A row can wait until 08:00 (quiet hours), so delivery asks ``cause_gone``
 again first: staff can remove attendance, a registration can be cancelled.
@@ -22,31 +21,30 @@ from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import config
+from app.DB import attendances as attendance_queries
+from app.DB import event_points as points_queries
 from app.DB import push as push_queries
 from app.DB.schema import (
+    Attendances,
     Bonuses,
     BonusGrantRecipients,
     BonusGrants,
+    EventDays,
     EventRequests,
     Events,
     EventsLocationType,
     EventsStatus,
     Forms,
     FormType,
-    Logs,
-    MembersLogs,
-    Modifications,
-    ModificationsType,
     PushKind,
     PushNotifications,
     Submissions,
     SubmissionsSubmissionType,
 )
-from app.helpers import get_effective_date
 from app.services.push import clock, links, messages, outbox
 from app.services.push.outbox import Push
 
@@ -66,42 +64,6 @@ REGISTRATION_FORMS = (FormType.REGISTRATION, FormType.GOOGLE)
 
 
 # ---------------------------------------------------------------- shared
-
-
-def event_days(event: Events) -> int:
-    """As ``app.routers.attendance.get_event_days``."""
-    return (event.end_datetime - event.start_datetime).days + 1
-
-
-def day_start(event: Events, day: int) -> datetime:
-    """Day ``day`` (1-based) starts on the start date + day - 1, at the start time. Riyadh wall clock."""
-    return event.start_datetime + timedelta(days=day - 1)
-
-
-def log_points(session: Session, log_id: int) -> int:
-    """One attendance (or custom-points entry) on this log is worth: the log's snapshotted points plus its bonus or discount.
-
-    The same rule as the points queries in app/DB/points.py.
-    """
-    base = session.scalar(select(Logs.points).where(Logs.id == log_id))
-    modifier = session.scalar(
-        select(
-            func.coalesce(
-                func.sum(
-                    case(
-                        (Modifications.type == ModificationsType.DISCOUNT, -func.abs(Modifications.value)),
-                        else_=func.abs(Modifications.value),
-                    )
-                ),
-                0,
-            )
-        ).where(Modifications.log_id == log_id)
-    )
-    return int(base or 0) + int(modifier or 0)
-
-
-def _effective_day(value: datetime):
-    return get_effective_date(value, config.ATTENDANCE_EARLY_HOURS_THRESHOLD)
 
 
 def never_blocks(trigger: Callable[..., int]) -> Callable[..., int]:
@@ -153,18 +115,17 @@ def acceptance_sent(session: Session, event: Events, submissions: Sequence[Any])
 
 
 @never_blocks
-def attendance_recorded(session: Session, event: Events, log: Logs, member_log: MembersLogs) -> int:
+def attendance_recorded(session: Session, event: Events, day: EventDays, member_id: int) -> int:
     """Staff recorded a day's attendance (card scan, manual, import). One push per member per event day."""
     if not config.push_enabled:
         return 0
-    count = log_points(session, log.id)
+    count = points_queries.attendance_points(session, event.id) or 0
     if count <= 0:
         return 0
-    day = _effective_day(member_log.date).isoformat()
     push = Push(
-        member_id=member_log.member_id,
-        dedupe_key=f"points:{log.id}:{member_log.member_id}:{day}",
-        cause={"type": "attendance", "log_id": log.id, "day": day},
+        member_id=member_id,
+        dedupe_key=f"points:day:{day.id}:{member_id}",
+        cause={"type": "attendance", "event_day_id": day.id},
     )
     return _points(session, event, [push], count)
 
@@ -240,14 +201,13 @@ def enqueue_event_reminders(session: Session, now: datetime, result) -> None:
         )
     ).all()
     for event in events:
-        total = event_days(event)
-        for day in range(1, total + 1):
-            starts = day_start(event, day)
-            if local_now < starts <= horizon:
-                result.push_reminders += _remind(session, event, day, total, starts, now)
+        for number, day in enumerate(event.days, start=1):
+            if local_now < day.starts_at <= horizon:
+                result.push_reminders += _remind(session, event, day, number, now)
 
 
-def _remind(session: Session, event: Events, day: int, total: int, starts: datetime, now: datetime) -> int:
+def _remind(session: Session, event: Events, day: EventDays, number: int, now: datetime) -> int:
+    starts = day.starts_at
     registrations = session.execute(
         select(Submissions.id, Submissions.member_id)
         .join(Forms, Forms.id == Submissions.form_id)
@@ -261,7 +221,7 @@ def _remind(session: Session, event: Events, day: int, total: int, starts: datet
     ).all()
     if not registrations:
         return 0
-    checked_in = _checked_in(session, event.id, starts.date())
+    checked_in = attendance_queries.member_ids_on_day(session, day.id)
     day_key = starts.date().isoformat()
     pushes = [
         Push(
@@ -276,7 +236,7 @@ def _remind(session: Session, event: Events, day: int, total: int, starts: datet
         session,
         PushKind.REMINDER,
         pushes,
-        text=messages.reminder(event.name, event.location, starts, day, total),
+        text=messages.reminder(event.name, event.location, starts, number, len(event.days)),
         url=links.event_url(event.id),
         thread_id=f"event-{event.id}",
         event_id=event.id,
@@ -284,15 +244,6 @@ def _remind(session: Session, event: Events, day: int, total: int, starts: datet
         quiet_hours=False,
         now=now,
     )
-
-
-def _checked_in(session: Session, event_id: int, day) -> set[int]:
-    rows = session.execute(
-        select(MembersLogs.member_id, MembersLogs.date)
-        .join(Logs, Logs.id == MembersLogs.log_id)
-        .where(Logs.event_id == event_id)
-    ).all()
-    return {member_id for member_id, logged in rows if _effective_day(logged) == day}
 
 
 def enqueue_new_events(session: Session, now: datetime, result) -> None:
@@ -390,7 +341,7 @@ def cause_gone(session: Session, row: PushNotifications) -> str | None:
         event = session.get(Events, row.event_id)
         if event is None or event.status != EventsStatus.PUBLISHED:
             return "event_closed"
-        starts = [day_start(event, day).isoformat() for day in range(1, event_days(event) + 1)]
+        starts = [day.starts_at.isoformat() for day in event.days]
         return None if cause.get("starts") in starts else "event_changed"
     if row.kind == PushKind.POINTS:
         if cause.get("type") == "bonus":
@@ -408,13 +359,12 @@ def cause_gone(session: Session, row: PushNotifications) -> str | None:
                 )
             )
             return None if recipient_id is not None else "points_removed"
-        log_id = cause.get("log_id")
-        dates = session.scalars(
-            select(MembersLogs.date).where(MembersLogs.member_id == row.member_id, MembersLogs.log_id == log_id)
-        ).all()
-        if cause.get("type") == "custom":
-            return None if dates else "points_removed"
-        return None if any(_effective_day(d).isoformat() == cause.get("day") for d in dates) else "points_removed"
+        attended = session.scalar(
+            select(Attendances.id).where(
+                Attendances.member_id == row.member_id, Attendances.event_day_id == cause.get("event_day_id")
+            )
+        )
+        return None if attended is not None else "points_removed"
     if row.kind == PushKind.NEW_EVENT:
         event = session.get(Events, row.event_id)
         return None if event is not None and event.status == EventsStatus.PUBLISHED else "event_closed"

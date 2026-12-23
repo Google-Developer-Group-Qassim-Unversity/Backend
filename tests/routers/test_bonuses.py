@@ -4,19 +4,10 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from app.DB.schema import (
-    Actions,
-    ActionsActionType,
-    Bonuses,
-    Events,
-    EventsLocationType,
-    EventsStatus,
-    Logs,
-    Semesters,
-    MembersLogs,
-)
+from app.DB.schema import Actions, ActionsActionType, Bonuses, Events, EventsLocationType, EventsStatus, Semesters
 from tests.factories import make_create_event_payload
 from tests.utils import assert_2xx, assert_forbidden, assert_not_found, semester_id_on
+from tests.event_support import attend, days, pay
 
 
 def test_standalone_bonus_crud_and_totals(admin_points_client, client, db_session, seed_refs):
@@ -120,17 +111,14 @@ def test_leaderboard_does_not_cartesian_multiply_events_and_bonuses(admin_points
             name=f"Workshop {idx}",
             location_type=EventsLocationType.ON_SITE,
             location="Hall",
-            start_datetime=f"2026-07-0{idx + 1} 10:00:00",
-            end_datetime=f"2026-07-0{idx + 1} 12:00:00",
+            days=days(datetime(2026, 7, idx + 1, 10), datetime(2026, 7, idx + 1, 12)),
             status=EventsStatus.PUBLISHED,
             semester_id=sem_id,
         )
         db_session.add(ev)
         db_session.flush()
-        log = Logs(action_id=seed_refs.member_action.id, event_id=ev.id, points=seed_refs.member_action.points)
-        db_session.add(log)
-        db_session.flush()
-        db_session.add(MembersLogs(member_id=seed_refs.ahmed.id, log_id=log.id, date=datetime(2026, 7, idx + 1, 10, 0)))
+        pay(db_session, ev, seed_refs.member_action)
+        attend(db_session, ev, seed_refs.ahmed.id)
     db_session.commit()
 
     for idx in range(2):

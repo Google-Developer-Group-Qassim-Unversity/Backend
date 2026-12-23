@@ -7,11 +7,13 @@ from app.DB import (
     events as events_queries,
     forms as form_queries,
     submissions as submission_queries,
-    logs as log_queries,
+    attendances as attendance_queries,
+    event_days,
+    event_points as points_queries,
     members as member_queries,
 )
 
-from app.DB.schema import Events, EventsStatus, Logs
+from app.DB.schema import AttendanceMethod, EventDays, Events, EventsStatus
 from app.DB.wallet import get_public_profile_by_uuid
 from app.routers.member_account_models import CodedErrorResponse
 from app.routers.models import (
@@ -21,6 +23,7 @@ from app.routers.models import (
     ScanAttendanceRequest,
     ScanAttendanceResponse,
     BackfillAttendanceRequest,
+    BackfillFailure_model,
     BackfillAttendanceResponse,
 )
 from app.config import config
@@ -35,20 +38,13 @@ from app.exceptions import (
     CheckInNotAccepted,
     CheckInNotRegistered,
     CheckInOutsideEventDates,
-    DataIntegrityError,
     MemberNotFound,
 )
 from app.DB.schema import EventHistoryAction
 from app.services import event_history
 from app.services.card_qr import verify_card_signature
-from app.helpers import (
-    CurrentMember,
-    validate_attendance_token,
-    resolve_member,
-    get_effective_date,
-    optional_clerk_guard,
-)
-from datetime import datetime, timedelta
+from app.helpers import CurrentMember, validate_attendance_token, resolve_member, optional_clerk_guard
+from datetime import datetime
 from app.dependencies import DB
 
 from app.routers.responses import CountsResponse
@@ -67,34 +63,36 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/attendance", tags=["Attendance"])
 
 
-def get_event_with_attendable_log(session: Session, event_id: int) -> tuple[Events, Logs]:
+def _published_event(session: Session, event_id: int) -> Events:
     event = events_queries.get_event_by_id(session, event_id)
-    event_log = log_queries.get_attendable_logs(session, event_id)
-    if not event_log:
-        raise DataIntegrityError("Event has no attendable logs")
-    return event, event_log
+    if event.status != EventsStatus.PUBLISHED:
+        raise CheckInEventNotPublished()
+    return event
 
 
-def is_member_marked_for_day(session: Session, member_id: int, event_log_id: int, target_date: datetime) -> bool:
-    member_logs = log_queries.get_member_logs(session, member_id, event_log_id)
-    if not member_logs:
-        return False
-    target_effective = get_effective_date(target_date, config.ATTENDANCE_EARLY_HOURS_THRESHOLD)
-    for member_log in member_logs:
-        log_effective = get_effective_date(member_log.date, config.ATTENDANCE_EARLY_HOURS_THRESHOLD)
-        if log_effective == target_effective:
-            return True
-    return False
-
-
-def get_event_days(event: Events) -> int:
-    return (event.end_datetime - event.start_datetime).days + 1
-
-
-def get_target_date_for_day(event: Events, day: int | None) -> datetime:
+def _day_by_number(event: Events, number: int, status_code: int = status.HTTP_400_BAD_REQUEST) -> EventDays:
+    """The day a shipped iOS build means by ``day`` (event_days.by_calendar_number)."""
+    day = event_days.by_calendar_number(event, number)
     if day is None:
-        return datetime.now()
-    return event.start_datetime + timedelta(days=day - 1)
+        raise HTTPException(
+            status_code=status_code, detail=f"Day {number} is out of range. Event has {len(event.days)} day(s)."
+        )
+    return day
+
+
+def _requested_day(event: Events, event_day_id: str | None, number: int | None) -> EventDays | None:
+    """The day a request names, by its id or by a shipped iOS build's number. None: it names none."""
+    if event_day_id is not None:
+        return event_days.by_id(event, event_day_id)
+    return _day_by_number(event, number) if number is not None else None
+
+
+def _history_days(event: Events, days: list[EventDays]) -> dict[str, list]:
+    """The days an attendance change was for. ``days`` holds the numbers shipped iOS builds read."""
+    return {
+        "dates": [day.starts_at.date().isoformat() for day in days],
+        "days": [event_days.calendar_number(event, day) for day in days],
+    }
 
 
 @router.post(
@@ -134,32 +132,20 @@ def mark_attendance(
         raise AttendanceTokenAbsent()
 
     token_claims = token_result["payload"]
-    require_time_window = token_claims.get("requireAttendanceTimeWindow", True)
-    prevent_duplicate_daily = token_claims.get("preventDuplicateDailyAttendance", True)
     require_registration = token_claims.get("requireAttendanceRegistration", True)
 
     # id as well as uni_id: members who sign up with Google never enter a uni_id,
     # and a failed check-in has to be attributable to be backfilled
     logger.info(f"Marking attendance for member [{member.id}] [{member.name}] with uni_id [{member.uni_id}]")
 
-    event, event_log = get_event_with_attendable_log(session, event_id)
-    if event.status != EventsStatus.PUBLISHED:
-        raise CheckInEventNotPublished()
+    event = _published_event(session, event_id)
     logger.info(f"Attendace for event [{event.name}] for member [{member.name}]")
-    logger.info(f"Attendable log found for event [{event_log.id}]")
 
-    now = datetime.now()
-    effective_now = get_effective_date(now, config.ATTENDANCE_EARLY_HOURS_THRESHOLD)
-    total_days = get_event_days(event)
-    day_number = (effective_now - event.start_datetime.date()).days + 1
-    if require_time_window:
-        event_start = event.start_datetime.date()
-        event_end = event.end_datetime.date()
-        if effective_now < event_start or effective_now > event_end:
-            raise CheckInOutsideEventDates()
-
-    if prevent_duplicate_daily and is_member_marked_for_day(session, member.id, event_log.id, now):
-        logger.info(f"Member [{member.id}] has already marked attendance for today")
+    day = event_days.at(event, datetime.now())
+    if day is None:
+        raise CheckInOutsideEventDates()
+    if member.id in attendance_queries.member_ids_on_day(session, day.id):
+        logger.info(f"Member [{member.id}] has already marked attendance for [{day.starts_at.date()}]")
         raise AlreadyCheckedIn()
 
     # 3. get form registration type
@@ -169,13 +155,6 @@ def mark_attendance(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR)
     logger.info(f"Form found: [{form.id}] of type [{form.form_type}]")
     form_type = form.form_type
-
-    if form_type == "none":
-        logger.info(
-            f"Form type is none (Doesn't require registeration), creating member log for member [{member.id}] and log [{event_log.id}]"
-        )
-        log_queries.create_member_log(session, member.id, event_log.id)
-        logger.info(f"Member marked attendance for event [{event.name}]")
 
     if form_type == "google" or form_type == "registration":
         logger.info(
@@ -190,21 +169,15 @@ def mark_attendance(
                 logger.warning(f"Member has not been accepted to the event [{event.name}]")
                 raise CheckInNotAccepted()
 
-        logger.info(
-            f"Member [{member.id}] has submitted the form and been accepted to the event [{event.name}], marking attendance..."
-        )
-        log_queries.create_member_log(session, member.id, event_log.id)
-        logger.info(f"Member marked attendance for today the [{datetime.now().date().day}]th for event [{event.name}]")
+    if attendance_queries.record(session, day, member.id, AttendanceMethod.QR) is None:
+        raise AlreadyCheckedIn()  # the same member, twice at once
+    logger.info(f"Member [{member.id}] attended [{day.starts_at.date()}] of event [{event.name}]")
 
-    points = log_queries.get_log_points(session, event_log.id)
+    points = points_queries.attendance_points(session, event_id) or 0
     session.commit()
     refresh_attendance_points_cache()
     return CheckInResponse(
-        status="marked",
-        event_id=event.id,
-        day=day_number if 1 <= day_number <= total_days else None,
-        total_days=total_days,
-        points=points,
+        status="marked", event_id=event.id, day=event.days.index(day) + 1, total_days=len(event.days), points=points
     )
 
 
@@ -222,25 +195,18 @@ def backfill_attendance(
     background_tasks: BackgroundTasks,
 ):
 
-    logger.info(f"Backfill attendance for event [{event_id}], {len(request.members)} members, day [{request.day}]")
+    logger.info(f"Backfill attendance for event [{event_id}], {len(request.members)} members")
 
-    event, event_log = get_event_with_attendable_log(session, event_id)
-    if event.status != EventsStatus.PUBLISHED:
-        raise CheckInEventNotPublished()
-
-    event_days = get_event_days(event)
-    if request.day < 1 or request.day > event_days:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Day {request.day} is out of range. Event has {event_days} day(s).",
-        )
-
-    target_date = get_target_date_for_day(event, request.day)
+    event = _published_event(session, event_id)
+    day = _requested_day(event, request.event_day_id, request.day)
+    if day is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="'event_day_id' must be provided")
 
     created_count = 0
     existing_count = 0
     already_attended_count = 0
     marked: list[dict] = []
+    failed: list[BackfillFailure_model] = []
 
     for member_data in request.members:
         try:
@@ -248,25 +214,30 @@ def backfill_attendance(
                 raise MemberNotFound(member_data.name)
             member = member_queries.get_member_by_uni_id(session, member_data.uni_id)
             existing_count += 1
-            logger.info(f"Found existing member [{member.name}] with uni_id [{member.uni_id}]")
         except MemberNotFound:
-            new_member = member_queries.create_member(session, member_data)
-            if new_member is None:
-                logger.error(f"Failed to create member with uni_id [{member_data.uni_id}]")
+            email_taken = (
+                member_data.email is not None
+                and member_queries.get_member_by_email_or_none(session, str(member_data.email)) is not None
+            )
+            member = None if email_taken else member_queries.create_member(session, member_data)
+            if member is None:
+                logger.warning(f"Backfill: no member for uni_id [{member_data.uni_id}], email taken: {email_taken}")
+                failed.append(
+                    BackfillFailure_model(
+                        name=member_data.name,
+                        uni_id=member_data.uni_id,
+                        reason="email_taken" if email_taken else "not_created",
+                    )
+                )
                 continue
             created_count += 1
-            member = new_member
             logger.info(f"Created new member [{member.name}] with uni_id [{member.uni_id}]")
 
-        if is_member_marked_for_day(session, member.id, event_log.id, target_date):
+        if attendance_queries.record(session, day, member.id, AttendanceMethod.IMPORT, actor.id) is None:
             already_attended_count += 1
-            logger.info(f"Member [{member.name}] already has attendance for day [{request.day}], skipping")
             continue
-
-        member_log = log_queries.create_member_log(session, member.id, event_log.id, target_date)
-        push_triggers.attendance_recorded(session, event, event_log, member_log)
+        push_triggers.attendance_recorded(session, event, day, member.id)
         marked.append({"member_id": member.id, "name": member.name})
-        logger.info(f"Backfilled attendance for member [{member.name}] on day [{request.day}]")
 
     if marked:
         event_history.record(
@@ -274,20 +245,21 @@ def backfill_attendance(
             event,
             EventHistoryAction.ATTENDANCE_BACKFILLED,
             actor,
-            {"day": request.day, "members": marked, "new_members": created_count},
+            {**_history_days(event, [day]), "members": marked, "new_members": created_count},
         )
         push_cases.attendance_added(session, event, [row["member_id"] for row in marked])
     session.commit()
     if marked:
         refresh_attendance_points_cache()
     background_tasks.add_task(push_delivery.kick)
-    marked_count = (created_count + existing_count) - already_attended_count
     return BackfillAttendanceResponse(
         created_count=created_count,
         existing_count=existing_count,
         already_attended_count=already_attended_count,
-        marked_count=marked_count,
-        attendance_date=target_date,
+        marked_count=len(marked),
+        attendance_date=day.starts_at,
+        event_day_id=day.id,
+        failed=failed,
     )
 
 
@@ -304,25 +276,27 @@ def get_event_attendance(
     day: Annotated[
         int | Literal["all", "exclusive_all"],
         Query(
-            description="Filter by event day: 'all' (all days), 'exclusive_all' (only those atteded all days), int (specific day number 1-based index)"
+            description="'all' (any day), 'exclusive_all' (only those who attended every day), or the Nth calendar date "
+            "from the first day (shipped iOS builds; use event_day_id)"
         ),
     ] = "all",
+    event_day_id: Annotated[str | None, Query(description="Only this day of the event")] = None,
 ):
     event = events_queries.get_event_by_id(session, event_id)
 
-    event_days = get_event_days(event)
-    if isinstance(day, int) and (day < 1 or day > event_days):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail=f"Day {day} is out of range. Event has {event_days} day(s)."
-        )
+    if event_day_id is not None:
+        only = event_days.by_id(event, event_day_id)
+    else:
+        only = _day_by_number(event, day, status.HTTP_404_NOT_FOUND) if isinstance(day, int) else None
+    every_day = event_day_id is None and day == "exclusive_all"
 
     if type == "count":
-        attendance = log_queries.get_event_attendance(session, event_id, day)
+        attendance = attendance_queries.for_event(session, event, only, every_day=every_day)
         return EventAttendanceResponse(attendance_count=len(attendance), attendance=None)
 
     if type == "detailed":
         access.require(Perm.EVENTS_VIEW)
-        attendance = log_queries.get_event_attendance(session, event_id, day)
+        attendance = attendance_queries.for_event(session, event, only, every_day=every_day)
         return EventAttendanceResponse(attendance_count=len(attendance), attendance=attendance)
 
     if type == "me":
@@ -330,13 +304,27 @@ def get_event_attendance(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
         member = resolve_member(session, credentials)
         session.commit()
-        attendance = log_queries.get_event_attendance(session, event_id, day)
+        attendance = attendance_queries.for_event(session, event, only, every_day=every_day)
         member_attendance = [a for a in attendance if a.Member.id == member.id]
         return EventAttendanceResponse(attendance_count=len(member_attendance), attendance=member_attendance)
 
     raise HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid type '{type}'. Must be 'count', 'detailed', or 'me'."
     )
+
+
+def _manual_days(event: Events, request: ManualAttendanceRequest) -> list[EventDays]:
+    """The days staff mark or remove. An id that is not one of the event's is refused.
+
+    A number on no day is skipped, as shipped iOS builds expect: they count the dates between separate days too.
+    """
+    if request.event_day_ids:
+        return [event_days.by_id(event, day_id) for day_id in dict.fromkeys(request.event_day_ids)]
+    numbers = request.days or ([request.day] if request.day is not None else [])
+    if not numbers:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="'event_day_ids' must be provided")
+    found = (event_days.by_calendar_number(event, number) for number in dict.fromkeys(numbers))
+    return [day for day in found if day is not None]
 
 
 @router.post(
@@ -354,14 +342,8 @@ def mark_attendance_manual(
 ):
     logger.info(f"Manual attendance for event [{event_id}], members {request.member_ids}")
 
-    event, event_log = get_event_with_attendable_log(session, event_id)
-    if event.status != EventsStatus.PUBLISHED:
-        raise CheckInEventNotPublished()
-
-    event_days = get_event_days(event)
-    days_to_mark = request.days if request.days else ([request.day] if request.day else [])
-    if not days_to_mark:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Either 'day' or 'days' must be provided")
+    event = _published_event(session, event_id)
+    days = _manual_days(event, request)
 
     success_count = 0
     failed_count = 0
@@ -375,23 +357,14 @@ def mark_attendance_manual(
             failed_count += 1
             continue
 
-        member_success = False
-        for day in days_to_mark:
-            logger.info(f"Processing member [{member.name}] for day [{day}]")
-            if day is not None and (day < 1 or day > event_days):
-                continue
-
-            target_date = get_target_date_for_day(event, day)
-
-            if is_member_marked_for_day(session, member.id, event_log.id, target_date):
-                continue
-
-            member_log = log_queries.create_member_log(session, member.id, event_log.id, target_date)
-            push_triggers.attendance_recorded(session, event, event_log, member_log)
-            member_success = True
-            logger.info(f"Manual attendance marked for member [{member.name}] on day [{day or 'today'}]")
-
-        if member_success:
+        new_days = [
+            day
+            for day in days
+            if attendance_queries.record(session, day, member.id, AttendanceMethod.MANUAL, actor.id) is not None
+        ]
+        for day in new_days:
+            push_triggers.attendance_recorded(session, event, day, member.id)
+        if new_days:
             success_count += 1
             marked.append({"member_id": member.id, "name": member.name})
         else:
@@ -399,7 +372,11 @@ def mark_attendance_manual(
 
     if marked:
         event_history.record(
-            session, event, EventHistoryAction.ATTENDANCE_MARKED, actor, {"days": days_to_mark, "members": marked}
+            session,
+            event,
+            EventHistoryAction.ATTENDANCE_MARKED,
+            actor,
+            {**_history_days(event, days), "members": marked},
         )
         push_cases.attendance_added(session, event, [row["member_id"] for row in marked])
     session.commit()
@@ -449,39 +426,38 @@ def scan_attendance(
 
     member, _profile, _is_admin = result
 
-    event, event_log = get_event_with_attendable_log(session, event_id)
-    if event.status != EventsStatus.PUBLISHED:
-        raise CheckInEventNotPublished()
-    event_days = get_event_days(event)
-    if request.day is not None and (request.day < 1 or request.day > event_days):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Day {request.day} is out of range. Event has {event_days} day(s).",
-        )
+    event = _published_event(session, event_id)
+    day = _requested_day(event, request.event_day_id, request.day) or event_days.at(event, datetime.now())
+    if day is None:
+        raise CheckInOutsideEventDates()
 
-    target_date = get_target_date_for_day(event, request.day)
-
-    if is_member_marked_for_day(session, member.id, event_log.id, target_date):
+    row = attendance_queries.record(session, day, member.id, AttendanceMethod.CARD, actor.id)
+    if row is None:
         logger.info(f"Scan attendance: member [{member.name}] already marked for event [{event.name}]")
         return ScanAttendanceResponse(
-            status="already_marked", member_id=member.id, member_name=member.name, uni_id=member.uni_id
+            status="already_marked",
+            member_id=member.id,
+            member_name=member.name,
+            uni_id=member.uni_id,
+            event_day_id=day.id,
         )
 
-    member_log = log_queries.create_member_log(session, member.id, event_log.id, target_date)
-    push_triggers.attendance_recorded(session, event, event_log, member_log)
-    push_cases.attendance_added(session, event, [member_log.member_id])
+    push_triggers.attendance_recorded(session, event, day, member.id)
+    push_cases.attendance_added(session, event, [member.id])
     event_history.record(
         session,
         event,
         EventHistoryAction.ATTENDANCE_SCANNED,
         actor,
-        {"day": request.day, "members": [{"member_id": member.id, "name": member.name}]},
+        {**_history_days(event, [day]), "members": [{"member_id": member.id, "name": member.name}]},
     )
     session.commit()
     refresh_attendance_points_cache()
     background_tasks.add_task(push_delivery.kick)
     logger.info(f"Scan attendance: marked member [{member.name}] for event [{event.name}]")
-    return ScanAttendanceResponse(status="marked", member_id=member.id, member_name=member.name, uni_id=member.uni_id)
+    return ScanAttendanceResponse(
+        status="marked", member_id=member.id, member_name=member.name, uni_id=member.uni_id, event_day_id=day.id
+    )
 
 
 @router.delete(
@@ -493,17 +469,10 @@ def scan_attendance(
 def remove_attendance_manual(event_id: int, request: ManualAttendanceRequest, session: DB, actor: CurrentMember):
     logger.info(f"Remove attendance for event [{event_id}], members {request.member_ids}")
 
-    event, event_log = get_event_with_attendable_log(session, event_id)
-
-    event_days = get_event_days(event)
-
-    if request.day is None or (request.day < 1 or request.day > event_days):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Day {request.day} is out of range. Event has {event_days} day(s).",
-        )
-
-    target_date = get_target_date_for_day(event, request.day)
+    event = events_queries.get_event_by_id(session, event_id)
+    days = _manual_days(event, request)
+    if not days:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The event is not on that day.")
 
     success_count = 0
     failed_count = 0
@@ -516,17 +485,20 @@ def remove_attendance_manual(event_id: int, request: ManualAttendanceRequest, se
             failed_count += 1
             continue
 
-        deleted = log_queries.delete_member_log(session, member.id, event_log.id, target_date)
-        if deleted:
+        gone = [day for day in days if attendance_queries.remove(session, day, member.id)]
+        if gone:
             success_count += 1
             removed.append({"member_id": member.id, "name": member.name})
-            logger.info(f"Attendance removed for member [{member.name}] on day [{request.day or 'today'}]")
         else:
             failed_count += 1
 
     if removed:
         event_history.record(
-            session, event, EventHistoryAction.ATTENDANCE_REMOVED, actor, {"day": request.day, "members": removed}
+            session,
+            event,
+            EventHistoryAction.ATTENDANCE_REMOVED,
+            actor,
+            {**_history_days(event, days), "members": removed},
         )
     session.commit()
     if removed:

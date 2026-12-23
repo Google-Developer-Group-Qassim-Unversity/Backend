@@ -1,4 +1,4 @@
-"""Read-only inventory of the rows reached by an event's database cascades.
+"""Read-only inventory of the rows deleted with an event: its database cascades and its attendance.
 
 Use the schema's foreign keys so a newly attached resource cannot silently go
 missing from the review. Row inspection exposes only a small display allowlist.
@@ -65,7 +65,9 @@ def resource_filters(event_id: int):
         paths = []
         for fk in table.foreign_key_constraints:
             parent = fk.referred_table
-            if fk.ondelete == "CASCADE" and parent.name in filters:
+            # Attendance refuses a cascade, so a day can't be removed under it; deleting the event deletes it first.
+            goes_too = fk.ondelete == "CASCADE" or (table.name, parent.name) == ("attendances", "event_days")
+            if goes_too and parent.name in filters:
                 # All event descendants currently use single-column cascade keys.
                 element = next(iter(fk.elements))
                 paths.append(element.parent.in_(select(element.column).where(filters[parent.name])))
@@ -120,6 +122,10 @@ def resource_page(session: Session, event_id: int, resource: str, page: int, pag
         "is_accepted",
         "is_invited",
         "date",
+        "starts_at",
+        "ends_at",
+        "method",
+        "recorded_at",
         "given_at",
         "submitted_at",
         "cancelled_at",

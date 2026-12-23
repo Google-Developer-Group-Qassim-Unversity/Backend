@@ -18,22 +18,23 @@ from .schema import (
     FormRegistrationStatus,
     Forms,
     FormType,
-    MembersLogs,
     Submissions,
     t_open_events,
-    Logs,
-    DepartmentsLogs,
     Actions,
+    Attendances,
     Departments,
+    EventDays,
+    EventPoints,
+    EventPointsRecipient,
     EventContentLinks,
 )
 from app.routers.models import Events_model
-from app.config import config
-from app.helpers import get_effective_date
 from app.semesters import semester_for_event
+from app.DB import attendances as attendance_queries, event_days
 from app.DB.bonuses import follow_event_bonuses
 from app.services import event_lifecycle, event_pipeline_clock
-from datetime import datetime, timedelta
+from collections.abc import Sequence
+from datetime import datetime
 
 if TYPE_CHECKING:
     from app.routers.models import CreateEventContentLink_model, UpdateEventContentLink_model
@@ -83,9 +84,15 @@ def get_open_events(session: Session):
         .order_by(t_open_events.c.start_datetime.asc(), t_open_events.c.id.asc())
     )
     results = session.execute(statement).all()
+    days: dict[int, list[EventDays]] = {}
+    for day in session.scalars(
+        select(EventDays).where(EventDays.event_id.in_([row.id for row in results])).order_by(EventDays.starts_at)
+    ):
+        days.setdefault(day.event_id, []).append(day)
     rows = []
     for row in results:
         item = dict(row._mapping)
+        item["days"] = days[row.id]
         item["phase"] = event_lifecycle.compute_phase(item["start_datetime"], item["end_datetime"], local_now)
         eff = event_lifecycle.effective_registration_status_from_values(
             event_status=item["status"],
@@ -232,33 +239,16 @@ def get_events_paginated(
 
 
 def _attach_departments(session: Session, events: list[Events]) -> list[Events]:
-    """Annotate events with their department (first department log) in one grouped query."""
-    if not events:
+    """Annotate events with their department's names in one query."""
+    department_ids = {event.department_id for event in events if event.department_id is not None}
+    if not department_ids:
         return events
-    by_id = {event.id: event for event in events if event.id is not None}
-    if not by_id:
-        return events
-
-    dept_stmt = (
-        select(
-            Logs.event_id,
-            Departments.id.label("department_id"),
-            Departments.name.label("department_name"),
-            Departments.ar_name.label("department_ar_name"),
-        )
-        .select_from(Logs)
-        .join(DepartmentsLogs, DepartmentsLogs.log_id == Logs.id)
-        .join(Departments, Departments.id == DepartmentsLogs.department_id)
-        .where(Logs.event_id.in_(by_id))
-        .group_by(Logs.event_id, Departments.id)
-    )
-    for row in session.execute(dept_stmt).all():
-        event = by_id.get(row.event_id)
-        if event and getattr(event, "department_id", None) is None:
-            event.department_id = row.department_id
-            event.department_name = row.department_name
-            event.department_ar_name = row.department_ar_name
-
+    departments = {d.id: d for d in session.scalars(select(Departments).where(Departments.id.in_(department_ids)))}
+    for event in events:
+        department = departments.get(event.department_id) if event.department_id is not None else None
+        if department is not None:
+            event.department_name = department.name
+            event.department_ar_name = department.ar_name
     return events
 
 
@@ -272,11 +262,11 @@ def _attach_department_and_attendance(session: Session, events: list[Events]) ->
 
     # Distinct members who attended any day of the event.
     att_stmt = (
-        select(Logs.event_id, func.count(func.distinct(MembersLogs.member_id)).label("attendance_count"))
-        .select_from(Logs)
-        .join(MembersLogs, MembersLogs.log_id == Logs.id)
-        .where(Logs.event_id.in_(by_id))
-        .group_by(Logs.event_id)
+        select(EventDays.event_id, func.count(func.distinct(Attendances.member_id)).label("attendance_count"))
+        .select_from(EventDays)
+        .join(Attendances, Attendances.event_day_id == EventDays.id)
+        .where(EventDays.event_id.in_(by_id))
+        .group_by(EventDays.event_id)
     )
     for row in session.execute(att_stmt).all():
         event = by_id.get(row.event_id)
@@ -287,36 +277,38 @@ def _attach_department_and_attendance(session: Session, events: list[Events]) ->
 
 
 def get_actions_by_event_id(session: Session, event_id: int):
-    stmt = (
-        select(
-            Actions.id.label("action_id"),
-            Actions.ar_action_name,
-            Departments.ar_name.label("department_ar_name"),
-            Departments.id.label("department_id"),
+    """What the event pays for, the department's action first. Only the department's names a department."""
+    rows = session.execute(
+        select(EventPoints.recipient, Actions.id, Actions.ar_action_name, Departments.id, Departments.ar_name)
+        .select_from(EventPoints)
+        .join(Events, Events.id == EventPoints.event_id)
+        .join(Actions, Actions.id == EventPoints.action_id)
+        .outerjoin(
+            Departments,
+            and_(Departments.id == Events.department_id, EventPoints.recipient == EventPointsRecipient.DEPARTMENT),
         )
-        .select_from(Events)
-        .join(Logs, Events.id == Logs.event_id)
-        .join(Actions, Logs.action_id == Actions.id)
-        .outerjoin(DepartmentsLogs, Logs.id == DepartmentsLogs.log_id)
-        .outerjoin(Departments, DepartmentsLogs.department_id == Departments.id)
-        .where(Events.id == event_id)
-        .group_by(Actions.id, Actions.ar_action_name, Departments.ar_name, Departments.id, Events.id)
-        .order_by(Actions.id.asc())
-    )
-    row = session.execute(stmt).all()
-    if not row:
+        .where(EventPoints.event_id == event_id)
+    ).all()
+    if not rows:
         return None
-    return [dict(row._mapping) for row in row]
+    return [
+        {
+            "action_id": action_id,
+            "ar_action_name": ar_action_name,
+            "department_id": department_id,
+            "department_ar_name": department_ar_name,
+        }
+        for _, action_id, ar_action_name, department_id, department_ar_name in sorted(
+            rows, key=lambda row: row[0] != EventPointsRecipient.DEPARTMENT
+        )
+    ]
 
 
 def get_event_department_ids(session: Session, event_id: int) -> set[int]:
-    """The departments an event belongs to: those on its department logs. Usually one."""
+    """The department the event belongs to, if one is recorded."""
     return set(
         session.scalars(
-            select(DepartmentsLogs.department_id)
-            .join(Logs, Logs.id == DepartmentsLogs.log_id)
-            .where(Logs.event_id == event_id)
-            .distinct()
+            select(Events.department_id).where(Events.id == event_id, Events.department_id.is_not(None))
         ).all()
     )
 
@@ -568,15 +560,24 @@ def is_duplicate_label_error(exc: IntegrityError) -> bool:
     return "uq_event_content_links_event_label" in str(args[1])
 
 
-def create_event(session: Session, event_data: Events_model, responsible_member_id: int, created_by: int):
+def create_event(
+    session: Session,
+    event_data: Events_model,
+    responsible_member_id: int,
+    created_by: int,
+    *,
+    department_id: int,
+    days: Sequence[event_days.DaySpan],
+):
+    days = event_days.check(days)
     now = event_lifecycle.utc_now()
     status_enum = EventsStatus(event_data.status)
     new_event = Events(
         name=event_data.name,
         location_type=event_data.location_type,
         location=event_data.location,
-        start_datetime=event_data.start_datetime,
-        end_datetime=event_data.end_datetime,
+        department_id=department_id,
+        days=[EventDays(starts_at=day.starts_at, ends_at=day.ends_at) for day in days],
         description=event_data.description,
         status=status_enum,
         level=EventsLevel(event_data.level or EventsLevel.BEGINNER),
@@ -584,7 +585,7 @@ def create_event(session: Session, event_data: Events_model, responsible_member_
         image_url=event_data.image_url,
         meeting_url=event_data.meeting_url,
         meeting_url_visibility=EventsMeetingUrlVisibility(event_data.meeting_url_visibility),
-        semester_id=semester_for_event(session, event_data.end_datetime, event_data.semester_id).id,
+        semester_id=semester_for_event(session, days[-1].ends_at, event_data.semester_id).id,
         created_at=now,
         published_at=now if status_enum == EventsStatus.PUBLISHED else None,
         cancelled_at=now if status_enum == EventsStatus.CANCELLED else None,
@@ -600,12 +601,20 @@ def delete_event(session: Session, event_id: int):
     event = session.scalar(select(Events).where(Events.id == event_id))
     if not event:
         return None
+    attendance_queries.delete_for_event(session, event_id)
     session.delete(event)
     session.flush()
     return event
 
 
-def update_event(session: Session, event_id: int, event_data: Events_model, *, keep_meeting_url: bool = False):
+def update_event(
+    session: Session,
+    event_id: int,
+    event_data: Events_model,
+    days: Sequence[event_days.DaySpan],
+    *,
+    keep_meeting_url: bool = False,
+):
     existing_event = session.scalar(select(Events).where(Events.id == event_id))
     if not existing_event:
         return None
@@ -613,26 +622,21 @@ def update_event(session: Session, event_id: int, event_data: Events_model, *, k
         bonus_updates: dict[str, object] = {}
         # An explicit semester wins. Otherwise a new end date re-derives it, and
         # an unchanged one keeps whatever the event is already filed under.
-        if event_data.semester_id is not None or event_data.end_datetime.date() != existing_event.end_datetime.date():
-            semester_id = semester_for_event(session, event_data.end_datetime, event_data.semester_id).id
+        new_end = days[-1].ends_at
+        if event_data.semester_id is not None or new_end.date() != existing_event.end_datetime.date():
+            semester_id = semester_for_event(session, new_end, event_data.semester_id).id
             if semester_id != existing_event.semester_id:
                 existing_event.semester_id = semester_id
                 bonus_updates["semester_id"] = semester_id
         if bonus_updates:
             session.execute(update(Bonuses).where(Bonuses.event_id == event_id).values(**bonus_updates))
         follow_event_bonuses(
-            session,
-            event_id,
-            existing_event.name,
-            event_data.name,
-            existing_event.start_datetime,
-            event_data.start_datetime,
+            session, event_id, existing_event.name, event_data.name, existing_event.start_datetime, days[0].starts_at
         )
         existing_event.name = event_data.name
         existing_event.location_type = event_data.location_type
         existing_event.location = event_data.location
-        existing_event.start_datetime = event_data.start_datetime
-        existing_event.end_datetime = event_data.end_datetime
+        event_days.replace(session, existing_event, days)
         existing_event.description = event_data.description
         old_status = existing_event.status
         new_status = EventsStatus(event_data.status)
@@ -682,19 +686,17 @@ def get_member_events(session: Session, member_id: int):
 
     local_now = event_lifecycle.riyadh_now()
     stmt = (
-        select(Events, MembersLogs.date)
-        .join(Logs, Events.id == Logs.event_id)
-        .join(MembersLogs, MembersLogs.log_id == Logs.id)
-        .where(MembersLogs.member_id == member_id, Events.status == EventsStatus.PUBLISHED)
-        .order_by(Events.start_datetime.desc(), MembersLogs.date)
+        select(Events, Attendances.event_day_id)
+        .join(EventDays, EventDays.event_id == Events.id)
+        .join(Attendances, Attendances.event_day_id == EventDays.id)
+        .where(Attendances.member_id == member_id, Events.status == EventsStatus.PUBLISHED)
+        .order_by(Events.start_datetime.desc(), Events.id.desc())
     )
     results = session.execute(stmt).all()
 
     events_map: dict[int, dict] = {}
-    for event, att_date in results:
-        if event.id not in events_map:
-            events_map[event.id] = {"event": event, "dates": []}
-        events_map[event.id]["dates"].append(att_date)
+    for event, day_id in results:
+        events_map.setdefault(event.id, {"event": event, "attended": set()})["attended"].add(day_id)
 
     accepted_event_ids = set(
         session.scalars(
@@ -704,26 +706,24 @@ def get_member_events(session: Session, member_id: int):
         ).all()
     )
 
-    threshold = config.ATTENDANCE_EARLY_HOURS_THRESHOLD
     attended = []
     for data in events_map.values():
         event = data["event"]
-        raw_dates = data["dates"]
         event_dict = {col.name: getattr(event, col.name) for col in event.__table__.columns}
+        event_dict |= {"start_datetime": event.start_datetime, "end_datetime": event.end_datetime, "days": event.days}
         event_dict["meeting_url"] = event_lifecycle.visible_meeting_url(
             event.meeting_url, event.meeting_url_visibility, is_accepted=event.id in accepted_event_ids
         )
         event_dict["phase"] = event_lifecycle.compute_phase(event.start_datetime, event.end_datetime, local_now)
 
-        total_days = max((event.end_datetime - event.start_datetime).days + 1, 1)
-        attended_set = {get_effective_date(d, threshold) for d in raw_dates}
-        attendance_dates = []
-        for day_offset in range(total_days):
-            day = event.start_datetime.date() + timedelta(days=day_offset)
-            attendance_dates.append(
-                {"date": datetime.combine(day, datetime.min.time()), "attended": day in attended_set}
-            )
-        event_dict["attendance_dates"] = attendance_dates
+        event_dict["attendance_dates"] = [
+            {
+                "event_day_id": day.id,
+                "date": datetime.combine(day.starts_at.date(), datetime.min.time()),
+                "attended": day.id in data["attended"],
+            }
+            for day in event.days
+        ]
         attended.append(event_dict)
 
     bonuses = bonuses_queries.get_member_public_bonuses(session, member_id)

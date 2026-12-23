@@ -8,16 +8,16 @@ unique index can actually be applied.
 
 Canonical selection per duplicate-email group (in order):
   1. is_authenticated = 1 wins over 0
-  2. most total activity (members_logs + submissions + email_logs rows) wins
+  2. most total activity (attendances + submissions + email_logs rows) wins
   3. earliest created_at wins
 
 Merge rules, non-canonical -> canonical:
-  - members_logs: moved unless canonical already has a row for the same
-    log_id, in which case the non-canonical row is dropped (dedupe to one
-    credit instead of double-counting points for the same action)
+  - attendances: moved unless canonical already attended the same event day,
+    in which case the non-canonical row is dropped (one credit per day)
   - submissions: moved unless canonical already has a row for the same
     form_id, in which case the non-canonical row is dropped
   - email_logs (member_id and sent_by): always reassigned to canonical
+  - attendances.recorded_by: set to null when the member row goes
   - email_templates.created_by: always reassigned to canonical
   - the non-canonical member row is deleted once everything is moved
 
@@ -34,7 +34,7 @@ sys.path.insert(0, str(script_dir.parent))
 
 from sqlalchemy import func, select
 from app.DB.main import db_session
-from app.DB.schema import EmailLogs, EmailTemplates, Members, MembersLogs, Submissions
+from app.DB.schema import Attendances, EmailLogs, EmailTemplates, Members, Submissions
 
 
 def find_duplicate_groups(session) -> list[list[Members]]:
@@ -59,7 +59,7 @@ def find_duplicate_groups(session) -> list[list[Members]]:
 
 def activity_count(session, member_id: int) -> int:
     counts = 0
-    for model in (MembersLogs, Submissions, EmailLogs):
+    for model in (Attendances, Submissions, EmailLogs):
         counts += session.scalar(select(func.count()).select_from(model).where(model.member_id == member_id)) or 0
     return counts
 
@@ -83,7 +83,7 @@ def merge_group(session, members: list[Members], report: list[str]) -> dict:
     canonical = pick_canonical(session, members)
     duplicates = [m for m in members if m.id != canonical.id]
 
-    stats = {"logs_moved": 0, "logs_deduped": 0, "subs_moved": 0, "subs_deduped": 0}
+    stats = {"days_moved": 0, "days_deduped": 0, "subs_moved": 0, "subs_deduped": 0}
 
     report.append(
         f"\n=== {canonical.email} : keeping member {canonical.id} "
@@ -96,18 +96,18 @@ def merge_group(session, members: list[Members], report: list[str]) -> dict:
             f"is_authenticated={dup.is_authenticated}) into {canonical.id}"
         )
 
-        canonical_log_ids = set(
-            session.scalars(select(MembersLogs.log_id).where(MembersLogs.member_id == canonical.id)).all()
+        canonical_day_ids = set(
+            session.scalars(select(Attendances.event_day_id).where(Attendances.member_id == canonical.id)).all()
         )
-        for log_row in session.scalars(select(MembersLogs).where(MembersLogs.member_id == dup.id)).all():
-            if log_row.log_id in canonical_log_ids:
-                report.append(f"    members_logs log_id={log_row.log_id} date={log_row.date}: deduped (dropped)")
-                session.delete(log_row)
-                stats["logs_deduped"] += 1
+        for row in session.scalars(select(Attendances).where(Attendances.member_id == dup.id)).all():
+            if row.event_day_id in canonical_day_ids:
+                report.append(f"    attendances event_day_id={row.event_day_id}: deduped (dropped)")
+                session.delete(row)
+                stats["days_deduped"] += 1
             else:
-                log_row.member_id = canonical.id
-                canonical_log_ids.add(log_row.log_id)
-                stats["logs_moved"] += 1
+                row.member_id = canonical.id
+                canonical_day_ids.add(row.event_day_id)
+                stats["days_moved"] += 1
 
         canonical_form_ids = set(
             session.scalars(select(Submissions.form_id).where(Submissions.member_id == canonical.id)).all()

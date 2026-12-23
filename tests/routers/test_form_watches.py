@@ -26,6 +26,7 @@ from app.exceptions import BadGateway, GoogleFormAuthExpired
 from app.services.form_watches import GoogleFormWatches, RecordedFormWatches, renew_form_watches
 from app.services.pipeline_sweep import sweep_once
 from tests.utils import assert_2xx, semester_id_on
+from tests.event_support import days
 
 
 def make_linked_form(db_session, name: str, google_form_id: str, watch_id: str | None):
@@ -33,8 +34,7 @@ def make_linked_form(db_session, name: str, google_form_id: str, watch_id: str |
         name=name,
         location_type=EventsLocationType.ONLINE,
         location="space",
-        start_datetime="2026-06-29 00:00:00",
-        end_datetime="2026-06-29 00:00:00",
+        days=days(datetime(2026, 6, 29), datetime(2026, 6, 29)),
         semester_id=semester_id_on(db_session, "2026-06-29"),
         status=EventsStatus.PUBLISHED,
     )

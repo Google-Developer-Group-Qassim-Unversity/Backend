@@ -23,6 +23,7 @@ from tests.utils import (
     link_google_form,
     semester_id_on,
 )
+from tests.event_support import days
 
 
 def make_form_payload(event_id: int, **overrides):
@@ -48,8 +49,7 @@ def linked_form(db_session) -> Forms:
         name="linked event",
         location_type=EventsLocationType.ONLINE,
         location="space",
-        start_datetime=datetime(2026, 6, 29),
-        end_datetime=datetime(2026, 6, 29),
+        days=days(datetime(2026, 6, 29), datetime(2026, 6, 29)),
         semester_id=semester_id_on(db_session, "2026-06-29"),
         status=EventsStatus.PUBLISHED,
     )
@@ -223,8 +223,7 @@ def test_create_form_integrity_violation(db_session):
     event = Events(
         name="test event",
         description="test",
-        start_datetime=datetime(2026, 3, 1),
-        end_datetime=datetime(2026, 3, 2),
+        days=days(datetime(2026, 3, 1), datetime(2026, 3, 2)),
         semester_id=semester_id_on(db_session, "2026-03-02"),
         status="draft",
         location_type="online",
@@ -249,8 +248,7 @@ def test_get_form_by_event_id_missing_form(db_session):
     event = Events(
         name="orphan event",
         description="test",
-        start_datetime=datetime(2026, 3, 1),
-        end_datetime=datetime(2026, 3, 2),
+        days=days(datetime(2026, 3, 1), datetime(2026, 3, 2)),
         semester_id=semester_id_on(db_session, "2026-03-02"),
         status="draft",
         location_type="online",

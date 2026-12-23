@@ -5,7 +5,7 @@ from datetime import datetime
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import Field
 
-from app.DB import attendance_feedback as feedback_queries, events as events_queries
+from app.DB import attendance_feedback as feedback_queries, attendances as attendance_queries, events as events_queries
 from app.dependencies import DB
 from app.helpers import CurrentMember
 from app.routers.models import BaseClassModel
@@ -55,7 +55,7 @@ def submit_attendance_feedback(
 ):
     """Create or update the signed-in member's feedback for an event they attended."""
     events_queries.get_event_by_id(session, event_id)
-    if not feedback_queries.has_member_attended_event(session, event_id, member.id):
+    if not attendance_queries.has_attended(session, event_id, member.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="You must have attended this event to submit feedback"
         )

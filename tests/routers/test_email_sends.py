@@ -42,6 +42,7 @@ from app.routers.email_models import (
 from app.services import email_jobs
 from app.services.email_capacity import format_event_date
 from tests.utils import semester_id_on
+from tests.event_support import days
 
 SEND_KEYS = {
     "id",
@@ -337,8 +338,7 @@ def certificate_event(db_session: Session) -> Events:
         name="Current event name",
         location_type=EventsLocationType.ONLINE,
         location="Online",
-        start_datetime=datetime(2026, 6, 29, 18),
-        end_datetime=datetime(2026, 6, 30, 18),
+        days=days(datetime(2026, 6, 29, 18), datetime(2026, 6, 30, 18)),
         semester_id=semester_id_on(db_session, "2026-06-30"),
         status=EventsStatus.PUBLISHED,
         is_official=0,

@@ -19,7 +19,6 @@ SUPER_ADMIN_ONLY_BEFORE = frozenset(
         Perm.MEMBERS_CREATE,
         Perm.PERMISSIONS_MANAGE,
         Perm.POINTS_CATALOGUE,
-        Perm.ATTENDANCE_COPY,
     }
 )
 ADMIN_PERMS = frozenset(Perm) - SUPER_ADMIN_ONLY_BEFORE
