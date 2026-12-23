@@ -6,7 +6,6 @@ Google Calendar, Design's Notion card, Google Meet, and the teams' tasks stay in
 """
 
 import logging
-from dataclasses import dataclass, field
 from datetime import date
 from typing import Literal
 
@@ -887,15 +886,6 @@ def _pull_live_event(session: Session, request: EventRequests) -> str | None:
     return None
 
 
-@dataclass
-class EventSyncBackResult:
-    request: EventRequests
-    emails: list[PendingEmail | None] = field(default_factory=list)
-    meet_sync: tuple[str, dict, str, str | None] | None = None
-    meet_room_sync: tuple[str, str | None, str | None] | None = None
-    dropped_meet_event_id: str | None = None
-
-
 def sync_from_event_edit(
     session: Session,
     actor: Members,
@@ -903,7 +893,7 @@ def sync_from_event_edit(
     *,
     department_action_id: int | None = None,
     member_action_id: int | None = None,
-) -> EventSyncBackResult | None:
+) -> FollowUps:
     """Mirror a post-publish edit made on ``/events/{id}`` back onto its pipeline request.
 
     Updates ``event_requests`` dates/title/description/day_modes, Logistics'
@@ -913,8 +903,11 @@ def sync_from_event_edit(
     on affected teams, and notifies them when facts changed.
     """
     request = queries.get_request_for_event(session, event.id)
-    if request is None or request.stage != EventRequestStage.PUBLISHED:
-        return None
+    if request is None:
+        return FollowUps()
+    if request.stage != EventRequestStage.PUBLISHED:
+        calendar_id = pipeline_calendar.mark_event(session, event.id)
+        return FollowUps(calendar=[calendar_id] if calendar_id else [])
 
     before = _canonical_snapshot(request)
     if department_action_id is not None:
@@ -927,7 +920,8 @@ def sync_from_event_edit(
     after = _canonical_snapshot(request)
     changes = _diff_snapshots(before, after)
     if not changes and not poster_changed and not dropped_meet_event_id:
-        return None
+        calendar_id = pipeline_calendar.mark_event(session, event.id)
+        return FollowUps(calendar=[calendar_id] if calendar_id else [])
 
     history.record(
         session, PipelineHistoryAction.EVENT_SYNCED_BACK, actor, request, {"event_id": event.id, "changes": changes}
@@ -989,16 +983,20 @@ def sync_from_event_edit(
         request.id,
         [c["field"] for c in changes],
     )
-    return EventSyncBackResult(
-        request=request, emails=emails, meet_sync=meet_sync, dropped_meet_event_id=dropped_meet_event_id
+    return FollowUps(
+        emails=emails,
+        notion=[request],
+        calendar=[request.id],
+        meet_sync=[meet_sync] if meet_sync is not None else [],
+        drop_meet=[dropped_meet_event_id] if dropped_meet_event_id else [],
     )
 
 
-def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -> EventRequests | None:
+def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -> FollowUps:
     """When a published pipeline event is cancelled from /events, cancel its request so the calendar frees its days."""
     request = queries.get_request_for_event(session, event.id)
     if request is None or request.stage != EventRequestStage.PUBLISHED:
-        return None
+        return FollowUps()
     request.stage = EventRequestStage.CANCELLED
     request.cancelled_at = clock.now()
     request.cancelled_by = actor.id
@@ -1019,16 +1017,14 @@ def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -
     notion.mark(session, request)
     pipeline_calendar.mark(session, request)
     session.flush()
-    return request
+    return FollowUps(notion=[request], calendar=[request.id])
 
 
-def sync_from_event_restored(
-    session: Session, actor: Members, event: Events
-) -> tuple[EventRequests, str | None] | None:
+def sync_from_event_restored(session: Session, actor: Members, event: Events) -> FollowUps:
     """When a cancelled pipeline event is un-cancelled on /events, restore its request to published."""
     request = queries.get_request_for_event(session, event.id)
     if request is None or request.stage != EventRequestStage.CANCELLED:
-        return None
+        return FollowUps()
     request.stage = EventRequestStage.PUBLISHED
     request.cancelled_at = None
     request.cancelled_by = None
@@ -1045,4 +1041,21 @@ def sync_from_event_restored(
     pipeline_kpi.sync_if_published(session, request, actor)
     session.flush()
     logger.info("Event %s un-cancelled; pipeline request %s restored to published", event.id, request.id)
-    return request, dropped_meet_event_id
+    return FollowUps(
+        notion=[request], calendar=[request.id], drop_meet=[dropped_meet_event_id] if dropped_meet_event_id else []
+    )
+
+
+def sync_from_event_deleted(session: Session, actor: Members, event: Events) -> FollowUps:
+    """Record deletion on the publishing pipeline request and mark its calendar entry for removal."""
+    calendar_request = pipeline_calendar.mark_event(session, event.id)
+    request = queries.get_request_for_event(session, event.id)
+    if request is not None:
+        history.record(
+            session,
+            PipelineHistoryAction.EVENT_DELETED,
+            actor,
+            request,
+            {"event_id": event.id, "event_name": event.name},
+        )
+    return FollowUps(calendar=[calendar_request] if calendar_request else [])

@@ -28,9 +28,10 @@ def test_reset_leaderboard_cache_defaults_to_two_second_timeout():
     assert sig.parameters["timeout"].default == 2.0
 
 
-def test_pipeline_requests_router_has_no_direct_side_effect_imports():
-    """Done-when guard: pipeline_requests.py delegates every post-commit side effect to FollowUps/finish()."""
-    source = Path("app/routers/pipeline_requests.py").read_text()
+@pytest.mark.parametrize("router_path", ["app/routers/pipeline_requests.py", "app/routers/events.py"])
+def test_event_and_pipeline_routers_have_no_direct_side_effect_imports(router_path):
+    """Done-when guard: neither route file calls Notion, calendar, Meet, push delivery, or cache directly."""
+    source = Path(router_path).read_text()
     tree = ast.parse(source)
     forbidden_modules = {
         "app.leaderboard_cache",
@@ -239,3 +240,59 @@ def test_pipeline_service_writes_return_expected_follow_ups(pipeline):
     req2_id = req2.id
     del_fu = service.delete(pipeline.session, ai_lead, req2)
     assert del_fu.calendar == [req2_id] and del_fu.trash_notion_pages == []
+
+
+def test_event_sync_back_writes_return_expected_follow_ups(pipeline):
+    from app.DB.schema import Events
+
+    design, logistics, media = (pipeline.department(n) for n in ("Design", "Logistics", "Media"))
+    ai = pipeline.department("AI")
+    ai_lead = _caller(pipeline, pipeline.officer(ai))
+    design_lead = _caller(pipeline, pipeline.officer(design))
+    logistics_lead = _caller(pipeline, pipeline.officer(logistics))
+    media_lead = _caller(pipeline, pipeline.officer(media))
+
+    req, _ = service.book(pipeline.session, ai_lead, ai.id, date(2026, 7, 20), date(2026, 7, 21))
+    details_payload = UpdateDetailsRequest(**COMPLETE_DETAILS, **pipeline.tier).model_dump(exclude_unset=True)
+    service.update_details(pipeline.session, ai_lead, req, details_payload)
+    service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.DESIGN, COMPLETE_DESIGN)
+    service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.LOGISTICS, COMPLETE_LOGISTICS)
+    service.submit(pipeline.session, ai_lead, req)
+    service.set_poster(pipeline.session, design_lead, req, "https://cdn.example.com/poster.png")
+    service.complete(pipeline.session, design_lead, req, PipelineTeam.DESIGN)
+    log_task = service.get_task(req, PipelineTeam.LOGISTICS)
+    assert log_task is not None
+    prefill = event_deliverables.logistics_prefill(req, log_task.brief).model_dump(mode="json")
+    service.save_deliverable(
+        pipeline.session,
+        logistics_lead,
+        req,
+        PipelineTeam.LOGISTICS,
+        {**prefill, "meet_link": "https://meet.google.com/abc-defg-hij"},
+    )
+    service.complete(pipeline.session, logistics_lead, req, PipelineTeam.LOGISTICS)
+    service.save_deliverable(
+        pipeline.session, media_lead, req, PipelineTeam.MEDIA, {"platforms": ["whatsapp_telegram"]}
+    )
+    service.complete(pipeline.session, media_lead, req, PipelineTeam.MEDIA)
+    event_id, _ = service.publish(pipeline.session, ai_lead, req, open_registration=True)
+
+    event = pipeline.session.get(Events, event_id)
+    assert event is not None
+
+    # 1. Edit sync back
+    event.name = "Renamed From Events Page"
+    edit_fu = pipeline_amendment.sync_from_event_edit(pipeline.session, ai_lead.member, event)
+    assert edit_fu.notion == [req] and edit_fu.calendar == [req.id]
+
+    # 2. Cancel sync back
+    cancel_fu = pipeline_amendment.sync_from_event_cancelled(pipeline.session, ai_lead.member, event)
+    assert cancel_fu.notion == [req] and cancel_fu.calendar == [req.id]
+
+    # 3. Restore sync back
+    restore_fu = pipeline_amendment.sync_from_event_restored(pipeline.session, ai_lead.member, event)
+    assert restore_fu.notion == [req] and restore_fu.calendar == [req.id]
+
+    # 4. Delete sync back
+    delete_fu = pipeline_amendment.sync_from_event_deleted(pipeline.session, ai_lead.member, event)
+    assert delete_fu.calendar == [req.id]

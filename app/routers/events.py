@@ -47,7 +47,7 @@ from app.routers.models import (
 )
 from app.clients import GDrive
 from app.helpers import CurrentMember, MemberOrGuest
-from app.leaderboard_cache import reset_leaderboard_cache_best_effort, refresh_attendance_points_cache
+from app.services.event_follow_ups import FollowUps, finish
 from app.services.events import create_full_event
 from app.services import event_points
 from app.services.google_client import set_form_publish_state
@@ -63,7 +63,6 @@ from app.DB import event_pipeline as pipeline_queries
 from app.DB.schema import (
     Events,
     EventHistoryAction,
-    EventRequests,
     EventRequestLocationScope,
     EventRequestStage,
     EventsContentLinkKind,
@@ -74,20 +73,9 @@ from app.DB.schema import (
     Forms,
     FormType,
     Members,
-    PipelineHistoryAction,
 )
-from app.services import (
-    event_history,
-    event_lifecycle,
-    event_pipeline,
-    pipeline_amendment,
-    pipeline_calendar,
-    pipeline_history,
-    pipeline_notifications,
-    pipeline_notion,
-)
+from app.services import event_history, event_lifecycle, event_pipeline, pipeline_amendment
 from app.services.push import cases as push_cases
-from app.services.push import delivery as push_delivery
 
 from app.routers.responses import DetailResponse
 from app.services.permissions.catalogue import Perm
@@ -344,7 +332,9 @@ def get_event_points(event_id: int, session: DB):
     response_model=EventPointsResponse,
     dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
 )
-def update_event_points(event_id: int, data: UpdateEventPoints, session: DB, member: CurrentMember):
+def update_event_points(
+    event_id: int, data: UpdateEventPoints, session: DB, member: CurrentMember, background_tasks: BackgroundTasks
+):
     event = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
@@ -359,8 +349,7 @@ def update_event_points(event_id: int, data: UpdateEventPoints, session: DB, mem
     )
     if changed:
         event_history.record(session, event, EventHistoryAction.EDITED, member, changed)
-    session.commit()
-    refresh_attendance_points_cache()
+    finish(session, background_tasks, FollowUps(refresh_points_cache=True))
     return after
 
 
@@ -383,7 +372,13 @@ def _check_official_event(is_official: int | bool | None, location_type: EventsL
     responses={409: {"model": ConflictResponse, "description": "Event already exists"}},
     dependencies=[Depends(Require(Perm.EVENTS_CREATE))],
 )
-def create_event(event_data: createEvent_model, session: DB, member: CurrentMember, access: CurrentAccess):
+def create_event(
+    event_data: createEvent_model,
+    session: DB,
+    member: CurrentMember,
+    access: CurrentAccess,
+    background_tasks: BackgroundTasks,
+):
     access.require(Perm.EVENTS_CREATE, event_data.department_id)
     _check_official_event(event_data.event.is_official, event_data.event.location_type)
     try:
@@ -400,14 +395,9 @@ def create_event(event_data: createEvent_model, session: DB, member: CurrentMemb
                 "member_action_id": event_data.member_action_id,
             },
         )
-        session.commit()
+        finish(session, background_tasks, FollowUps(reset_cache=True))
         session.refresh(new_event)
         event_lifecycle.attach_event_phase(new_event)
-
-        # Best-effort: reset the leaderboard app's data cache so the new event is visible immediately.
-        reset_leaderboard_cache_best_effort()
-        logger.info("Leaderboard cache reset triggered after event creation")
-
         return new_event
     finally:
         logger.debug("request body: %s", event_data.model_dump(mode="json"))
@@ -616,27 +606,19 @@ def update_event(
             else None
         )
         pushed = push_cases.event_changed(session, updated_event, push_before, recorded.id if recorded else None)
-        synced = pipeline_amendment.sync_from_event_edit(
+        follow_ups = pipeline_amendment.sync_from_event_edit(
             session,
             member,
             updated_event,
             department_action_id=department_action.action_id,
             member_action_id=member_action.action_id,
+        ).merge(
+            FollowUps(
+                push=bool(pushed),
+                refresh_points_cache=event_data.attendance_points is not None or "semester_id" in changed,
+            )
         )
-        calendar_request = pipeline_calendar.mark_event(session, event_id)
-        session.commit()
-        pipeline_calendar.sync_after_commit(background_tasks, calendar_request)
-        if synced is not None:
-            pipeline_notifications.send_after_commit(session, background_tasks, synced.emails)
-            pipeline_notion.sync_after_commit(background_tasks, synced.request)
-            if synced.meet_sync is not None:
-                background_tasks.add_task(event_pipeline.sync_meeting, *synced.meet_sync)
-            if synced.dropped_meet_event_id:
-                background_tasks.add_task(event_pipeline.drop_meeting, synced.dropped_meet_event_id)
-        if event_data.attendance_points is not None or "semester_id" in changed:
-            refresh_attendance_points_cache()
-        if pushed:
-            background_tasks.add_task(push_delivery.kick)
+        finish(session, background_tasks, follow_ups)
         session.refresh(updated_event)
         event_lifecycle.attach_event_phase(updated_event)
         logger.info(f"Event [{event_id}] updated successfully")
@@ -692,26 +674,13 @@ def delete_event(event_id: int, session: DB, member: CurrentMember, background_t
     # A pipeline request that published it goes too, through the foreign key:
     # its tasks, penalty and points, and its days are free again. Its history
     # stays, with this as the last entry, and its calendar entry comes off.
-    calendar_request = pipeline_calendar.mark_event(session, event_id)
-    request = pipeline_queries.get_request_for_event(session, event_id)
-    if request is not None:
-        pipeline_history.record(
-            session,
-            PipelineHistoryAction.EVENT_DELETED,
-            member,
-            request,
-            {"event_id": event_id, "event_name": event.name},
-        )
+    follow_ups = pipeline_amendment.sync_from_event_deleted(session, member, event)
     event_history.record(session, event, EventHistoryAction.DELETED, member)
     event_name = event.name
     # Its cancellations still waiting would go with it (the foreign key): kept, and sent after the commit.
     kept = push_cases.event_deleted(session, event_id)
     events_queries.delete_event(session, event_id)
-    session.commit()
-    reset_leaderboard_cache_best_effort()
-    pipeline_calendar.sync_after_commit(background_tasks, calendar_request)
-    if kept:
-        background_tasks.add_task(push_delivery.kick)
+    finish(session, background_tasks, follow_ups.merge(FollowUps(push=bool(kept), reset_cache=True)))
     logger.info(f"Event [{event_id}]: {event_name} deleted successfully")
     return {"detail": "Event deleted successfully"}
 
@@ -753,7 +722,7 @@ def update_event_status(
     old_reg_status = form.registration_status if form is not None else None
     was_google_published = event_lifecycle.should_google_form_be_published(event, form)
 
-    def _apply_status_change() -> tuple[EventRequests | None, tuple[EventRequests, str | None] | None]:
+    def _apply_status_change() -> FollowUps:
         event.status = new_status
         if new_status != old_status:
             now = event_lifecycle.utc_now()
@@ -796,19 +765,18 @@ def update_event_status(
                 member,
                 {"registration_status": [old_reg_status.value, form.registration_status.value]},
             )
-        nonlocal pushed
         pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
-        cancelled_req = (
+        cancelled_fu = (
             pipeline_amendment.sync_from_event_cancelled(session, member, event)
             if event.status == EventsStatus.CANCELLED and old_status != EventsStatus.CANCELLED
-            else None
+            else FollowUps()
         )
-        restored_req = (
-            pipeline_amendment.sync_from_event_restored(session, member, event) if restoring_request else None
+        restored_fu = (
+            pipeline_amendment.sync_from_event_restored(session, member, event) if restoring_request else FollowUps()
         )
-        return cancelled_req, restored_req
+        cache_needed = event.status != old_status or (form is not None and form.registration_status != old_reg_status)
+        return cancelled_fu.merge(restored_fu).merge(FollowUps(push=bool(pushed), reset_cache=cache_needed))
 
-    pushed = 0
     if restoring_request and linked_request is not None:
         with event_pipeline.booking_lock(session):
             # Refuse restoring onto days another request booked while this event was cancelled.
@@ -820,10 +788,10 @@ def update_event_status(
                 linked_request.id,
                 booking_rules=False,
             )
-            cancelled_request, restored = _apply_status_change()
+            follow_ups = _apply_status_change()
             session.commit()
     else:
-        cancelled_request, restored = _apply_status_change()
+        follow_ups = _apply_status_change()
         session.commit()
 
     # Sync attached Google Form publish state when effective Google Form publishing flips.
@@ -840,23 +808,9 @@ def update_event_status(
                 event_id,
             )
 
-    if cancelled_request is not None:
-        pipeline_notion.sync_after_commit(background_tasks, cancelled_request)
-        pipeline_calendar.sync_after_commit(background_tasks, cancelled_request.id)
-    if restored is not None:
-        restored_request, dropped_meet_event_id = restored
-        pipeline_notion.sync_after_commit(background_tasks, restored_request)
-        pipeline_calendar.sync_after_commit(background_tasks, restored_request.id)
-        if dropped_meet_event_id:
-            background_tasks.add_task(event_pipeline.drop_meeting, dropped_meet_event_id)
-    if pushed:
-        background_tasks.add_task(push_delivery.kick)
+    finish(session, background_tasks, follow_ups, commit=False)
     session.refresh(event)
     event_lifecycle.attach_event_phase(event)
-
-    if event.status != old_status or (form is not None and form.registration_status != old_reg_status):
-        reset_leaderboard_cache_best_effort()
-
     return event
 
 
@@ -871,7 +825,11 @@ def update_event_status(
     dependencies=[Depends(Require(Perm.EVENTS_EDIT, event_departments))],
 )
 def update_event_registration(
-    event_id: int, reg_data: UpdateEventRegistration_model, session: DB, member: CurrentMember
+    event_id: int,
+    reg_data: UpdateEventRegistration_model,
+    session: DB,
+    member: CurrentMember,
+    background_tasks: BackgroundTasks,
 ):
     """Manage an event's registration status (not_open | open | closed)."""
     # A pipeline draft is changed, published and dropped from its request, not from here.
@@ -903,10 +861,9 @@ def update_event_registration(
     if changed:
         event_history.record(session, event, EventHistoryAction.REGISTRATION_CHANGED, member, changed)
 
-    session.commit()
+    finish(session, background_tasks, FollowUps(reset_cache=True))
     session.refresh(form)
     event_lifecycle.attach_form_lifecycle(form, event)
-    reset_leaderboard_cache_best_effort()
     return form
 
 
@@ -961,27 +918,13 @@ def update_event_meeting_url(
     if history_diff:
         recorded = event_history.record(session, event, EventHistoryAction.MEETING_URL_CHANGED, member, history_diff)
     pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
-    synced = pipeline_amendment.sync_from_event_edit(session, member, event)
-    calendar_request = pipeline_calendar.mark_event(session, event_id)
-    session.commit()
-    pipeline_calendar.sync_after_commit(background_tasks, calendar_request)
-    if synced is not None:
-        pipeline_notifications.send_after_commit(session, background_tasks, synced.emails)
-        pipeline_notion.sync_after_commit(background_tasks, synced.request)
-        if synced.meet_sync is not None:
-            background_tasks.add_task(event_pipeline.sync_meeting, *synced.meet_sync)
-        if synced.dropped_meet_event_id:
-            background_tasks.add_task(event_pipeline.drop_meeting, synced.dropped_meet_event_id)
-    if pushed:
-        background_tasks.add_task(push_delivery.kick)
+    follow_ups = pipeline_amendment.sync_from_event_edit(session, member, event).merge(
+        FollowUps(push=bool(pushed), reset_cache=True)
+    )
+    finish(session, background_tasks, follow_ups)
     session.refresh(event)
     event_lifecycle.attach_event_phase(event)
     logger.info(f"Event [{event_id}] meeting url {'set' if next_url else 'cleared'} (visibility={new_visibility})")
-
-    # Best-effort: the leaderboard app caches event data, so the link would otherwise
-    # not appear until the next revalidation.
-    reset_leaderboard_cache_best_effort()
-
     return event
 
 
@@ -1061,10 +1004,8 @@ def create_event_content_link(
         if not _duplicate_label_error(exc):
             raise
         raise _label_taken_response("A content link with this label already exists for this event")
-    if pushed:
-        background_tasks.add_task(push_delivery.kick)
+    finish(session, background_tasks, FollowUps(push=bool(pushed), reset_cache=True), commit=False)
     logger.info(f"Event [{event_id}] content link [{link.id}] created, kind [{link.kind}]")
-    reset_leaderboard_cache_best_effort()
     return link
 
 
@@ -1124,10 +1065,8 @@ def update_event_content_link(
         if not _duplicate_label_error(exc):
             raise
         raise _label_taken_response("A content link with this label already exists for this event")
-    if pushed:
-        background_tasks.add_task(push_delivery.kick)
+    finish(session, background_tasks, FollowUps(push=bool(pushed), reset_cache=True), commit=False)
     logger.info(f"Event [{event_id}] content link [{link_id}] updated")
-    reset_leaderboard_cache_best_effort()
     return link
 
 
@@ -1138,7 +1077,9 @@ def update_event_content_link(
     responses={404: {"model": NotFoundResponse, "description": "Link not found"}},
     dependencies=[Depends(Staff)],
 )
-def delete_event_content_link(event_id: int, link_id: UUID, session: DB, caller: CurrentCaller):
+def delete_event_content_link(
+    event_id: int, link_id: UUID, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks
+):
     """Hard delete; a deleted link is gone from the event detail response."""
     can_edit = _require_content_link_access(session, caller, event_id)
     link = events_queries.get_content_link(session, event_id, str(link_id))
@@ -1156,9 +1097,8 @@ def delete_event_content_link(event_id: int, link_id: UUID, session: DB, caller:
         caller.member,
         {"content_link": [_content_link_snapshot(link), None]},
     )
-    session.commit()
+    finish(session, background_tasks, FollowUps(reset_cache=True))
     logger.info(f"Event [{event_id}] content link [{link_id}] deleted")
-    reset_leaderboard_cache_best_effort()
     return {"detail": "Content link deleted successfully"}
 
 
