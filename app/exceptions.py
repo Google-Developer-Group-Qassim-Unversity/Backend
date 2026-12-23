@@ -558,3 +558,11 @@ class PushUrlNotAllowed(KnownHttpException):
 
     def __init__(self):
         super().__init__(status_code=422, detail="The link must be one of the app's own links (see docs/PUSH.md)")
+
+
+class MagazineFileRejected(KnownHttpException):
+    """An uploaded magazine PDF cannot be used. ``code`` says why."""
+
+    def __init__(self, code: str, detail: str, status_code: int = 422):
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
