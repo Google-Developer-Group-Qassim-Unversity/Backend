@@ -35,6 +35,7 @@ class MagazineResponse(BaseClassModel):
     title: str
     description: str
     pdf_url: str
+    download_url: str | None = None
     cover_image: str
     publish_date: date
     pages: int
@@ -49,6 +50,7 @@ class CreateMagazineRequest(BaseClassModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(default="", max_length=5000)
     pdf_url: str = Field(min_length=1, max_length=500)
+    download_url: str | None = Field(default=None, max_length=500)
     cover_image: str = Field(min_length=1, max_length=500)
     publish_date: date
     pages: int = Field(ge=1, le=5000)
@@ -60,6 +62,18 @@ class CreateMagazineRequest(BaseClassModel):
         stripped = value.strip()
         if not stripped.startswith(("https://", "http://")):
             raise ValueError("pdf_url must start with http:// or https://")
+        return stripped
+
+    @field_validator("download_url")
+    @classmethod
+    def _validate_download_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if not stripped.startswith(("https://", "http://")):
+            raise ValueError("download_url must start with http:// or https://")
         return stripped
 
     @field_validator("cover_image")
@@ -84,6 +98,7 @@ class UpdateMagazineRequest(BaseClassModel):
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=5000)
     pdf_url: str | None = Field(default=None, min_length=1, max_length=500)
+    download_url: str | None = Field(default=None, max_length=500)
     cover_image: str | None = Field(default=None, min_length=1, max_length=500)
     publish_date: date | None = None
     pages: int | None = Field(default=None, ge=1, le=5000)
@@ -97,6 +112,18 @@ class UpdateMagazineRequest(BaseClassModel):
         stripped = value.strip()
         if not stripped.startswith(("https://", "http://")):
             raise ValueError("pdf_url must start with http:// or https://")
+        return stripped
+
+    @field_validator("download_url")
+    @classmethod
+    def _validate_optional_download_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if not stripped.startswith(("https://", "http://")):
+            raise ValueError("download_url must start with http:// or https://")
         return stripped
 
     @field_validator("cover_image")
@@ -127,6 +154,7 @@ def _serialize(magazine: Magazines) -> MagazineResponse:
         title=magazine.title,
         description=magazine.description or "",
         pdf_url=magazine.pdf_url,
+        download_url=magazine.download_url,
         cover_image=magazine.cover_image,
         publish_date=magazine.publish_date,
         pages=magazine.pages,
@@ -176,6 +204,7 @@ def create_magazine(payload: CreateMagazineRequest, actor: CurrentMember, sessio
         title=payload.title,
         description=payload.description.strip(),
         pdf_url=payload.pdf_url,
+        download_url=payload.download_url,
         cover_image=payload.cover_image,
         publish_date=payload.publish_date,
         pages=payload.pages,
@@ -212,6 +241,8 @@ def update_magazine(magazine_id: str, payload: UpdateMagazineRequest, session: D
         magazine.description = payload.description.strip()
     if payload.pdf_url is not None:
         magazine.pdf_url = payload.pdf_url
+    if "download_url" in payload.model_fields_set:
+        magazine.download_url = payload.download_url
     if payload.cover_image is not None:
         magazine.cover_image = payload.cover_image
     if payload.publish_date is not None:

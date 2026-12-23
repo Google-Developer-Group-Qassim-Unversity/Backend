@@ -20,6 +20,9 @@ def test_seeded_magazines_are_listed_newest_first_and_resolvable_by_slug(client:
     assert mag["title"] == "مجلة قوقل لشهر سبتمبر 2025"
     assert mag["pages"] == 8
     assert mag["is_hidden"] is False
+    assert (
+        mag["download_url"] == "https://cdnm.heyzine.com/files/uploaded/v3/4717de5304387ca163598b0fd1dbe640f160190f.pdf"
+    )
 
     by_id = client.get(f"/magazines/{mag['id']}")
     assert_2xx(by_id)
@@ -38,6 +41,7 @@ def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient,
                 "title": "GDG Qassim Vol 7",
                 "description": "Winter issue",
                 "pdf_url": "https://example.com/vol7.pdf",
+                "download_url": "https://example.com/vol7-download.pdf",
                 "cover_image": "https://example.com/vol7.png",
                 "publish_date": "2026-12-20",
                 "pages": 20,
@@ -48,6 +52,7 @@ def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient,
         created = create_resp.json()
         assert created["slug"] == "gdg-volume-7"
         assert created["is_hidden"] is True
+        assert created["download_url"] == "https://example.com/vol7-download.pdf"
 
         # Duplicate slug returns 409
         dup = clerk_client.post(
@@ -77,12 +82,18 @@ def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient,
     # Unhide & edit title
     with _as(ADMIN, FAKE_ADMIN_CREDENTIALS):
         patch_resp = clerk_client.patch(
-            f"/magazines/{created['id']}", json={"is_hidden": False, "title": "GDG Qassim Vol 7 Updated", "pages": 24}
+            f"/magazines/{created['id']}",
+            json={"is_hidden": False, "title": "GDG Qassim Vol 7 Updated", "pages": 24, "download_url": None},
         )
         assert_2xx(patch_resp)
         assert patch_resp.json()["is_hidden"] is False
         assert patch_resp.json()["title"] == "GDG Qassim Vol 7 Updated"
         assert patch_resp.json()["pages"] == 24
+        assert patch_resp.json()["download_url"] is None
+
+        # Invalid download_url scheme returns 422
+        bad = clerk_client.patch(f"/magazines/{created['id']}", json={"download_url": "javascript:alert(1)"})
+        assert bad.status_code == 422
 
     # Now visible to public
     assert "gdg-volume-7" in [m["slug"] for m in client.get("/magazines").json()]
