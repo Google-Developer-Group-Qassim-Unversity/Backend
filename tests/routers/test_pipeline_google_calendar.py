@@ -118,7 +118,7 @@ def test_the_entry_follows_the_request_to_publish(pipeline, team_calendar, world
 
 def test_editing_the_published_event_changes_the_entry(pipeline, team_calendar, world):
     request_id = book_complete(pipeline, world["ai"])
-    online = {"day_modes": {"2026-07-20": "online", "2026-07-21": "online"}}
+    online = {"day_modes": {"2026-07-20": "online", "2026-07-21": "online"}, "is_official": False}
     assert pipeline.client.put(f"/pipeline/requests/{request_id}/details", json=online).status_code == 200
     submit(pipeline, request_id)
     event_id = publish_ready(pipeline, world, request_id)

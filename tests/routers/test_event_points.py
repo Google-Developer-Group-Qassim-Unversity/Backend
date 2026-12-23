@@ -35,9 +35,10 @@ def test_both_roles_use_shared_adjustments(admin_client, db_session, seed_refs, 
     student, department = event_points.point_logs(db_session, event)
     other = db_session.get(Events, other_id)
     log_queries.create_member_log(db_session, seed_refs.ahmed.id, student.id)
-    log_queries.create_modification(db_session, student.id, "bonus", 7)
-    log_queries.create_modification(db_session, student.id, "discount", 2)
-    log_queries.create_modification(db_session, department.id, "discount", 1)
+    db_session.add(Modifications(log_id=student.id, type=ModificationsType.BONUS, value=7))
+    db_session.add(Modifications(log_id=student.id, type=ModificationsType.DISCOUNT, value=2))
+    db_session.add(Modifications(log_id=department.id, type=ModificationsType.DISCOUNT, value=1))
+    db_session.flush()
     defaults = admin_client.get(f"/events/{event_id}/points").json()
     assert defaults["student"]["default_points"] == seed_refs.member_action.points
     assert defaults["student"]["adjustment"] == 5

@@ -9,14 +9,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, EmailStr, model_validator
 
-from app.DB.schema import (
-    EmailJobsStatus,
-    EmailJobsType,
-    EmailLogsEmailType,
-    EmailLogsFromAddress,
-    EmailProvider,
-    MembersGender,
-)
+from app.DB.schema import EmailJobsStatus, EmailJobsType, EmailLogsFromAddress, EmailProvider, MembersGender
 
 
 class EmailJobResponse(BaseModel):
@@ -49,11 +42,6 @@ class CertificateEligibleCountResponse(BaseModel):
     eligible_count: int
     eligible_members: list[CertificateEligibleMember]
     sent_count: int
-
-
-class EmailStatsResponse(BaseModel):
-    usage: dict[str, int]
-    club_threshold: int
 
 
 class BlastQueuedResponse(BaseModel):
@@ -112,16 +100,6 @@ class CertificateGenerationRequest(BaseModel):
     member: SimpleMember
 
 
-class EmailLogs(BaseModel):
-    id: int
-    member_id: int | None
-    event_id: int | None
-    from_address: str
-    sent_at: str
-    recipient_count: int
-    email_type: EmailLogsEmailType
-
-
 class CertificateRequest(BaseModel):
     event: SimpleEvent
     member: SimpleMember
@@ -136,23 +114,6 @@ class CertificateEventEmailLog(BaseModel):
     member_email: str
     sent_at: datetime
     from_address: str
-
-
-class EnrichedEmailLog(BaseModel):
-    id: int
-    email_type: EmailLogsEmailType
-    from_address: str
-    sent_at: datetime
-    sent_by: int
-    recipient_count: int
-    data: Optional[dict] = None
-    member_id: Optional[int] = None
-    event_id: Optional[int] = None
-    member_name: Optional[str] = None
-    member_email: Optional[str] = None
-    event_name: Optional[str] = None
-    event_is_official: Optional[int] = None
-    sender_name: Optional[str] = None
 
 
 class DashboardStats(BaseModel):
@@ -257,24 +218,6 @@ class BlastTestRequest(BaseModel):
     test_emails: list[EmailStr]
     attachments: list[BlastAttachment] = []
     provider: EmailProvider = EmailProvider.GOOGLE
-
-
-class EmailTemplateIn(BaseModel):
-    name: str
-    subject: str
-    html_content: str
-    preview_text: str | None = None
-
-
-class EmailTemplateOut(BaseModel):
-    id: int
-    name: str
-    subject: str
-    html_content: str
-    preview_text: str | None
-    created_by: int
-    created_at: datetime
-    updated_at: datetime
 
 
 class EmailJobModel(BaseModel):

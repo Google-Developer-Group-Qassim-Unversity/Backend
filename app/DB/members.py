@@ -5,7 +5,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, func, or_, asc, desc, case, delete, null, update
 from app.DB import push as push_queries
 from app.DB import wallet_passes as wallet_pass_queries
-from app.DB.schema import EmailLogs, MemberProfiles, Members, MembersLogs, Submissions
+from app.DB.schema import (
+    AttendanceFeedback,
+    EmailLogs,
+    EventRecommendations,
+    MemberProfiles,
+    Members,
+    MembersLogs,
+    Submissions,
+)
 from app.exceptions import MemberAlreadyExists, MemberNotFound
 from app.routers.models import Member_model
 from datetime import datetime
@@ -239,13 +247,6 @@ def get_unlinked_member_by_email_or_none(session: Session, email: str) -> Member
     return session.scalars(statement).first()
 
 
-def get_member_by_clerk_user_id(session: Session, clerk_user_id: str) -> Members:
-    member = get_member_by_clerk_user_id_or_none(session, clerk_user_id)
-    if not member:
-        raise MemberNotFound(clerk_user_id)
-    return member
-
-
 def get_member_by_clerk_user_id_or_none(session: Session, clerk_user_id: str) -> Members | None:
     statement = select(Members).where(Members.clerk_user_id == clerk_user_id)
     return session.scalars(statement).first()
@@ -299,13 +300,6 @@ def set_member_clerk_user_id(session: Session, member: Members, clerk_user_id: s
     member.clerk_user_id = clerk_user_id
     session.flush()
     return member
-
-
-def update_member_by_uni_id(session: Session, uni_id: str, updates: dict) -> Members | None:
-    member = session.scalar(select(Members).where(Members.uni_id == uni_id))
-    if not member:
-        raise MemberNotFound(uni_id)
-    return _apply_member_updates(session, member, updates)
 
 
 def update_member_by_id(session: Session, member_id: int, updates: dict) -> Members | None:
@@ -384,6 +378,12 @@ def anonymize_member(session: Session, member: Members) -> None:
     now = datetime.now()
     session.execute(delete(MemberProfiles).where(MemberProfiles.member_id == member.id))
     session.execute(delete(Submissions).where(Submissions.member_id == member.id))
+    session.execute(
+        delete(EventRecommendations).where(
+            or_(EventRecommendations.member_id == member.id, EventRecommendations.recommended_by == member.id)
+        )
+    )
+    session.execute(delete(AttendanceFeedback).where(AttendanceFeedback.member_id == member.id))
     session.execute(update(EmailLogs).where(EmailLogs.member_id == member.id).values(member_id=None, data=null()))
     push_queries.delete_member_push_data(session, member.id)
     wallet_pass_queries.delete_member_registrations(session, member.id)

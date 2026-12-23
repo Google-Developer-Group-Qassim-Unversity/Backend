@@ -103,6 +103,34 @@ class Semesters_model(BaseClassModel):
     details: list[Semester_summary_model]
 
 
+class MonthlyBestEntry_model(BaseClassModel):
+    month: str
+    top_members: list[Member_points_model]
+    top_departments: Response_department_points_model
+
+
+class MonthlyBestResponse_model(BaseClassModel):
+    semester: int
+    months: list[str]
+    breakdown: list[MonthlyBestEntry_model]
+
+
+MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
+
+
+def _semester_months(start_date: date, end_date: date) -> list[str]:
+    months: list[str] = []
+    year, mon = start_date.year, start_date.month
+    while (year, mon) <= (end_date.year, end_date.month):
+        months.append(f"{year:04d}-{mon:02d}")
+        if mon == 12:
+            year += 1
+            mon = 1
+        else:
+            mon += 1
+    return months
+
+
 # ============ helpers ============
 
 
@@ -176,10 +204,58 @@ def get_semesters(session: DB):
     )
 
 
-@router.get("/members/total", status_code=status.HTTP_200_OK, response_model=list[Member_points_model])
-def get_all_members_points(session: DB, access: CurrentAccess, semester: Annotated[int | None, Query()] = None):
+@router.get("/monthly", status_code=status.HTTP_200_OK, response_model=MonthlyBestResponse_model)
+def get_monthly_best_points(
+    session: DB,
+    access: CurrentAccess,
+    semester: Annotated[int | None, Query()] = None,
+    month: Annotated[str | None, Query(pattern=MONTH_PATTERN)] = None,
+    top: Annotated[int, Query(ge=1, le=100)] = 10,
+):
+    """Best members and departments per calendar month inside a semester (GDG-42)."""
     resolved = resolve_semester_for_caller(session, semester, access.is_super_admin)
-    rows = points_queries.get_members_points_semester(session, resolved.id)
+    months = _semester_months(resolved.start_date, resolved.end_date)
+    target_months = [month] if month is not None else months
+
+    breakdown: list[MonthlyBestEntry_model] = []
+    for ym in target_months:
+        member_rows = points_queries.get_members_points_semester(session, resolved.id, month=ym)
+        top_members = [
+            Member_points_model.model_validate(row) for row in member_rows if int(row["total_points"] or 0) > 0
+        ][:top]
+
+        dept_rows = points_queries.get_departments_points_semester(session, resolved.id, month=ym)
+        admin_depts = [
+            Department_points_model.model_validate(d)
+            for d in dept_rows
+            if d["department_type"] == "administrative" and int(d["total_points"] or 0) > 0
+        ][:top]
+        practical_depts = [
+            Department_points_model.model_validate(d)
+            for d in dept_rows
+            if d["department_type"] == "practical" and int(d["total_points"] or 0) > 0
+        ][:top]
+
+        breakdown.append(
+            MonthlyBestEntry_model(
+                month=ym,
+                top_members=top_members,
+                top_departments=Response_department_points_model(administrative=admin_depts, practical=practical_depts),
+            )
+        )
+
+    return MonthlyBestResponse_model(semester=resolved.hijri_code, months=months, breakdown=breakdown)
+
+
+@router.get("/members/total", status_code=status.HTTP_200_OK, response_model=list[Member_points_model])
+def get_all_members_points(
+    session: DB,
+    access: CurrentAccess,
+    semester: Annotated[int | None, Query()] = None,
+    month: Annotated[str | None, Query(pattern=MONTH_PATTERN)] = None,
+):
+    resolved = resolve_semester_for_caller(session, semester, access.is_super_admin)
+    rows = points_queries.get_members_points_semester(session, resolved.id, month=month)
     return [Member_points_model.model_validate(row) for row in rows]
 
 
@@ -202,9 +278,14 @@ def get_member_points(
 
 
 @router.get("/departments/total", status_code=status.HTTP_200_OK, response_model=Response_department_points_model)
-def get_all_departments_points(session: DB, access: CurrentAccess, semester: Annotated[int | None, Query()] = None):
+def get_all_departments_points(
+    session: DB,
+    access: CurrentAccess,
+    semester: Annotated[int | None, Query()] = None,
+    month: Annotated[str | None, Query(pattern=MONTH_PATTERN)] = None,
+):
     resolved = resolve_semester_for_caller(session, semester, access.is_super_admin)
-    departments_points = points_queries.get_departments_points_semester(session, resolved.id)
+    departments_points = points_queries.get_departments_points_semester(session, resolved.id, month=month)
     return Response_department_points_model(
         administrative=[
             Department_points_model.model_validate(department)

@@ -104,8 +104,8 @@ def test_reschedule_sends_a_submitted_request_back_to_a_draft_with_no_dates(pipe
     assert history.details["by_request_id"] == response.json()["id"]
 
     # The bumped department's members are emailed.
-    [blast] = pipeline.outbound.to("/blasts")
-    assert sorted(blast.params.get_list("emails")) == sorted([world["ai_leader"].email, world["ai_member"].email])
+    [blast] = pipeline.outbound.emails
+    assert sorted(blast.recipients) == sorted([world["ai_leader"].email, world["ai_member"].email])
 
     # The department sees it, books new dates, and submits again.
     pipeline.sign_in(world["ai_leader"])
@@ -161,12 +161,13 @@ def test_keep_leaves_the_existing_request_untouched_and_both_on_the_calendar(pip
     pipeline.sign_in(world["admin"], super_admin=True)
     before = pipeline.client.get(f"/pipeline/requests/{world['request_id']}").json()
     pipeline.outbound.calls.clear()
+    pipeline.outbound.emails.clear()
 
     response = book(pipeline, world["cyber"], {world["request_id"]: "keep"})
     assert response.status_code == 201, response.text
     after = pipeline.client.get(f"/pipeline/requests/{world['request_id']}").json()
     assert after == before
-    assert pipeline.outbound.to("/blasts") == []
+    assert pipeline.outbound.emails == []
     assert (
         pipeline.session.scalars(
             select(PipelineHistory).where(

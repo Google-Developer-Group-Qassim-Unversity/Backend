@@ -193,6 +193,7 @@ def test_switch_online_and_rename_mid_pipeline(pipeline, world):
         json={
             "title": "Applied ML Bootcamp",
             "day_modes": {"2026-07-20": "online", "2026-07-21": "online"},
+            "is_official": False,
             "meet_link": "https://meet.google.com/abc-defg-hij",
             "reason": "Switched online due to weather",
         },
@@ -284,7 +285,7 @@ def test_post_publish_edit_from_both_pipeline_and_events_page_keeps_everything_i
                 "status": "published",
                 "image_url": ev.image_url,
                 "meeting_url": "https://meet.google.com/xyz-uvwx-yzq",
-                "is_official": 1,
+                "is_official": 0,
             },
             "actions": [
                 {
@@ -623,9 +624,11 @@ def test_switching_to_onsite_drops_orphaned_meet_event(pipeline, world, monkeypa
     google_meet.forget_token()
     try:
         # Submit an all-online request, generate a Meet link, finish, and publish.
-        pipeline.client.put(
-            f"{world['url']}/details", json={"day_modes": {"2026-07-20": "online", "2026-07-21": "online"}}
+        resp = pipeline.client.put(
+            f"{world['url']}/details",
+            json={"day_modes": {"2026-07-20": "online", "2026-07-21": "online"}, "is_official": False},
         )
+        assert resp.status_code == 200, resp.text
         assert submit(pipeline, world["request_id"]).status_code == 200
         as_admin(pipeline, world)
         assert pipeline.client.post(f"{world['url']}/deliverables/logistics/meet").status_code == 200
@@ -734,6 +737,7 @@ def test_online_onsite_switch_requires_meet_link_or_venue_when_live_or_confirmed
         f"{world['url']}/amend",
         json={
             "day_modes": {"2026-07-20": "online", "2026-07-21": "online"},
+            "is_official": False,
             "meet_link": None,
             "reason": "Moving fully online",
         },
@@ -746,6 +750,7 @@ def test_online_onsite_switch_requires_meet_link_or_venue_when_live_or_confirmed
         f"{world['url']}/amend",
         json={
             "day_modes": {"2026-07-20": "online", "2026-07-21": "online"},
+            "is_official": False,
             "meet_link": "https://meet.google.com/abc-defg-hij",
             "reason": "Moving fully online",
         },
@@ -805,6 +810,7 @@ def test_online_onsite_switch_requires_meet_link_or_venue_when_live_or_confirmed
         f"/pipeline/requests/{req2}/amend",
         json={
             "day_modes": {"2026-07-26": "online"},
+            "is_official": False,
             "team_actions": {"logistics": "notify"},
             "reason": "Switch online without reopening Logistics",
         },
@@ -815,7 +821,11 @@ def test_online_onsite_switch_requires_meet_link_or_venue_when_live_or_confirmed
     # Reopening Logistics pre-publish allows switching without a link so Logistics can supply it.
     reopen_log = pipeline.client.post(
         f"/pipeline/requests/{req2}/amend",
-        json={"day_modes": {"2026-07-26": "online"}, "reason": "Switch online and let Logistics generate the link"},
+        json={
+            "day_modes": {"2026-07-26": "online"},
+            "is_official": False,
+            "reason": "Switch online and let Logistics generate the link",
+        },
     )
     assert reopen_log.status_code == 200, reopen_log.text
     assert task_of(reopen_log.json(), "logistics")["status"] == "open"

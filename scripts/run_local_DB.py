@@ -50,8 +50,6 @@ def create_container():
             f"MYSQL_DATABASE={DB_NAME}",
             "-v",
             f"{VOLUME_NAME}:/var/lib/mysql",
-            "--network",
-            "host",
             IMAGE,
         ]
     )

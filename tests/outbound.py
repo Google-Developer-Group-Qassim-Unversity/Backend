@@ -1,56 +1,87 @@
-"""Record the HTTP requests this service makes to its neighbours.
+"""Record the outbound HTTP requests and in-process emails this service sends.
 
-The backend talks to two other deployables over HTTP:
+The backend talks to neighbour services over HTTP (the leaderboard app cache
+reset, Clerk, Notion, Google Calendar/Meet) and sends emails in-process through
+``app/services/email_delivery.py``.
 
-- **``send-certificates``** (``CERTIFICATE_API_URL``) - blasts, certificate
-  emails, certificate generation.
-- **the leaderboard app** (``MEMBER_APP_URL``) - the Next.js data-cache reset
-  in ``app/leaderboard_cache.py``.
-
-Neither runs under pytest, and the existing suite works around that with
-``monkeypatch.setattr(email_jobs, "call_blast_api", ...)``. That replaces the
-request-building code along with the transport, so the thing most likely to
-break between two repositories - the wire format - is exactly what those tests
-cannot see. ``email_gateway.call_blast_api`` already carries a comment about a
-422 caused by httpx serializing ``None`` into an empty string; a
-function-level stub would never have caught it.
-
-This intercepts one level lower, at the httpx transport, so the request that
-*would* have gone out is recorded whole and can be asserted on.
-
-Three interception points, because the outbound calls are made three ways:
-
-===========================================  ==============================
-call                                         client
-===========================================  ==============================
-``call_acceptance_api``, ``call_blast_api``  the process-wide async client
-``call_custom_email_api``,                   in ``app/clients.py``
-``call_direct_email_api``
-``call_certificate_api``,                    a fresh ``httpx.Client`` per
-``call_certificate_download``,               call
-``reset_leaderboard_cache``,
-the Clerk Backend API (``clerk_api``)
-``download_certificate``'s file fetch        module-level ``httpx.get``
-===========================================  ==============================
-
-That table is the whole outbound surface of the service. If a new call
-appears that none of the three covers, ``_default_response`` raises rather
-than letting the test pass on a request nobody looked at.
-
-The default responses mirror what ``send-certificates`` actually returns
-today (``app/routers/{blasts,emails,generations}.py`` in that repository).
-When those payloads change they have to change here too - and the requests
-recorded by these tests are the fixtures that repository's own suite should
-be fed, which is what makes the two halves of the contract meet.
+This intercepts at the httpx transport and at ``email_delivery._dispatch`` so
+every real HTTP request and MIME ``EmailMessage`` is captured and can be
+asserted on without hitting any real external service or SMTP/SES server.
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
+from email.message import EmailMessage
+import json
 from typing import Any
 
 import httpx
+
+
+@dataclass
+class SentEmail:
+    """One MIME email captured at ``email_delivery._dispatch``."""
+
+    provider: str
+    from_address: str | None
+    sender: str
+    to: list[str]
+    bcc: list[str]
+    subject: str
+    html: str
+    text: str
+    attachments: list[tuple[str, str, bytes]]
+    message: EmailMessage
+
+    @property
+    def recipients(self) -> list[str]:
+        return self.bcc if self.bcc else self.to
+
+
+def _split_addrs(header: str | None) -> list[str]:
+    if not header:
+        return []
+    return [addr.strip() for addr in header.split(",") if addr.strip()]
+
+
+def _extract_email(msg: EmailMessage, provider, from_address) -> SentEmail:
+    html_part = ""
+    text_part = ""
+    attachments: list[tuple[str, str, bytes]] = []
+    if msg.is_multipart():
+        for part in msg.walk():
+            if part.is_multipart():
+                continue
+            disp = part.get_content_disposition()
+            ctype = part.get_content_type()
+            payload = part.get_payload(decode=True) or b""
+            if disp == "attachment":
+                attachments.append((part.get_filename() or "", ctype, payload))
+            elif ctype == "text/html":
+                html_part = payload.decode("utf-8", errors="replace").rstrip("\r\n")
+            elif ctype == "text/plain":
+                text_part = payload.decode("utf-8", errors="replace").rstrip("\r\n")
+    else:
+        payload = msg.get_payload(decode=True) or b""
+        if msg.get_content_type() == "text/html":
+            html_part = payload.decode("utf-8", errors="replace").rstrip("\r\n")
+        else:
+            text_part = payload.decode("utf-8", errors="replace").rstrip("\r\n")
+    return SentEmail(
+        provider=provider.value if hasattr(provider, "value") else str(provider),
+        from_address=from_address.value
+        if from_address is not None and hasattr(from_address, "value")
+        else from_address,
+        sender=str(msg.get("From") or ""),
+        to=_split_addrs(msg.get("To")),
+        bcc=_split_addrs(msg.get("Bcc")),
+        subject=str(msg.get("Subject") or ""),
+        html=html_part,
+        text=text_part,
+        attachments=attachments,
+        message=msg,
+    )
 
 
 @dataclass
@@ -101,9 +132,23 @@ class OutboundRecorder:
     """
 
     calls: list[RecordedRequest] = field(default_factory=list)
+    emails: list[SentEmail] = field(default_factory=list)
     _stubs: dict[str, _Stub] = field(default_factory=dict)
     # (method, path) -> stub, for a path that answers several methods differently.
     _method_stubs: dict[tuple[str, str], _Stub] = field(default_factory=dict)
+    _email_error: Exception | None = None
+
+    def fail_emails(self, exc: Exception) -> None:
+        self._email_error = exc
+
+    def record_email(self, msg: EmailMessage, provider: Any, from_address: Any, *, log_label: str) -> None:
+        if self._email_error is not None:
+            raise self._email_error
+        self.emails.append(_extract_email(msg, provider, from_address))
+
+    def one_email(self) -> SentEmail:
+        assert len(self.emails) == 1, f"Expected 1 sent email, got {len(self.emails)}: {self.emails}"
+        return self.emails[0]
 
     # ---------- inspection ----------
 
@@ -170,15 +215,6 @@ class OutboundRecorder:
         return httpx.Response(stub.status_code, json=stub.json_body)
 
 
-# Bytes that stand in for a rendered certificate. Not a real PDF - nothing
-# under test parses it, it only has to survive the round trip intact.
-CERTIFICATE_FILE_BYTES = b"%PDF-1.4 fake certificate"
-
-# Where the stubbed generation endpoint claims it put the file. Tests assert
-# the backend fetched exactly this.
-CERTIFICATE_FILE_URL = "https://certificates.test/generated/certificate.pdf"
-
-
 def _body(request: httpx.Request) -> dict:
     try:
         return json.loads(request.content or b"{}")
@@ -187,38 +223,8 @@ def _body(request: httpx.Request) -> dict:
 
 
 def _default_response(request: httpx.Request) -> httpx.Response:
-    """What ``send-certificates`` and the leaderboard app really return."""
+    """What external HTTP services return."""
     path = request.url.path
-
-    # send-certificates: app/routers/blasts.py
-    if path == "/blasts":
-        emails = request.url.params.get_list("emails")
-        if not emails:
-            # `emails` is a required Query param over there, and httpx omits an
-            # empty list from the query string entirely rather than sending an
-            # empty value - so "send a blast to nobody" arrives as a request
-            # with no `emails` key at all and is rejected before the handler
-            # runs. Reproduced here because the backend has no guard against
-            # making that call (see the repeat-send step in
-            # tests/journeys/test_member_lifecycle.py).
-            return httpx.Response(
-                422, json={"detail": [{"type": "missing", "loc": ["query", "emails"], "msg": "Field required"}]}
-            )
-        return httpx.Response(200, json={"status": "sent", "recipients": len(emails)})
-
-    # send-certificates: app/routers/emails.py
-    if path == "/emails/certificate":
-        return httpx.Response(200, json={"status": "sent", "email": _body(request).get("member", {}).get("email")})
-    if path in ("/emails/custom", "/emails/direct"):
-        return httpx.Response(200, json={"status": "sent", "email": _body(request).get("recipient_email")})
-
-    # send-certificates: app/routers/generations.py
-    if path == "/generations/certificate":
-        return httpx.Response(200, json={"url": CERTIFICATE_FILE_URL})
-
-    # the generated file itself, fetched by emails.download_certificate
-    if str(request.url) == CERTIFICATE_FILE_URL:
-        return httpx.Response(200, content=CERTIFICATE_FILE_BYTES, headers={"content-type": "application/pdf"})
 
     # the leaderboard app: app/api/revalidate/route.ts
     if path == "/api/revalidate":
@@ -347,6 +353,16 @@ def _google_meet_response(request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and path.startswith("/v2/spaces/"):
             return httpx.Response(
                 200, json={"name": "spaces/jQCFfuBOdN5z", "meetingUri": MEET_URL, "meetingCode": MEET_CODE}
+            )
+        if request.method == "POST" and path.startswith("/v2/spaces/") and path.endswith("/members"):
+            body = json.loads(request.content or b"{}")
+            return httpx.Response(
+                200,
+                json={
+                    "name": "spaces/jQCFfuBOdN5z/members/member-1",
+                    "email": body.get("email"),
+                    "role": body.get("role"),
+                },
             )
         if request.method == "PATCH" and path.startswith("/v2/spaces/"):
             return httpx.Response(200, json={"name": "spaces/jQCFfuBOdN5z"})

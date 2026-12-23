@@ -48,7 +48,6 @@ dependencies = [
     "pyjwt==2.10.1",
     "pymysql==1.1.2",
     "pyparsing==3.3.1",
-    "pytest>=9.0.2",
     "python-dateutil==2.9.0.post0",
     "python-dotenv==1.1.1",
     "python-multipart==0.0.20",
@@ -56,13 +55,13 @@ dependencies = [
     "rich==14.1.0",
     "rich-toolkit==0.15.1",
     "rsa==4.9.1",
+    "segno>=1.6.6",
     "sentry-sdk[fastapi]>=2.68.0",
     "shellingham==1.5.4",
     "six==1.17.0",
     "sniffio==1.3.1",
     "sqlalchemy==2.0.43",
     "starlette==0.48.0",
-    "testcontainers>=4.14.2",
     "typer==0.19.2",
     "typing-extensions==4.15.0",
     "typing-inspection>=0.4.2",
@@ -79,10 +78,12 @@ dependencies = [
 [dependency-groups]
 dev = [
     "moto>=5.1.22",
+    "pytest>=9.0.2",
     "pytest-cov>=7.1.0",
     "ruff>=0.15.9",
     "poethepoet>=0.46",
     "pyright>=1.1.410",
+    "testcontainers>=4.14.2",
 ]
 
 [tool.poe.tasks]

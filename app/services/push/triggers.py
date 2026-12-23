@@ -209,30 +209,6 @@ def bonus_points_given(session: Session, bonus: Bonuses, grant: BonusGrants, mem
     )
 
 
-@never_blocks
-def custom_points_given(session: Session, event: Events, log_id: int, member_ids: Iterable[int]) -> int:
-    """Staff gave custom points. Editing the entry later notifies only the members it adds.
-
-    Keyed by log and member, not by the ``members_logs`` row: a member taken off
-    the entry and put back gets a new row, and must not hear of it twice. A
-    deduction (zero or fewer points) sends nothing.
-    """
-    if not config.push_enabled:
-        return 0
-    count = log_points(session, log_id)
-    if count <= 0:
-        return 0
-    pushes = [
-        Push(
-            member_id=member_id,
-            dedupe_key=f"points:custom:{log_id}:{member_id}",
-            cause={"type": "custom", "log_id": log_id},
-        )
-        for member_id in dict.fromkeys(member_ids)
-    ]
-    return _points(session, event, pushes, count)
-
-
 def _points(session: Session, event: Events, pushes: list[Push], count: int) -> int:
     return outbox.enqueue(
         session,

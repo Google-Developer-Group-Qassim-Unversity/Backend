@@ -46,7 +46,6 @@ the boot rather than the first request.
 | `GOOGLE_FORMS_TOPIC_NAME` | when the feature runs | - | Pub/Sub topic used for Forms response-change watches |
 | `GOOGLE_ALLOWED_EMAIL_DOMAINS` | optional | `gmail.com,googlemail.com` | comma-separated allow-list checked before inviting an admin to a form |
 | `GOOGLE_CALENDAR_ID` | when the feature runs | - | Google Calendar ID for events (read-only) |
-| `GOOGLE_ORGANIZER_EMAIL` | when the feature runs | - | GDG organizer Google account email address |
 | `APP_TIMEZONE` | optional | `Asia/Riyadh` | Club and event display timezone |
 
 Everything about this integration - the one-time club OAuth, the Drive
@@ -62,10 +61,15 @@ duplicated across both apps for that one convenience link.
 
 | Variable | Needed | Default | Notes |
 |---|---|---|---|
-| `CERTIFICATE_API_URL` | when the feature runs | - |  |
 | `MEMBER_APP_URL` | when the feature runs | - |  |
 | `MEMBER_APP_REVALIDATE_SECRET` | when the feature runs | - | bearer token for the leaderboard cache reset |
-| `SES_FROM_ADDRESS` | when the feature runs | - |  |
+| `SES_FROM_ADDRESS` | when the feature runs | - | SES address recorded in `email_logs` and dashboard stats |
+| `SES_SENDER_ADDRESS` | optional | `SES_FROM_ADDRESS` | Verified SES `From` address used when sending via SES (copied from `/emails-backend` so `SES_FROM_ADDRESS` stays untouched) |
+| `AWS_REGION` | optional | `us-east-1` | AWS region where the SES identity is verified |
+| `SES_ACCESS_KEY_ID` | when sending via SES | - | IAM access key scoped to SES sending |
+| `SES_SECRET_ACCESS_KEY` | when sending via SES | - | IAM secret key for SES sending |
+| `APP_PASSWORD_KERNELTICS` | when sending via Gmail | - | Gmail app password for `info@kerneltics.com` |
+| `APP_PASSWORD_GDG_QASSIM` | when sending via Gmail | - | Gmail app password for `gdg.qu1@gmail.com` |
 | `ADMIN_APP_URL` | no | `https://admin.gdg-q.com` | links in events pipeline emails |
 | `NOTION_TOKEN` | for Design's Notion board | - | internal integration secret (`ntn_...`) of the design team's Notion; with `NOTION_DESIGN_DATABASE_ID`, every request that reaches Design gets a card there. Unset: nothing is sent. Setup steps are on Notion (Events pipeline → Design's Notion board) |
 | `NOTION_DESIGN_DATABASE_ID` | for Design's Notion board | - | the database (board) the cards go in; shared with the integration. Give staging its own database (or leave unset) so staging never writes to production's Design board; non-production titles still carry an environment prefix |

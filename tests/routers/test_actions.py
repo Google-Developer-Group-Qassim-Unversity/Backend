@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from app.DB.schema import CompositeActions
 from tests.factories import make_create_event_payload
 from tests.utils import assert_2xx, assert_bad_request, assert_forbidden, assert_not_found
 
@@ -84,6 +85,53 @@ def test_update_can_hide_an_action(admin_points_client: TestClient):
 
     assert_2xx(response)
     assert response.json()["is_hidden"] is True
+
+
+def test_create_and_update_is_attendable(admin_points_client: TestClient):
+    created = create(admin_points_client, action_type="member", is_attendable=True)
+    assert created["is_attendable"] is True
+
+    by_id = {a["id"]: a for a in admin_points_client.get("/actions/all").json()}
+    assert by_id[created["id"]]["is_attendable"] is True
+
+    toggled = admin_points_client.put(f"/actions/{created['id']}", json={"is_attendable": False})
+    assert_2xx(toggled)
+    assert toggled.json()["is_attendable"] is False
+
+
+def test_categorised_actions_reads_composite_pairs_from_db_and_excludes_them_from_singles(
+    client: TestClient, db_session, seed_refs
+):
+    db_session.add(
+        CompositeActions(
+            department_action_id=seed_refs.dept_action.id, member_action_id=seed_refs.member_action.id, order=0
+        )
+    )
+    db_session.commit()
+
+    response = client.get("/actions")
+    assert_2xx(response)
+    body = response.json()
+    assert len(body["composite_actions"]) == 1
+    assert [a["id"] for a in body["composite_actions"][0]] == [seed_refs.dept_action.id, seed_refs.member_action.id]
+    dept_ids = {a["id"] for a in body["department_actions"]}
+    member_ids = {a["id"] for a in body["member_actions"]}
+    assert seed_refs.dept_action.id not in dept_ids
+    assert seed_refs.member_action.id not in member_ids
+
+
+def test_delete_refuses_action_in_composite_pair(admin_points_client: TestClient, db_session, seed_refs):
+    db_session.add(
+        CompositeActions(
+            department_action_id=seed_refs.dept_action.id, member_action_id=seed_refs.member_action.id, order=0
+        )
+    )
+    db_session.commit()
+
+    for action_id in (seed_refs.dept_action.id, seed_refs.member_action.id):
+        response = admin_points_client.delete(f"/actions/{action_id}")
+        assert_bad_request(response)
+        assert "composite" in response.json()["detail"].lower()
 
 
 def test_update_unknown_action_is_404(admin_points_client: TestClient):

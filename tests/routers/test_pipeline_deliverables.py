@@ -96,6 +96,10 @@ def test_only_logistics_fills_in_the_confirmation(pipeline, world):
 
 
 def test_confirming_other_dates_moves_the_request_and_tells_the_department(pipeline, world):
+    req = pipeline.session.get(EventRequests, world["request_id"])
+    assert req is not None
+    req.is_official = 0
+    pipeline.session.flush()
     response = finish_with(
         pipeline, world, start_date="2026-07-22", end_date="2026-07-22", day_modes={"2026-07-22": "online"}
     )
@@ -124,7 +128,7 @@ def test_confirming_other_dates_moves_the_request_and_tells_the_department(pipel
         ],
         "reason": REASON,
     }
-    subjects = [b.params["subject"] for b in pipeline.outbound.to("/blasts")]
+    subjects = [b.subject for b in pipeline.outbound.emails]
     assert any(s.startswith("تغيّرت تواريخ فعاليتكم") for s in subjects)
 
 
@@ -136,6 +140,11 @@ def test_logistics_cannot_move_a_request_onto_a_taken_day(pipeline, world):
     )
     assert taken.status_code == 201
     pipeline.sign_in(world["people"]["logistics"])
+
+    req = pipeline.session.get(EventRequests, world["request_id"])
+    assert req is not None
+    req.is_official = 0
+    pipeline.session.flush()
 
     response = finish_with(
         pipeline, world, start_date="2026-07-23", end_date="2026-07-23", day_modes={"2026-07-23": "online"}
@@ -201,10 +210,8 @@ def test_the_department_hears_what_changed_and_why(pipeline, world):
             PipelineNotifications.request_id == world["request_id"], PipelineNotifications.kind == "dates_changed"
         )
     )
-    blast = next(
-        b for b in pipeline.outbound.to("/blasts") if b.params["subject"].startswith("تأكدت فعاليتكم بتفاصيل مختلفة")
-    )
-    html = blast.text
+    blast = next(b for b in pipeline.outbound.emails if b.subject.startswith("تأكدت فعاليتكم بتفاصيل مختلفة"))
+    html = blast.html
     assert REASON in html
     assert "Start time" in html and "10:00" in html and "11:00" in html
     assert "بيت الثقافة" in html

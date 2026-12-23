@@ -89,21 +89,12 @@ def set_log_adjustment(session: Session, log: Logs, delta: int) -> None:
     session.flush()
 
 
-def create_modification(session: Session, log_id: int, type: Literal["bonus", "discount"], value: int):
-    new_modification = Modifications(log_id=log_id, type=type, value=value)
-    session.add(new_modification)
-    session.flush()
-    return new_modification
-
-
 def get_attendable_logs(session: Session, event_id: int):
-    # Production `actions` primary keys, pasted in, and meaningless in any other
-    # database. Excludes 91 (twitter spaces have no attendance list). 108 is the
-    # tournament participation action: tournaments did not take attendance until
-    # GDG-47, where leaving it out 500'd every check-in for the event. See
-    # docs/HARDCODED_ACTION_IDS.md before touching it.
-    ATTENDABLE_ACTION_IDS = [76, 77, 78, 79, 87, 89, 108]
-    stmt = select(Logs).where(Logs.event_id == event_id, Logs.action_id.in_(ATTENDABLE_ACTION_IDS))
+    stmt = (
+        select(Logs)
+        .join(Actions, Actions.id == Logs.action_id)
+        .where(Logs.event_id == event_id, Actions.is_attendable == 1)
+    )
     log = session.scalar(stmt)
     if not log:
         return None
@@ -221,184 +212,6 @@ def delete_n_department_logs(session: Session, log_id: int, count: int):
     return len(department_logs)
 
 
-def get_custom_department_points_by_event(session: Session, event_id: int):
-    """
-    Retrieve all custom department points for a specific event.
-    Returns logs with event, action, modification (if any), and department details.
-    For predefined actions without modifications, points come from the log's snapshot of the action.
-    """
-    query = (
-        session.query(
-            Logs.id.label("log_id"),
-            Events.id.label("event_id"),
-            Events.name.label("event_name"),
-            Events.start_datetime,
-            Events.end_datetime,
-            Actions.id.label("action_id"),
-            Actions.action_name,
-            Logs.points.label("action_points"),
-            Modifications.type.label("mod_type"),
-            Modifications.value.label("mod_value"),
-            func.JSON_ARRAYAGG(DepartmentsLogs.department_id).label("department_ids"),
-        )
-        .join(Events, Logs.event_id == Events.id)
-        .join(Actions, Logs.action_id == Actions.id)
-        .outerjoin(Modifications, Logs.id == Modifications.log_id)
-        .join(DepartmentsLogs, Logs.id == DepartmentsLogs.log_id)
-        .filter(Events.id == event_id)
-        .group_by(
-            Logs.id,
-            Events.id,
-            Events.name,
-            Events.start_datetime,
-            Events.end_datetime,
-            Actions.id,
-            Actions.action_name,
-            Logs.points,
-            Modifications.type,
-            Modifications.value,
-        )
-    )
-
-    results = query.all()
-    return [
-        {
-            "log_id": row.log_id,
-            "event_id": row.event_id,
-            "event_name": row.event_name,
-            "start_datetime": row.start_datetime,
-            "end_datetime": row.end_datetime,
-            "action_id": row.action_id,
-            "action_name": row.action_name,
-            # If no modification, use action's points; otherwise use modification
-            "mod_type": row.mod_type if row.mod_type else ("bonus" if row.action_points >= 0 else "discount"),
-            "mod_value": row.mod_value if row.mod_value is not None else abs(row.action_points),
-            "department_ids": loads(row.department_ids) if row.department_ids else [],
-        }
-        for row in results
-    ]
-
-
-def get_log_by_id(session: Session, log_id: int):
-    """Get a specific log by its ID."""
-    stmt = select(Logs).where(Logs.id == log_id)
-    log = session.scalar(stmt)
-    return log
-
-
-def get_modification_by_log_id(session: Session, log_id: int):
-    """Get modification for a specific log."""
-    stmt = select(Modifications).where(Modifications.log_id == log_id)
-    modification = session.scalar(stmt)
-    return modification
-
-
-def update_modification(session: Session, modification_id: int, mod_type: Literal["bonus", "discount"], value: int):
-    """Update an existing modification."""
-    stmt = select(Modifications).where(Modifications.id == modification_id)
-    modification = session.scalar(stmt)
-    if not modification:
-        return None
-    modification.type = ModificationsType(mod_type)
-    modification.value = value
-    session.flush()
-    return modification
-
-
-def delete_modification(session: Session, modification_id: int):
-    """Delete a modification by its ID."""
-    stmt = select(Modifications).where(Modifications.id == modification_id)
-    modification = session.scalar(stmt)
-    if not modification:
-        return False
-    session.delete(modification)
-    session.flush()
-    return True
-
-
-def get_custom_member_points_by_event(session: Session, event_id: int):
-    query = (
-        session.query(
-            Logs.id.label("log_id"),
-            Events.id.label("event_id"),
-            Events.name.label("event_name"),
-            Events.start_datetime,
-            Events.end_datetime,
-            Actions.id.label("action_id"),
-            Actions.action_name,
-            Logs.points.label("action_points"),
-            Modifications.type.label("mod_type"),
-            Modifications.value.label("mod_value"),
-            func.JSON_ARRAYAGG(MembersLogs.member_id).label("member_ids"),
-        )
-        .join(Events, Logs.event_id == Events.id)
-        .join(Actions, Logs.action_id == Actions.id)
-        .outerjoin(Modifications, Logs.id == Modifications.log_id)
-        .join(MembersLogs, Logs.id == MembersLogs.log_id)
-        .filter(Events.id == event_id)
-        .group_by(
-            Logs.id,
-            Events.id,
-            Events.name,
-            Events.start_datetime,
-            Events.end_datetime,
-            Actions.id,
-            Actions.action_name,
-            Logs.points,
-            Modifications.type,
-            Modifications.value,
-        )
-    )
-
-    results = query.all()
-    return [
-        {
-            "log_id": row.log_id,
-            "event_id": row.event_id,
-            "event_name": row.event_name,
-            "start_datetime": row.start_datetime,
-            "end_datetime": row.end_datetime,
-            "action_id": row.action_id,
-            "action_name": row.action_name,
-            "mod_type": row.mod_type if row.mod_type else ("bonus" if row.action_points >= 0 else "discount"),
-            "mod_value": row.mod_value if row.mod_value is not None else abs(row.action_points),
-            "member_ids": loads(row.member_ids) if row.member_ids else [],
-        }
-        for row in results
-    ]
-
-
-def set_member_logs(session: Session, log_id: int, member_ids) -> list[int]:
-    """Make ``member_ids`` the members of a custom-points log; returns the ones added.
-
-    Rows of members no longer on it go; a new member gets a row dated now.
-    Members who stay keep their rows, and with them the day the points were
-    given (the app's weekly summary counts points by it).
-    """
-    wanted = list(dict.fromkeys(member_ids))
-    rows = session.scalars(select(MembersLogs).where(MembersLogs.log_id == log_id)).all()
-    kept = set()
-    for row in rows:
-        if row.member_id in wanted:
-            kept.add(row.member_id)
-        else:
-            session.delete(row)
-    session.flush()
-    added = [member_id for member_id in wanted if member_id not in kept]
-    for member_id in added:
-        create_member_log(session, member_id, log_id)
-    return added
-
-
-def delete_member_logs_by_log_id(session: Session, log_id: int):
-    stmt = select(MembersLogs).where(MembersLogs.log_id == log_id)
-    member_logs = session.scalars(stmt).all()
-    for ml in member_logs:
-        session.delete(ml)
-    session.flush()
-    return len(member_logs)
-
-
 def delete_member_log(session: Session, member_id: int, log_id: int, target_date: datetime) -> bool:
     stmt = select(MembersLogs).where(MembersLogs.member_id == member_id, MembersLogs.log_id == log_id)
     member_logs = session.scalars(stmt).all()
@@ -411,13 +224,3 @@ def delete_member_log(session: Session, member_id: int, log_id: int, target_date
             session.flush()
             return True
     return False
-
-
-def delete_log(session: Session, log_id: int):
-    stmt = select(Logs).where(Logs.id == log_id)
-    log = session.scalar(stmt)
-    if not log:
-        return False
-    session.delete(log)
-    session.flush()
-    return True

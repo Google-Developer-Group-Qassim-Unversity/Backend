@@ -31,9 +31,9 @@ def test_submitting_emails_every_member_of_design_and_logistics(pipeline, world)
     request_id = book_complete(pipeline, world["ai"])
     assert submit(pipeline, request_id).status_code == 200
 
-    recipients = sorted(sorted(b.params.get_list("emails")) for b in pipeline.outbound.to("/blasts"))
+    recipients = sorted(sorted(b.recipients) for b in pipeline.outbound.emails)
     assert recipients == sorted([sorted(m.email for m in world["designers"]), [world["logistics_team"][0].email]])
-    assert not any(b.params["subject"].startswith("[") for b in pipeline.outbound.to("/blasts"))
+    assert not any(b.subject.startswith("[") for b in pipeline.outbound.emails)
 
     jobs = pipeline.session.scalars(select(EmailJobs).where(EmailJobs.created_by == world["admin"].id)).all()
     assert sorted(j.total for j in jobs) == [1, 2]
@@ -56,11 +56,11 @@ def test_the_email_job_records_its_outcome(pipeline, world):
     logs = pipeline.session.scalars(select(EmailLogs).where(EmailLogs.job_id == job.id)).all()
     assert len(logs) == 1
     assert logs[0].email_type == EmailLogsEmailType.TEAM_NOTIFICATION
-    assert pipeline.outbound.one("/blasts").params.get_list("emails") == ["a@example.com"]
+    assert pipeline.outbound.one_email().recipients == ["a@example.com"]
 
 
 def test_a_failed_email_does_not_undo_the_submit(pipeline, world):
-    pipeline.outbound.stub("/blasts", status_code=500)
+    pipeline.outbound.fail_emails(RuntimeError("SMTP down"))
     pipeline.sign_in(world["admin"], super_admin=True)
     request_id = book_complete(pipeline, world["ai"])
     with pytest.raises(Exception):

@@ -314,7 +314,7 @@ async def send_blast_job(
         else:
             emails = [r["email"] for r in recipients]
             # SES itself caps recipients per raw message and chunks accordingly (see
-            # send-certificates' SES_MAX_RECIPIENTS_PER_MESSAGE); this call is one logical
+            # app.services.email_delivery.SES_MAX_RECIPIENTS_PER_MESSAGE); this call is one logical
             # blast regardless of how many SES messages it turns into under the hood.
             try:
                 await call_blast_api(

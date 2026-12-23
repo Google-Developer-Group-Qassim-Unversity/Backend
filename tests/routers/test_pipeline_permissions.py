@@ -91,11 +91,12 @@ def test_two_departments_with_the_name_leave_the_team_unset(pipeline, dept):
     ("name", "expected"),
     [
         ("Design", {Perm.PIPELINE_DESIGN}),
-        ("Logistics", {Perm.PIPELINE_LOGISTICS, Perm.PIPELINE_BANS}),
+        ("Logistics", {Perm.PIPELINE_LOGISTICS, Perm.PIPELINE_BANS, Perm.PIPELINE_DELETE_ANY}),
         (
             "Media",
             {
                 Perm.PIPELINE_MEDIA,
+                Perm.EVENTS_MEDIA_UPLOAD,
                 Perm.EMAILS_DIRECT,
                 Perm.EMAILS_BLAST,
                 Perm.EMAILS_LOGS,

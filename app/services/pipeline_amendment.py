@@ -6,7 +6,6 @@ Google Calendar, Design's Notion card, Google Meet, and the teams' tasks stay in
 """
 
 import logging
-from dataclasses import dataclass, field
 from datetime import date
 from typing import Literal
 
@@ -39,6 +38,7 @@ from app.services import (
     pipeline_notifications as notifications,
     pipeline_notion as notion,
 )
+from app.services.event_follow_ups import FollowUps
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.dependencies import Caller
 from app.services.pipeline_notifications import PendingEmail
@@ -276,17 +276,6 @@ def _split_location(location: str | None) -> tuple[str | None, str | None]:
     return parts[0] or None, None
 
 
-@dataclass
-class AmendResult:
-    bumped: list[EventRequests] = field(default_factory=list)
-    emails: list[PendingEmail | None] = field(default_factory=list)
-    push_kicked: bool = False
-    meet_sync: tuple[str, dict, str, str | None] | None = None
-    dropped_meet_event_id: str | None = None
-    cache_reset: bool = False
-    points_cache_refresh: bool = False
-
-
 def _utc_iso(dt) -> str:
     """Serialize naive UTC timestamps with a trailing Z so browsers never parse them as local time."""
     text = dt.isoformat()
@@ -310,7 +299,7 @@ def _stage_after_reopen(stage: EventRequestStage, reopened: set[PipelineTeam]) -
 # --------------------------------------------------------------------------- amend
 
 
-def amend(session: Session, caller: Caller, request: EventRequests, fields: dict) -> AmendResult:
+def amend(session: Session, caller: Caller, request: EventRequests, fields: dict) -> FollowUps:
     """Amend any subset of a submitted or published request's facts in one atomic step.
 
     Call inside ``event_pipeline.booking_lock`` whenever ``start_date`` or
@@ -401,7 +390,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
         if new_start is None or new_end is None:
             raise PipelineConflict("bad_range", "Both start_date and end_date are required", 422)
         if (new_start, new_end) != (request.start_date, request.end_date):
-            bumped = pipeline._check_bookable(session, caller, new_start, new_end, request.id, bumps)
+            bumped = pipeline.check_bookable(session, caller, new_start, new_end, request.id, bumps)
             request.start_date = new_start
             request.end_date = new_end
             request.undated_reason = None
@@ -458,6 +447,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
             setattr(request, key, fields[key])
     if "is_official" in fields and fields["is_official"] is not None:
         request.is_official = int(bool(fields["is_official"]))
+    pipeline.check_official_eligibility(request.is_official, request.location_scope, request.day_modes)
 
     if partners is not None:
         if request.department_id in partners:
@@ -548,7 +538,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
 
     asked_for_action = bool(requested_actions) and any(a != "none" for a in requested_actions.values())
     if not changes and not settings_changes and not asked_for_action:
-        return AmendResult()
+        return FollowUps()
 
     # 9. Smart impact defaults + optional caller overrides
     actor_is_logistics = caller.access.holds(Perm.PIPELINE_LOGISTICS)
@@ -713,19 +703,18 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     notion.mark(session, request, reopened=("design" in reopened_teams))
     pipeline_calendar.mark(session, request)
 
-    # 15. Prepare Google Meet calendar sync if needed
+    # 15. Prepare Google Meet calendar & presenter co-host sync if needed
     meet_sync = None
-    if (
-        logistics is not None
-        and logistics.deliverable
-        and logistics.deliverable.get("meet_event_id")
-        and any(
+    meet_room_sync = None
+    if logistics is not None and logistics.deliverable and logistics.deliverable.get("meet_event_id"):
+        if any(
             c["field"] in {"start_date", "end_date", "daily_start_time", "daily_end_time", "title", "description"}
             for c in changes
-        )
-    ):
-        meet_title, meet_desc = pipeline.meet_title(request, logistics)
-        meet_sync = (request.id, dict(logistics.deliverable), meet_title, meet_desc)
+        ):
+            meet_title, meet_desc = pipeline.meet_title(request, logistics)
+            meet_sync = (request.id, dict(logistics.deliverable), meet_title, meet_desc)
+        if any(c["field"] == "presenter_email" for c in changes) and logistics.deliverable.get("meet_link"):
+            meet_room_sync = (request.id, logistics.deliverable.get("meet_link"), request.presenter_email)
 
     session.flush()
     logger.info(
@@ -740,23 +729,23 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     points_cache_refresh = is_published and any(
         c["field"] in {"points_tier", "start_date", "end_date"} for c in changes
     )
-    return AmendResult(
-        bumped=bumped,
+    return FollowUps(
         emails=emails,
-        push_kicked=push_kicked,
-        meet_sync=meet_sync,
-        dropped_meet_event_id=dropped_meet_event_id,
-        cache_reset=is_published,
-        points_cache_refresh=points_cache_refresh,
+        notion=[*bumped, request],
+        calendar=[*(r.id for r in bumped), request.id],
+        meet_sync=[meet_sync] if meet_sync is not None else [],
+        meet_room_sync=[meet_room_sync] if meet_room_sync is not None else [],
+        drop_meet=[dropped_meet_event_id] if dropped_meet_event_id else [],
+        push=push_kicked,
+        reset_cache=is_published,
+        refresh_points_cache=points_cache_refresh,
     )
 
 
 # --------------------------------------------------------------------------- standalone task reopen
 
 
-def reopen_task(
-    session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, reason: str
-) -> list[PendingEmail | None]:
+def reopen_task(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam, reason: str) -> FollowUps:
     """Reopen a finished team's task directly, keeping its deliverable intact."""
     if not can_reopen_tasks(caller, request):
         raise PermissionDenied(Perm.PIPELINE_REOPEN_TASKS.value)
@@ -805,7 +794,7 @@ def reopen_task(
     pipeline_calendar.mark(session, request)
     session.flush()
     logger.info("Request %s: %s task reopened by member %s", request.id, team.value, caller.member.id)
-    return emails
+    return FollowUps(emails=emails, notion=[request], calendar=[request.id])
 
 
 # --------------------------------------------------------------------------- sync back from /events edits
@@ -897,14 +886,6 @@ def _pull_live_event(session: Session, request: EventRequests) -> str | None:
     return None
 
 
-@dataclass
-class EventSyncBackResult:
-    request: EventRequests
-    emails: list[PendingEmail | None] = field(default_factory=list)
-    meet_sync: tuple[str, dict, str, str | None] | None = None
-    dropped_meet_event_id: str | None = None
-
-
 def sync_from_event_edit(
     session: Session,
     actor: Members,
@@ -912,7 +893,7 @@ def sync_from_event_edit(
     *,
     department_action_id: int | None = None,
     member_action_id: int | None = None,
-) -> EventSyncBackResult | None:
+) -> FollowUps:
     """Mirror a post-publish edit made on ``/events/{id}`` back onto its pipeline request.
 
     Updates ``event_requests`` dates/title/description/day_modes, Logistics'
@@ -922,8 +903,11 @@ def sync_from_event_edit(
     on affected teams, and notifies them when facts changed.
     """
     request = queries.get_request_for_event(session, event.id)
-    if request is None or request.stage != EventRequestStage.PUBLISHED:
-        return None
+    if request is None:
+        return FollowUps()
+    if request.stage != EventRequestStage.PUBLISHED:
+        calendar_id = pipeline_calendar.mark_event(session, event.id)
+        return FollowUps(calendar=[calendar_id] if calendar_id else [])
 
     before = _canonical_snapshot(request)
     if department_action_id is not None:
@@ -936,7 +920,8 @@ def sync_from_event_edit(
     after = _canonical_snapshot(request)
     changes = _diff_snapshots(before, after)
     if not changes and not poster_changed and not dropped_meet_event_id:
-        return None
+        calendar_id = pipeline_calendar.mark_event(session, event.id)
+        return FollowUps(calendar=[calendar_id] if calendar_id else [])
 
     history.record(
         session, PipelineHistoryAction.EVENT_SYNCED_BACK, actor, request, {"event_id": event.id, "changes": changes}
@@ -998,16 +983,20 @@ def sync_from_event_edit(
         request.id,
         [c["field"] for c in changes],
     )
-    return EventSyncBackResult(
-        request=request, emails=emails, meet_sync=meet_sync, dropped_meet_event_id=dropped_meet_event_id
+    return FollowUps(
+        emails=emails,
+        notion=[request],
+        calendar=[request.id],
+        meet_sync=[meet_sync] if meet_sync is not None else [],
+        drop_meet=[dropped_meet_event_id] if dropped_meet_event_id else [],
     )
 
 
-def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -> EventRequests | None:
+def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -> FollowUps:
     """When a published pipeline event is cancelled from /events, cancel its request so the calendar frees its days."""
     request = queries.get_request_for_event(session, event.id)
     if request is None or request.stage != EventRequestStage.PUBLISHED:
-        return None
+        return FollowUps()
     request.stage = EventRequestStage.CANCELLED
     request.cancelled_at = clock.now()
     request.cancelled_by = actor.id
@@ -1028,16 +1017,14 @@ def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -
     notion.mark(session, request)
     pipeline_calendar.mark(session, request)
     session.flush()
-    return request
+    return FollowUps(notion=[request], calendar=[request.id])
 
 
-def sync_from_event_restored(
-    session: Session, actor: Members, event: Events
-) -> tuple[EventRequests, str | None] | None:
+def sync_from_event_restored(session: Session, actor: Members, event: Events) -> FollowUps:
     """When a cancelled pipeline event is un-cancelled on /events, restore its request to published."""
     request = queries.get_request_for_event(session, event.id)
     if request is None or request.stage != EventRequestStage.CANCELLED:
-        return None
+        return FollowUps()
     request.stage = EventRequestStage.PUBLISHED
     request.cancelled_at = None
     request.cancelled_by = None
@@ -1054,4 +1041,21 @@ def sync_from_event_restored(
     pipeline_kpi.sync_if_published(session, request, actor)
     session.flush()
     logger.info("Event %s un-cancelled; pipeline request %s restored to published", event.id, request.id)
-    return request, dropped_meet_event_id
+    return FollowUps(
+        notion=[request], calendar=[request.id], drop_meet=[dropped_meet_event_id] if dropped_meet_event_id else []
+    )
+
+
+def sync_from_event_deleted(session: Session, actor: Members, event: Events) -> FollowUps:
+    """Record deletion on the publishing pipeline request and mark its calendar entry for removal."""
+    calendar_request = pipeline_calendar.mark_event(session, event.id)
+    request = queries.get_request_for_event(session, event.id)
+    if request is not None:
+        history.record(
+            session,
+            PipelineHistoryAction.EVENT_DELETED,
+            actor,
+            request,
+            {"event_id": event.id, "event_name": event.name},
+        )
+    return FollowUps(calendar=[calendar_request] if calendar_request else [])

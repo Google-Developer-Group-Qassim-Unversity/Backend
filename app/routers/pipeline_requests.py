@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 import uuid
 
 from sqlalchemy.orm import object_session
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile, status
 
 from app.DB import event_pipeline as queries
 from app.DB.schema import (
@@ -22,12 +22,6 @@ from app.config import config
 from app.dependencies import DB
 from app.exceptions import PipelineConflict
 from app.routers.upload import get_extension
-
-from app.leaderboard_cache import (
-    refresh_attendance_points_cache,
-    reset_leaderboard_cache,
-    reset_leaderboard_cache_best_effort,
-)
 from app.routers.pipeline_models import (
     AmendRequest,
     EventSettingsRequest,
@@ -62,19 +56,15 @@ from app.services import event_briefs
 from app.services import event_deliverables
 from app.services import event_pipeline as service
 from app.services import event_pipeline_clock as clock
-from app.services import google_meet
+from app.services import event_qr
 from app.services import pipeline_amendment
-from app.services import pipeline_calendar
 from app.services import pipeline_event
 from app.services import pipeline_history
 from app.services import pipeline_kpi
-from app.services import pipeline_notifications as notifications
-from app.services import pipeline_notion as notion
-from app.services.pipeline_notifications import PendingEmail
+from app.services.event_follow_ups import finish
 from app.services.permissions.dependencies import Caller, CurrentCaller
 from app.services.permissions.catalogue import Perm
 from app.services.permissions.guards import Require, Staff
-from app.services.push import delivery as push_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +194,7 @@ def request_event(session, request: EventRequests) -> RequestEvent | None:
         image_url=event.image_url,
         meeting_url=event.meeting_url,
         is_official=bool(event.is_official),
+        public_url=event_qr.event_public_url(event.id),
         **pipeline_event.settings(session, event),
     )
 
@@ -273,6 +264,7 @@ def detail(session, caller: Caller, request: EventRequests) -> EventRequestDetai
         submitted_at=request.submitted_at,
         updated_at=request.updated_at,
         event_id=request.event_id,
+        event_url=event_qr.event_public_url(request.event_id) if request.event_id is not None else None,
         event=request_event(session, request),
         can_edit=service.can_edit(caller, request),
         tasks=[task_response(request, task, caller) for task in request.tasks],
@@ -302,22 +294,12 @@ def book_event_request(body: BookRequest, session: DB, caller: CurrentCaller, ba
     A super admin may book over other requests, saying in ``bumps`` what happens to each.
     """
     with service.booking_lock(session):
-        request, bumped, emails = service.book(
+        request, follow_ups = service.book(
             session, caller, body.department_id, body.start_date, body.end_date, body.bumps
         )
         session.commit()
-    _after_bumps(session, background_tasks, bumped, emails)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    finish(session, background_tasks, follow_ups, commit=False)
     return detail(session, caller, request)
-
-
-def _after_bumps(
-    session, background_tasks: BackgroundTasks, bumped: list[EventRequests], emails: list[PendingEmail | None]
-) -> None:
-    notifications.send_after_commit(session, background_tasks, emails)
-    for request in bumped:
-        notion.sync_after_commit(background_tasks, request)
-        pipeline_calendar.sync_after_commit(background_tasks, request.id)
 
 
 @router.get("", status_code=status.HTTP_200_OK, response_model=PaginatedEventRequests)
@@ -383,17 +365,9 @@ def redate_event_request(
     """New dates for a request; a draft gets a fresh 24-hour hold."""
     with service.booking_lock(session):
         request = service.get_request_for(session, caller, request_id, lock=True)
-        old_dates = (request.start_date, request.end_date)
-        bumped, emails = service.redate(session, caller, request, body.start_date, body.end_date, body.bumps)
+        follow_ups = service.redate(session, caller, request, body.start_date, body.end_date, body.bumps)
         session.commit()
-    _after_bumps(session, background_tasks, bumped, emails)
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
-    if old_dates != (request.start_date, request.end_date):
-        logistics = service.get_task(request, PipelineTeam.LOGISTICS)
-        if logistics is not None and logistics.deliverable and logistics.deliverable.get("meet_event_id"):
-            title, description = service.meet_title(request, logistics)
-            background_tasks.add_task(service.sync_meeting, request.id, dict(logistics.deliverable), title, description)
+    finish(session, background_tasks, follow_ups, commit=False)
     return detail(session, caller, request)
 
 
@@ -412,29 +386,13 @@ def amend_event_request(
     if needs_lock:
         with service.booking_lock(session):
             request = service.get_request_for(session, caller, request_id, lock=True)
-            result = pipeline_amendment.amend(session, caller, request, payload)
+            follow_ups = pipeline_amendment.amend(session, caller, request, payload)
             session.commit()
+        finish(session, background_tasks, follow_ups, commit=False)
     else:
         request = service.get_request_for(session, caller, request_id, lock=True)
-        result = pipeline_amendment.amend(session, caller, request, payload)
-        session.commit()
-
-    notifications.send_after_commit(session, background_tasks, result.emails)
-    for other in result.bumped:
-        notion.sync_after_commit(background_tasks, other)
-        pipeline_calendar.sync_after_commit(background_tasks, other.id)
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
-    if result.meet_sync is not None:
-        background_tasks.add_task(service.sync_meeting, *result.meet_sync)
-    if result.dropped_meet_event_id:
-        background_tasks.add_task(service.drop_meeting, result.dropped_meet_event_id)
-    if result.push_kicked:
-        background_tasks.add_task(push_delivery.kick)
-    if result.cache_reset:
-        reset_leaderboard_cache_best_effort()
-    if result.points_cache_refresh:
-        refresh_attendance_points_cache()
+        follow_ups = pipeline_amendment.amend(session, caller, request, payload)
+        finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -449,11 +407,8 @@ def reopen_event_request_task(
 ):
     """Reopen a finished team's task without wiping its deliverable."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    emails = pipeline_amendment.reopen_task(session, caller, request, team, body.reason)
-    session.commit()
-    notifications.send_after_commit(session, background_tasks, emails)
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    follow_ups = pipeline_amendment.reopen_task(session, caller, request, team, body.reason)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -463,22 +418,22 @@ def update_event_request_details(
 ):
     """Save any of the event details; only the fields sent change."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.update_details(session, caller, request, body.model_dump(exclude_unset=True))
-    session.commit()
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    follow_ups = service.update_details(session, caller, request, body.model_dump(exclude_unset=True))
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
 @router.put("/{request_id}/event", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
-def update_event_request_event(request_id: str, body: EventSettingsRequest, session: DB, caller: CurrentCaller):
+def update_event_request_event(
+    request_id: str, body: EventSettingsRequest, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks
+):
     """Set the draft event's own settings: its level and who sees the meeting link.
 
     Everything else on the event comes from the request and the teams. Only the fields sent change.
     """
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.save_event_settings(session, caller, request, body.model_dump(exclude_unset=True))
-    session.commit()
+    follow_ups = service.save_event_settings(session, caller, request, body.model_dump(exclude_unset=True))
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -486,11 +441,8 @@ def update_event_request_event(request_id: str, body: EventSettingsRequest, sess
 def cancel_event_request(request_id: str, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks):
     """Drop a request at any stage before publish. Its dates are free again and every team it reached is told."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    emails = service.cancel(session, caller, request)
-    session.commit()
-    notifications.send_after_commit(session, background_tasks, emails)
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    follow_ups = service.cancel(session, caller, request)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -498,11 +450,8 @@ def cancel_event_request(request_id: str, session: DB, caller: CurrentCaller, ba
 def delete_event_request(request_id: str, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks):
     """Delete a cancelled request for good. Its history stays; Design's Notion card goes to the trash."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    page_id = service.delete(session, caller, request)
-    session.commit()
-    if page_id:
-        background_tasks.add_task(notion.trash_card, page_id)
-    pipeline_calendar.sync_after_commit(background_tasks, request_id)
+    follow_ups = service.delete(session, caller, request)
+    finish(session, background_tasks, follow_ups)
     return DetailResponse(detail="Request deleted")
 
 
@@ -517,21 +466,24 @@ def save_event_request_brief(
 ):
     """Save the Design or Logistics brief as a draft; submit checks it."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.save_brief(session, caller, request, team, body.brief)
-    session.commit()
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    follow_ups = service.save_brief(session, caller, request, team, body.brief)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
 @router.put("/{request_id}/deliverables/{team}", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
 def save_event_request_deliverable(
-    request_id: str, team: PipelineTeam, body: SaveDeliverableRequest, session: DB, caller: CurrentCaller
+    request_id: str,
+    team: PipelineTeam,
+    body: SaveDeliverableRequest,
+    session: DB,
+    caller: CurrentCaller,
+    background_tasks: BackgroundTasks,
 ):
     """Save Logistics' confirmation or Media's shares as a draft while the part is open; finishing checks it."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.save_deliverable(session, caller, request, team, body.deliverable)
-    session.commit()
+    follow_ups = service.save_deliverable(session, caller, request, team, body.deliverable)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -544,30 +496,8 @@ def generate_event_request_meet(request_id: str, session: DB, caller: CurrentCal
     The calendar call happens before the row is locked, so nothing waits on
     Google; generating again replaces the earlier link and drops its calendar event.
     """
-    request = service.get_request_for(session, caller, request_id)
-    schedule = service.check_meet_generation(session, caller, request)
-    title, description = service.meet_title(request, service.get_task(request, PipelineTeam.LOGISTICS))
-    try:
-        meeting = google_meet.create_meeting(title, description, schedule)
-    except google_meet.MeetError as error:
-        logger.error("Request %s: Google refused the Meet link (%s)", request_id, error)
-        raise PipelineConflict("meet_failed", f"Google could not create the link: {error}", 502) from error
-    try:
-        request = service.get_request_for(session, caller, request_id, lock=True)
-        replaced, push_kicked = service.set_meet_link(session, caller, request, meeting)
-        is_published = request.stage == EventRequestStage.PUBLISHED
-        session.commit()
-    except Exception:
-        session.rollback()
-        # Nothing refers to the event any more; a stray one on the calendar would only confuse.
-        service.drop_meeting(meeting.event_id)
-        raise
-    service.drop_meeting(replaced)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
-    if push_kicked:
-        background_tasks.add_task(push_delivery.kick)
-    if is_published:
-        reset_leaderboard_cache_best_effort()
+    request, follow_ups = service.generate_meet_link(session, caller, request_id)
+    finish(session, background_tasks, follow_ups, commit=False)
     return detail(session, caller, request)
 
 
@@ -594,14 +524,8 @@ def upload_event_request_poster(
         raise PipelineConflict("too_large", "The poster must be 10 MB or smaller", 422)
     key = f"event-images/{uuid.uuid4()}{get_extension(file.filename, file.content_type)}"
     client.put_object(Bucket=config.R2_BUCKET_NAME, Key=key, Body=content, ContentType=file.content_type)
-    poster_emails = service.set_poster(session, caller, request, f"{config.R2_PUBLIC_URL.rstrip('/')}/{key}")
-    is_published = request.stage == EventRequestStage.PUBLISHED
-    session.commit()
-    notifications.send_after_commit(session, background_tasks, poster_emails)
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
-    if is_published:
-        reset_leaderboard_cache_best_effort()
+    follow_ups = service.set_poster(session, caller, request, f"{config.R2_PUBLIC_URL.rstrip('/')}/{key}")
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -620,6 +544,7 @@ def upload_event_request_template(
     session: DB,
     caller: CurrentCaller,
     client: R2Client,
+    background_tasks: BackgroundTasks,
     file: Annotated[UploadFile | None, File()] = None,
     url: Annotated[str | None, Form()] = None,
 ):
@@ -636,27 +561,23 @@ def upload_event_request_template(
         key = f"event-templates/{uuid.uuid4()}{extension}"
         client.put_object(Bucket=config.R2_BUCKET_NAME, Key=key, Body=content, ContentType=file.content_type)
         name = (file.filename or f"template{extension}")[:200]
-        service.set_template(session, caller, request, f"{config.R2_PUBLIC_URL.rstrip('/')}/{key}", name)
+        follow_ups = service.set_template(session, caller, request, f"{config.R2_PUBLIC_URL.rstrip('/')}/{key}", name)
     elif url and event_deliverables.is_web_link(url):
-        service.set_template(session, caller, request, url.strip()[:500], None)
+        follow_ups = service.set_template(session, caller, request, url.strip()[:500], None)
     else:
         raise PipelineConflict("no_template", "Send a file or a web link", 422)
-    is_published = request.stage == EventRequestStage.PUBLISHED
-    session.commit()
-    if is_published:
-        refresh_attendance_points_cache()
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
 @router.delete("/{request_id}/template", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
-def remove_event_request_template(request_id: str, session: DB, caller: CurrentCaller):
+def remove_event_request_template(
+    request_id: str, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks
+):
     """Design takes the template back. The stored file stays in R2, like a replaced poster."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.set_template(session, caller, request, None, None)
-    is_published = request.stage == EventRequestStage.PUBLISHED
-    session.commit()
-    if is_published:
-        refresh_attendance_points_cache()
+    follow_ups = service.set_template(session, caller, request, None, None)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -664,15 +585,18 @@ def remove_event_request_template(request_id: str, session: DB, caller: CurrentC
     "/{request_id}/tasks/{team}/extras/{item}", status_code=status.HTTP_200_OK, response_model=EventRequestDetail
 )
 def tick_event_request_extra(
-    request_id: str, team: PipelineTeam, item: str, body: TickRequest, session: DB, caller: CurrentCaller
+    request_id: str,
+    team: PipelineTeam,
+    item: str,
+    body: TickRequest,
+    session: DB,
+    caller: CurrentCaller,
+    background_tasks: BackgroundTasks,
 ):
     """The team ticks or unticks one of its extras: hospitality, bus, organised, campaign, coverage."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.tick(session, caller, request, team, item, body.done)
-    is_published = request.stage == EventRequestStage.PUBLISHED
-    session.commit()
-    if is_published:
-        refresh_attendance_points_cache()
+    follow_ups = service.tick(session, caller, request, team, item, body.done)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -680,11 +604,8 @@ def tick_event_request_extra(
 def submit_event_request(request_id: str, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks):
     """Send a complete request to Design and Logistics. A 422 lists every missing field."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    emails = service.submit(session, caller, request)
-    session.commit()
-    notifications.send_after_commit(session, background_tasks, emails)
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    follow_ups = service.submit(session, caller, request)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -699,11 +620,8 @@ def return_event_request(
 ):
     """Design sends the request back with notes: once, within two days. The team has 12 hours."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    email = service.return_request(session, caller, request, body.notes)
-    session.commit()
-    notifications.send_after_commit(session, background_tasks, [email])
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    follow_ups = service.return_request(session, caller, request, body.notes)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -711,11 +629,8 @@ def return_event_request(
 def resubmit_event_request(request_id: str, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks):
     """The team sends its fixed request back to Design. Late costs points, applied at publish."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    email = service.resubmit(session, caller, request)
-    session.commit()
-    notifications.send_after_commit(session, background_tasks, [email])
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+    follow_ups = service.resubmit(session, caller, request)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -727,31 +642,13 @@ def complete_event_request_task(
     if team == PipelineTeam.LOGISTICS:
         with service.booking_lock(session):
             request = service.get_request_for(session, caller, request_id, lock=True)
-            logistics_before = service.get_task(request, team)
-            old_meet_event_id = (
-                (logistics_before.deliverable or {}).get("meet_event_id") if logistics_before is not None else None
-            )
-            emails = service.complete(session, caller, request, team)
-            is_published = request.stage == EventRequestStage.PUBLISHED
+            follow_ups = service.complete(session, caller, request, team)
             session.commit()
-        # A generated Meet link's calendar event follows the confirmed times (or is dropped if switched on-site).
-        task = service.get_task(request, team)
-        new_meet_event_id = (task.deliverable or {}).get("meet_event_id") if task is not None else None
-        if old_meet_event_id and old_meet_event_id != new_meet_event_id:
-            background_tasks.add_task(service.drop_meeting, old_meet_event_id)
-        if task is not None and task.deliverable and new_meet_event_id:
-            title, description = service.meet_title(request, task)
-            background_tasks.add_task(service.sync_meeting, request.id, dict(task.deliverable), title, description)
-        if is_published:
-            background_tasks.add_task(push_delivery.kick)
-            reset_leaderboard_cache_best_effort()
+        finish(session, background_tasks, follow_ups, commit=False)
     else:
         request = service.get_request_for(session, caller, request_id, lock=True)
-        emails = service.complete(session, caller, request, team)
-        session.commit()
-    notifications.send_after_commit(session, background_tasks, emails)
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
+        follow_ups = service.complete(session, caller, request, team)
+        finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 
 
@@ -765,13 +662,28 @@ def publish_event_request(
 ):
     """Publish a ready request's draft event in /events, opening registration with it unless told not to."""
     request = service.get_request_for(session, caller, request_id, lock=True)
-    service.publish(session, caller, request, body.open_registration if body else True)
-    session.commit()
-    notion.sync_after_commit(background_tasks, request)
-    pipeline_calendar.sync_after_commit(background_tasks, request.id)
-    # Best-effort, as after POST /events/: the leaderboard app caches events.
-    try:
-        reset_leaderboard_cache()
-    except Exception as cache_error:
-        logger.error(cache_error)
+    _, follow_ups = service.publish(session, caller, request, body.open_registration if body else True)
+    finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
+
+
+@router.get("/{request_id}/qr", status_code=status.HTTP_200_OK, response_class=Response)
+def get_event_request_qr(
+    request_id: str, session: DB, caller: CurrentCaller, format: Annotated[Literal["png", "svg"], Query()] = "png"
+):
+    """Download a scannable QR code pointing to the request's public event page."""
+    request = service.get_request_for(session, caller, request_id)
+    if request.event_id is None:
+        raise PipelineConflict(
+            "no_event", "Submit the request first to generate an event link and QR code", status.HTTP_409_CONFLICT
+        )
+    if not event_qr.event_public_url(request.event_id):
+        raise PipelineConflict(
+            "member_app_url_not_set", "Public website URL is not configured", status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+    payload, media_type = event_qr.render_event_qr(request.event_id, fmt=format)
+    return Response(
+        content=payload,
+        media_type=media_type,
+        headers={"Content-Disposition": f'inline; filename="event-{request.event_id}-qr.{format}"'},
+    )

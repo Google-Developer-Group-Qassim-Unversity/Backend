@@ -57,6 +57,7 @@ from app.DB.schema import (
 )
 from app.semesters import CLUB_TIMEZONE
 from app.services import event_pipeline_clock as clock
+from app.services import event_qr
 from app.services import notion_client as notion
 from app.services import pipeline_history as history
 from app.services.notion_client import rich, text
@@ -168,6 +169,7 @@ PROPERTIES: dict[str, dict] = {
     "Phone": {"phone_number": {}},
     "Designer": {"people": {}},
     "Poster": {"files": {}},
+    "Event link": {"url": {}},
     "Request": {"url": {}},
     "Submitted": {"date": {}},
 }
@@ -263,7 +265,8 @@ def _push(session: Session, request: EventRequests, task: EventRequestTasks) -> 
     reset_status = task.notion_page_id is None or task.notion_sync_pending == PENDING_REOPENED
     properties = card_properties(request, task, reset_status=reset_status)
     rows = history.for_request(session, request.id)
-    children = [synced(chunk) for chunk in _chunks(card_body(request, task, rows), 90)]
+    qr_url = event_qr.ensure_event_qr_url(request.event_id) if request.event_id is not None else None
+    children = [synced(chunk) for chunk in _chunks(card_body(request, task, rows, qr_url=qr_url), 90)]
     icon = card_icon(task)
 
     if task.notion_page_id is None:
@@ -362,6 +365,7 @@ def card_properties(request: EventRequests, task: EventRequestTasks, *, reset_st
         "Email": {"email": requester.email or None},
         "Phone": {"phone_number": requester.phone_number or None},
         "Poster": {"files": [{"name": "poster", "type": "external", "external": {"url": poster}}] if poster else []},
+        "Event link": {"url": event_link(request)},
         "Request": {"url": request_link(request)},
         "Submitted": _datetime(request.submitted_at),
     }
@@ -373,6 +377,12 @@ def card_properties(request: EventRequests, task: EventRequestTasks, *, reset_st
 
 def request_link(request: EventRequests) -> str:
     return f"{config.ADMIN_APP_URL}/pipeline/requests/{request.id}"
+
+
+def event_link(request: EventRequests) -> str | None:
+    if request.event_id is None:
+        return None
+    return event_qr.event_public_url(request.event_id)
 
 
 def _value(enum_or_none) -> str | None:
@@ -417,7 +427,9 @@ def _datetime(value: datetime | None) -> dict:
 # --------------------------------------------------------------------------- the card's body
 
 
-def card_body(request: EventRequests, task: EventRequestTasks, rows: list[PipelineHistory]) -> list[dict]:
+def card_body(
+    request: EventRequests, task: EventRequestTasks, rows: list[PipelineHistory], *, qr_url: str | None = None
+) -> list[dict]:
     brief = task.brief or {}
     blocks: list[dict] = []
 
@@ -503,6 +515,12 @@ def card_body(request: EventRequests, task: EventRequestTasks, rows: list[Pipeli
     blocks.append(
         fact("صيغة الملف · File type", _other(FILE_TYPES, brief.get("file_type"), brief.get("file_type_other")))
     )
+
+    if (ev_url := event_link(request)) is not None:
+        blocks.append(heading("🔗 رابط الفعالية ورمز QR · Event link & QR"))
+        blocks.append(paragraph(rich(text(ev_url, bold=True, link=ev_url))))
+        if qr_url:
+            blocks.append(image(qr_url))
 
     blocks.append(heading("💡 الفكرة · The idea"))
     blocks.extend(paragraphs(brief.get("idea")))
@@ -717,6 +735,10 @@ def links(values: list | None) -> list[dict]:
 
 def callout(emoji: str, body: str, color: str) -> dict:
     return _block("callout", {"icon": {"type": "emoji", "emoji": emoji}, "rich_text": text(body), "color": color})
+
+
+def image(url: str) -> dict:
+    return _block("image", {"type": "external", "external": {"url": url}})
 
 
 def synced(children: list[dict]) -> dict:

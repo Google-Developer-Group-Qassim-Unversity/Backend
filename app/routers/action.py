@@ -31,12 +31,12 @@ def get_categorized_actions(session: DB):
 
     categorized_action = {"composite_actions": [], "department_actions": [], "member_actions": [], "custom_actions": []}
 
-    # 1. Add composite actions: the points tiers, hardcoded production ids (see
-    # COMPOSITE_ACTION_IDS and docs/HARDCODED_ACTION_IDS.md).
-    categorized_action["composite_actions"] = actions_queries.get_composite_pairs(session)
+    # 1. Add composite actions: the points tiers stored in composite_actions.
+    composite_pairs = actions_queries.get_composite_pairs(session)
+    categorized_action["composite_actions"] = composite_pairs
 
     # 2. filter out department and member actions used in composites
-    paired = {action_id for pair in actions_queries.COMPOSITE_ACTION_IDS for action_id in pair}
+    paired = {action.id for pair in composite_pairs for action in pair}
     actions = [action for action in actions if action.id not in paired]
 
     # 3. add department and member actions
@@ -68,6 +68,7 @@ def get_all_actions(session: DB):
             usage_count=usage_counts.get(action.id, 0),
             order=action.order,
             is_hidden=bool(action.is_hidden),
+            is_attendable=bool(action.is_attendable),
         )
         for action in actions
     ]
@@ -81,7 +82,11 @@ def get_all_actions(session: DB):
 )
 def create_action(payload: CreateAction_model, session: DB):
     new_action = actions_queries.create_action(
-        session, name=payload.action_name, points=payload.points, type=payload.action_type
+        session,
+        name=payload.action_name,
+        points=payload.points,
+        type=payload.action_type,
+        is_attendable=payload.is_attendable,
     )
     new_action.ar_action_name = payload.ar_action_name
     session.commit()
@@ -104,6 +109,7 @@ def update_action(action_id: int, payload: UpdateAction_model, session: DB):
         action_type=payload.action_type,
         ar_action_name=payload.ar_action_name,
         is_hidden=payload.is_hidden,
+        is_attendable=payload.is_attendable,
     )
     if not updated_action:
         raise HTTPException(status_code=404, detail="Action not found")
@@ -134,6 +140,9 @@ def delete_action(action_id: int, session: DB, replacement_id: Annotated[Optiona
     action = actions_queries.get_action_by_id(session, action_id)
     if not action:
         raise HTTPException(status_code=404, detail="Action not found")
+
+    if actions_queries.is_action_in_composite_pair(session, action_id):
+        raise HTTPException(status_code=400, detail="Cannot delete an action that is part of a composite pair")
 
     usage_count = actions_queries.get_action_usage_count(session, action_id)
 

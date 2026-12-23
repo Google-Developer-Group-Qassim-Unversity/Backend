@@ -20,6 +20,7 @@ from app.services import pipeline_sweep, wallet_push
 from app.services.push import apns, redact as push_redact
 from app.routers import (
     attendance,
+    attendance_feedback,
     emails,
     upload,
     members,
@@ -32,6 +33,7 @@ from app.routers import (
     submissions,
     submissions_manual,
     points,
+    point_requests,
     semesters,
     health,
     cache,
@@ -43,6 +45,8 @@ from app.routers import (
     pipeline_requests,
     kpi,
     notifications,
+    magazines,
+    recommendations,
     soob_draw,
 )
 
@@ -125,8 +129,10 @@ app.include_router(health.router)
 app.include_router(members.router)
 app.include_router(events.router)
 app.include_router(points.router)
+app.include_router(point_requests.router)
 app.include_router(semesters.router)
 app.include_router(attendance.router)
+app.include_router(attendance_feedback.router)
 app.include_router(emails.router)
 app.include_router(departments.router)
 app.include_router(action.router)
@@ -145,4 +151,6 @@ app.include_router(pipeline.router)
 app.include_router(pipeline_requests.router)
 app.include_router(kpi.router)
 app.include_router(notifications.router)
+app.include_router(magazines.router)
+app.include_router(recommendations.router)
 app.include_router(soob_draw.router)

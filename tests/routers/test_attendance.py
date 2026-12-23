@@ -1,10 +1,5 @@
 """
 Tests for attendance endpoints.
-
-NOTE: This module patches get_attendable_logs because the production code
-hardcodes action IDs [76, 77, 78, 79, 87, 89, 108] instead of making them configurable.
-This monkey-patching is a temporary workaround - the production code should be
-refactored to use configurable action IDs (e.g., from config or database).
 """
 
 import json
@@ -17,34 +12,22 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.DB.schema import Events, MembersLogs, Members, MembersGender, Logs, Submissions
+from app.DB.schema import (
+    Events,
+    MembersLogs,
+    Members,
+    MembersGender,
+    Logs,
+    Modifications,
+    ModificationsType,
+    Submissions,
+)
 from app.DB import logs as log_queries
 from app.helpers import get_effective_date
 from tests.factories import make_create_event_payload
 from tests.utils import assert_2xx, assert_forbidden, assert_not_found, assert_bad_request
 
 JWT_SECRET = "test_jwt_secret_for_testing_only"
-
-_original_get_attendable_logs = log_queries.get_attendable_logs
-
-
-def _patched_get_attendable_logs(session, event_id):
-    from app.DB.schema import Actions, ActionsActionType
-
-    member_action_id = session.scalar(select(Actions.id).where(Actions.action_type == ActionsActionType.MEMBER))
-    stmt = select(Logs).where(Logs.event_id == event_id, Logs.action_id == member_action_id)
-    result = session.scalar(stmt)
-    if result:
-        return result
-    stmt = select(Logs).where(Logs.event_id == event_id)
-    return session.scalar(stmt)
-
-
-@pytest.fixture(scope="module", autouse=True)
-def patch_get_attendable_logs():
-    log_queries.get_attendable_logs = _patched_get_attendable_logs
-    yield
-    log_queries.get_attendable_logs = _original_get_attendable_logs
 
 
 def make_attendance_token(event_id: int, secret: str = JWT_SECRET, expires_in_hours: int = 1, **extra_claims) -> str:
@@ -129,7 +112,7 @@ def test_edit_attendance_points_is_absolute_and_event_scoped(admin_client, db_se
     from app.DB.schema import Modifications
 
     refresh = Mock()
-    monkeypatch.setattr("app.routers.events.refresh_attendance_points_cache", refresh)
+    monkeypatch.setattr("app.leaderboard_cache.refresh_attendance_points_cache", refresh)
     event_id = create_attendance_ready_event(admin_client)
     other_id = create_attendance_ready_event(admin_client, name="Other event")
     log = log_queries.get_attendable_logs(db_session, event_id)
@@ -139,8 +122,8 @@ def test_edit_attendance_points_is_absolute_and_event_scoped(admin_client, db_se
     log_queries.create_member_log(db_session, seed_refs.ahmed.id, log.id)
     log_queries.create_member_log(db_session, seed_refs.ahmed.id, other_log.id)
     # Existing adjustments are replaced by the chosen total, not stacked.
-    log_queries.create_modification(db_session, log.id, "bonus", 7)
-    log_queries.create_modification(db_session, log.id, "discount", 2)
+    db_session.add(Modifications(log_id=log.id, type=ModificationsType.BONUS, value=7))
+    db_session.add(Modifications(log_id=log.id, type=ModificationsType.DISCOUNT, value=2))
     db_session.flush()
     details = admin_client.get(f"/events/{event_id}/details").json()
     assert details["attendance_points"] == base + 5
@@ -172,7 +155,7 @@ def test_edit_attendance_points_is_absolute_and_event_scoped(admin_client, db_se
 def test_edit_attendance_points_back_to_base_removes_adjustment(admin_client, db_session, seed_refs, monkeypatch):
     from app.DB.schema import Modifications
 
-    monkeypatch.setattr("app.routers.events.refresh_attendance_points_cache", lambda: None)
+    monkeypatch.setattr("app.leaderboard_cache.refresh_attendance_points_cache", lambda: None)
     event_id = create_attendance_ready_event(admin_client)
     details = admin_client.get(f"/events/{event_id}/details").json()
     payload = {"event": details["event"], "actions": details["actions"], "attendance_points": 25}
@@ -446,27 +429,38 @@ def test_backfill_event_not_found(admin_client: TestClient):
 # === attendable actions ===
 
 
-def test_tournament_participation_is_attendable(admin_client: TestClient, db_session: Session):
-    """GDG-47: an event built on the tournament pair (105, 108) 500'd on every
-    attendance route. Runs the real lookup, not the module's patched one."""
+def test_attendable_action_lookup_uses_is_attendable_flag(admin_client: TestClient, db_session: Session):
+    """GDG-47: attendability comes from actions.is_attendable, regardless of action_type or id."""
     from app.DB.schema import Actions, ActionsActionType
 
-    db_session.add(
-        Actions(
-            id=108,
-            action_name="tournament participation",
-            points=5,
-            action_type=ActionsActionType.BONUS,
-            ar_action_name="مشاركة في بطولة",
-        )
+    attendable_bonus = Actions(
+        action_name="tournament participation",
+        points=5,
+        action_type=ActionsActionType.BONUS,
+        ar_action_name="مشاركة في بطولة",
+        is_attendable=1,
     )
-    event_id = create_attendance_ready_event(admin_client, form_type="none")
-    db_session.add(Logs(event_id=event_id, action_id=108, points=5))
-    db_session.commit()
+    non_attendable_member = Actions(
+        action_name="attend a twitter space",
+        points=0,
+        action_type=ActionsActionType.COMPOSITE,
+        ar_action_name="حضور مساحة تويتر",
+        is_attendable=0,
+    )
+    db_session.add_all([attendable_bonus, non_attendable_member])
+    db_session.flush()
 
-    log = _original_get_attendable_logs(db_session, event_id)
+    event_id = create_attendance_ready_event(admin_client, form_type="none")
+    db_session.query(Logs).filter(Logs.event_id == event_id).delete()
+    db_session.add(Logs(event_id=event_id, action_id=non_attendable_member.id, points=0))
+    db_session.commit()
+    assert log_queries.get_attendable_logs(db_session, event_id) is None
+
+    db_session.add(Logs(event_id=event_id, action_id=attendable_bonus.id, points=5))
+    db_session.commit()
+    log = log_queries.get_attendable_logs(db_session, event_id)
     assert log is not None
-    assert log.action_id == 108
+    assert log.action_id == attendable_bonus.id
 
 
 # === mark_attendance tests ===
@@ -765,8 +759,8 @@ def test_a_check_in_counts_the_logs_bonus_and_discount(
     create_test_member(db_session)
     log_id = get_member_log_id(db_session, event_id, seed_refs.member_action.id)
     assert log_id is not None
-    log_queries.create_modification(db_session, log_id, "bonus", 3)
-    log_queries.create_modification(db_session, log_id, "discount", 1)
+    db_session.add(Modifications(log_id=log_id, type=ModificationsType.BONUS, value=3))
+    db_session.add(Modifications(log_id=log_id, type=ModificationsType.DISCOUNT, value=1))
     db_session.commit()
 
     response = clerk_client.post(f"/attendance/{event_id}?token={make_attendance_token(event_id)}")

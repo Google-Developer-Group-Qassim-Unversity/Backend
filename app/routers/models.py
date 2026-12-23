@@ -543,6 +543,21 @@ class MemberStats_model(BaseClassModel):
     female: int
 
 
+class ApplicantDepartment_model(BaseClassModel):
+    department_id: int
+    department_name: str
+    ar_department_name: str
+    roles: list[str] = []
+
+
+class SubmissionRecommendation_model(BaseClassModel):
+    id: str
+    recommended_by_id: int
+    recommended_by_name: str
+    note: str | None = None
+    created_at: datetime
+
+
 class Get_Submission_model(BaseClassModel):
     member: Member_model
     submission_id: int
@@ -555,6 +570,9 @@ class Get_Submission_model(BaseClassModel):
     event_id: int
     form_id: int
     google_form_id: str | None = None
+    is_admin: bool = False
+    admin_departments: list[ApplicantDepartment_model] = []
+    recommendations: list[SubmissionRecommendation_model] = []
 
 
 class Create_Google_Submission_model(BaseClassModel):
@@ -593,6 +611,7 @@ class Action_model(BaseClassModel):
     points: int
     order: int = 0
     is_hidden: bool = False
+    is_attendable: bool = False
 
 
 class ActionWithUsage_model(BaseClassModel):
@@ -604,6 +623,7 @@ class ActionWithUsage_model(BaseClassModel):
     usage_count: int = 0
     order: int = 0
     is_hidden: bool = False
+    is_attendable: bool = False
 
 
 class CreateAction_model(BaseClassModel):
@@ -611,6 +631,7 @@ class CreateAction_model(BaseClassModel):
     ar_action_name: str
     action_type: Literal["composite", "department", "member", "bonus"]
     points: int
+    is_attendable: bool = False
 
 
 class UpdateAction_model(BaseClassModel):
@@ -619,6 +640,7 @@ class UpdateAction_model(BaseClassModel):
     action_type: Literal["composite", "department", "member", "bonus"] | None = None
     points: int | None = None
     is_hidden: bool | None = None
+    is_attendable: bool | None = None
 
 
 class ReorderActions_model(BaseClassModel):
