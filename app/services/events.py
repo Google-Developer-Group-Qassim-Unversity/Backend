@@ -145,12 +145,13 @@ def update_full_event(
             detail="Official events must be on-site at the university (off-campus events cannot be marked official)",
         )
     is_linked_published = linked_request is not None and linked_request.stage == EventRequestStage.PUBLISHED
-    current = events_queries.get_event_by_id(session, event_id)
-    days = (
-        _sent_days(event_data.days)
-        if event_data.days is not None
-        else event_days.planned(current, event_data.event.start_datetime, event_data.event.end_datetime)
-    )
+
+    def wanted_days(event: Events) -> list[event_days.DaySpan]:
+        if event_data.days is not None:
+            return _sent_days(event_data.days)
+        return event_days.planned(event, event_data.event.start_datetime, event_data.event.end_datetime)
+
+    days = wanted_days(events_queries.get_event_by_id(session, event_id))
     new_start_date, new_end_date = days[0].starts_at.date(), days[-1].starts_at.date()
     dates_moving = bool(
         linked_request is not None
@@ -178,7 +179,10 @@ def update_full_event(
             )
 
         # Serialize edits, including the first adjustment when no row exists yet.
-        existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
+        # The days are worked out again: another edit may have changed them while this one waited.
+        existing = event_days.lock(session, event_id)
+        if existing is not None:
+            days = wanted_days(existing)
         before = event_history.snapshot(existing) if existing else {}
         push_before = push_cases.event_state(existing) if existing else {}
         attendance_before = points_queries.attendance_points(session, event_id)

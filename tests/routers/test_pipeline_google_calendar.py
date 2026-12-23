@@ -116,6 +116,24 @@ def test_the_entry_follows_the_request_to_publish(pipeline, team_calendar, world
     assert "Poster: https://cdn.example.com/event-images/" in published["description"]
 
 
+def test_days_at_different_times_are_listed_not_repeated(pipeline, team_calendar, world):
+    request_id = book_complete(pipeline, world["ai"])
+    submit(pipeline, request_id)
+    event_id = publish_ready(pipeline, world, request_id)
+    details = pipeline.client.get(f"/events/{event_id}/details").json()
+    days = [
+        {"starts_at": "2026-07-20T18:00:00", "ends_at": "2026-07-20T20:00:00"},
+        {"starts_at": "2026-07-23T10:00:00", "ends_at": "2026-07-23T12:00:00"},
+    ]
+    body = {"event": details["event"], "actions": details["actions"], "days": days}
+    response = pipeline.client.put(f"/events/{event_id}", json=body)
+    assert response.status_code == 200, response.text
+
+    last = writes(pipeline, request_id)[-1]
+    assert last["start"] == {"date": "2026-07-20"} and last["recurrence"] == ["RDATE;VALUE=DATE:20260723"]
+    assert "Times: 2026-07-20 18:00-20:00, 2026-07-23 10:00-12:00" in last["description"]
+
+
 def test_editing_the_published_event_changes_the_entry(pipeline, team_calendar, world):
     request_id = book_complete(pipeline, world["ai"])
     online = {"day_modes": {"2026-07-20": "online", "2026-07-21": "online"}, "is_official": False}

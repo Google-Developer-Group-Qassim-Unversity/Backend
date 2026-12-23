@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.config import config
 from app.DB.schema import Attendances, EventDays, Events
@@ -102,12 +103,17 @@ def planned(event: Events, start: datetime, end: datetime) -> list[DaySpan]:
 def planned_on_dates(event: Events, first: date, last: date, start: datetime, end: datetime) -> list[DaySpan]:
     """The days an events-pipeline request asks for: every date from ``first`` to ``last``, at these times.
 
-    A request holds a range, so an event on separate days keeps its pattern while the range keeps its length.
+    A request holds a range and one pair of times (the first day's start, the last day's end), so an event on
+    separate days keeps its pattern while the range keeps its length, and each day's own times while that pair
+    is the event's.
     """
     current = spans(event)
     dates = [day.starts_at.date() for day in current]
     if last - first == dates[-1] - dates[0]:
-        dates = [day + (first - dates[0]) for day in dates]
+        moved = first - dates[0]
+        if (start.time(), end.time()) == (event.start_datetime.time(), event.end_datetime.time()):
+            return [DaySpan(day.starts_at + moved, day.ends_at + moved, day.id) for day in current]
+        dates = [day + moved for day in dates]
     else:
         dates = [first + i * ONE_DAY for i in range((last - first).days + 1)]
     return _keep_ids(current, on_dates(dates, start, end))
@@ -165,6 +171,24 @@ def replace(session: Session, event: Events, wanted: Sequence[DaySpan]) -> None:
     event.days.extend(EventDays(starts_at=day.starts_at, ends_at=day.ends_at) for day in wanted if day.id is None)
     session.flush()
     event.days.sort(key=lambda day: day.starts_at)
+
+
+def lock(session: Session, event_id: int) -> Events | None:
+    """The event and its days as they are now, held until commit. Decide what an edit changes after this."""
+    event = session.scalar(
+        select(Events).where(Events.id == event_id).with_for_update().execution_options(populate_existing=True)
+    )
+    if event is not None:
+        # Locked too: a plain read would answer from this transaction's earlier snapshot.
+        days = session.scalars(
+            select(EventDays)
+            .where(EventDays.event_id == event_id)
+            .order_by(EventDays.starts_at)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+        set_committed_value(event, "days", list(days))
+    return event
 
 
 # ---------------------------------------------------------------- finding a day

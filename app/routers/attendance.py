@@ -471,6 +471,8 @@ def remove_attendance_manual(event_id: int, request: ManualAttendanceRequest, se
 
     event = events_queries.get_event_by_id(session, event_id)
     days = _manual_days(event, request)
+    if not days:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The event is not on that day.")
 
     success_count = 0
     failed_count = 0

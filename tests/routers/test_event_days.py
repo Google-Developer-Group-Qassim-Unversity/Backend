@@ -257,6 +257,14 @@ def test_an_import_says_who_it_could_not_add(admin_client, seed_refs):
     assert (result["event_day_id"], result["attendance_date"]) == (event["days"][1]["id"], WEDNESDAY["starts_at"])
 
 
+def test_removing_a_day_the_event_is_not_on_is_refused(admin_client, seed_refs):
+    event = create(admin_client, seed_refs, days=[SUNDAY, WEDNESDAY])
+    response = admin_client.request(
+        "DELETE", f"/attendance/{event['id']}/manual", json={"member_ids": [1], "day": 2}, headers=IOS
+    )
+    assert response.status_code == 400
+
+
 # ---------------------------------------------------------------- which day a check-in counts for
 
 

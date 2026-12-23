@@ -159,11 +159,13 @@ def _plan() -> Plan:
         old_days = max((event.end - event.start).days + 1, 0)
         taken: dict[int, set[str]] = defaultdict(set)
         outside = []
+        at_time = Counter(row.date for row in event_member_rows if row.date.second == 0)
 
         def attend(row: Any, day_id: str) -> None:
             taken[row.member_id].add(day_id)
             # Staff marking by hand stored the event's start time: it says which day, not when it was written.
-            known = row.date.time() != event.start.time()
+            # A start that was edited since shows as several members on the same whole minute.
+            known = row.date.time() != event.start.time() and at_time[row.date] < 3
             planned.append(
                 {
                     "id": new_id(),
@@ -339,14 +341,17 @@ def _open_events_view(start: str, end: str) -> None:
     """)
 
 
-def upgrade() -> None:
+def _copy() -> None:
+    """Everything up to the first drop. The old tables are untouched, so it can start over."""
     plan = _plan()
+    _drop_new()
     try:
         _create_tables()
         _fill(plan)
     except Exception:
-        # The old tables are untouched, so the old release can keep running and this can run again.
+        # The old release starts again after this, and reads the view.
         _drop_new()
+        _open_events_view("e.start_datetime", "e.end_datetime")
         raise
 
     _open_events_view(
@@ -357,13 +362,29 @@ def upgrade() -> None:
     for table in ("shared_permissions", "department_permissions", "permission_grants"):
         op.execute(f"DELETE FROM {table} WHERE permission = 'attendance.copy'")
 
+
+def _drop_old() -> None:
+    """MySQL commits each statement on its own: this skips what an interrupted run already dropped."""
     for table in ("modifications", "members_logs", "departments_logs", "logs"):
-        op.drop_table(table)
-    op.create_index("ix_events_semester", "events", ["semester_id"])
-    op.drop_index("ix_events_semester_start", table_name="events")
-    op.drop_column("events", "start_datetime")
-    op.drop_column("events", "end_datetime")
-    op.drop_column("actions", "is_attendable")
+        op.execute(f"DROP TABLE IF EXISTS {table}")
+    inspector = sa.inspect(op.get_bind())
+    indexes = {index["name"] for index in inspector.get_indexes("events")}
+    if "ix_events_semester" not in indexes:
+        op.create_index("ix_events_semester", "events", ["semester_id"])
+    if "ix_events_semester_start" in indexes:
+        op.drop_index("ix_events_semester_start", table_name="events")
+    for table, names in (("events", ("start_datetime", "end_datetime")), ("actions", ("is_attendable",))):
+        columns = {column["name"] for column in inspector.get_columns(table)}
+        for name in names:
+            if name in columns:
+                op.drop_column(table, name)
+
+
+def upgrade() -> None:
+    # `modifications` is the first table dropped: without it, an earlier run already copied everything.
+    if sa.inspect(op.get_bind()).has_table("modifications"):
+        _copy()
+    _drop_old()
 
 
 # ---------------------------------------------------------------- downgrade

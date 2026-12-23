@@ -32,8 +32,8 @@ the same flow:
 
 1. Branch from `dev`, open the PR into `dev`. PR checks run there.
 2. Merging it deploys staging. The backend deploy migrates `scores_staging` to
-   the release's head first, so a broken migration fails the deploy and leaves
-   the running staging app alone.
+   the release's head first, with the API stopped while it runs; a broken
+   migration fails the deploy and the old release starts again.
 3. Once staging looks right, open a `dev` -> `main` PR and merge it with a merge
    commit. That push to `main` deploys production the same way.
 

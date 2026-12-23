@@ -401,14 +401,18 @@ def _cancelled(session: Session, event: Events, change_id: str, before: dict, pl
     )
 
 
+def _day_end(day: event_days.DaySpan | EventDays) -> datetime:
+    """A day without a length lasts to the same time the next day: nobody gave its end."""
+    return day.ends_at if day.ends_at > day.starts_at else day.starts_at + timedelta(days=1)
+
+
 def _next_day(days: list[event_days.DaySpan], local_now: datetime) -> tuple[int, int, datetime, datetime]:
     """(day, days, its start, its end) of the first day that has not ended; the last day when all have.
 
     Riyadh wall clock. The event as it is, or as registrants knew it (``_known_start``).
     """
     for number, day in enumerate(days, start=1):
-        # A day without a length lasts to the same time the next day: nobody gave its end.
-        ends = day.ends_at if day.ends_at > day.starts_at else day.starts_at + timedelta(days=1)
+        ends = _day_end(day)
         if ends > local_now or number == len(days):
             return number, len(days), day.starts_at, ends
     raise AssertionError("an event has at least one day")
@@ -687,7 +691,7 @@ def _live(session: Session, event: Events, day: EventDays, number: int, now: dat
         url=links.event_url(event.id),
         thread_id=f"event-{event.id}",
         event_id=event.id,
-        expires_at=clock.to_utc(day.ends_at),
+        expires_at=clock.to_utc(_day_end(day)),
         quiet_hours=False,
         now=now,
     )

@@ -238,3 +238,43 @@ def test_a_failure_while_filling_leaves_the_old_tables_and_can_run_again(before,
     command.upgrade(config, AFTER)
     with engine.connect() as conn:
         assert len(attended(conn)) == 8
+
+
+def test_an_interrupted_run_is_finished_by_the_next_one(before, monkeypatch):
+    from sqlalchemy.dialects.mysql.pymysql import MySQLDialect_pymysql
+
+    config, engine = before
+    execute = MySQLDialect_pymysql.do_execute
+    # Before anything was dropped, then halfway through dropping.
+    for stops_at in ("DROP TABLE IF EXISTS modifications", "DROP COLUMN end_datetime"):
+
+        def broken(self, cursor, statement, parameters, context=None, stops_at=stops_at):
+            if stops_at in statement:
+                raise RuntimeError("the connection went away")
+            return execute(self, cursor, statement, parameters, context)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(MySQLDialect_pymysql, "do_execute", broken)
+            patched.setattr(MySQLDialect_pymysql, "do_execute_no_params", lambda s, c, q, x=None: broken(s, c, q, None))
+            with pytest.raises(RuntimeError, match="went away"):
+                command.upgrade(config, AFTER)
+    command.upgrade(config, AFTER)
+    with engine.connect() as conn:
+        assert len(attended(conn)) == 8
+        assert not {"logs", "members_logs"} & set(inspect(conn).get_table_names())
+        assert not {"start_datetime", "end_datetime"} & {c["name"] for c in inspect(conn).get_columns("events")}
+        assert conn.scalar(text("SELECT version_num FROM alembic_version")) == AFTER
+
+
+def test_hand_marks_from_before_the_start_was_edited_have_no_time(before):
+    config, engine = before
+    with engine.begin() as conn:
+        # Marked at the 18:00 the event used to start at; it starts at 20:00 now.
+        conn.exec_driver_sql("DELETE FROM members_logs WHERE log_id = 103")
+        conn.exec_driver_sql(
+            "INSERT INTO members_logs (member_id, log_id, date) VALUES "
+            "(1, 103, '2026-07-05 18:00:00'), (2, 103, '2026-07-05 18:00:00'), (3, 103, '2026-07-05 18:00:00')"
+        )
+    command.upgrade(config, AFTER)
+    with engine.connect() as conn:
+        assert [row for row in attended(conn) if row[0] == 11] == [(11, m, "2026-07-05", None) for m in (1, 2, 3)]

@@ -205,13 +205,19 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
     published = request.stage == EventRequestStage.PUBLISHED
     event = session.get(Events, request.event_id) if request.event_id and published else None
     tasks = {task.team: task for task in request.tasks}
+    times: list[str] = []
     if event is not None:
         title = event.name
         dates = [day.starts_at.date() for day in event.days]
         daily = (event.days[0].starts_at.time(), event.days[0].ends_at.time())
         location = event.location if event.location and event.location != "-" else None
         meet_link = event.meeting_url
-        modes = request.day_modes
+        held = {day.isoformat() for day in dates}
+        modes = {day: mode for day, mode in (request.day_modes or {}).items() if day in held}
+        if len({(day.starts_at.time(), day.ends_at.time()) for day in event.days}) > 1:
+            # One entry has one pair of times: all day then, with each day's own times in the description.
+            daily = (None, None)
+            times = [f"{day.starts_at:%Y-%m-%d %H:%M}-{day.ends_at:%H:%M}" for day in event.days]
     else:
         if request.start_date is None or request.end_date is None:
             return None
@@ -233,7 +239,7 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
     prefix = "" if config.ENV == "production" else f"({config.ENV}) "
     body: dict[str, Any] = {
         "summary": f"{prefix}{label}{title or 'بدون عنوان · Untitled'} · {request.department.name}",
-        "description": description(request, tasks, modes, meet_link),
+        "description": description(request, tasks, modes, meet_link, times),
         "status": "tentative" if request.stage == EventRequestStage.DRAFT else "confirmed",
         "colorId": colour,
         "source": {"title": "GDG Qassim admin", "url": request_link(request)},
@@ -289,6 +295,7 @@ def description(
     tasks: dict[PipelineTeam, EventRequestTasks],
     modes: dict[str, str] | None,
     meet_link: str | None,
+    times: list[str],
 ) -> str:
     lines = [f"المرحلة · Stage: {STAGE_NAMES[request.stage]}"]
     if request.stage == EventRequestStage.DRAFT and request.hold_expires_at:
@@ -313,6 +320,8 @@ def description(
     if modes:
         days = ", ".join(f"{day} {MODES.get(mode, ('', mode))[1]}" for day, mode in sorted(modes.items()))
         lines.append(f"كل يوم · Each day: {days}")
+    if times:
+        lines.append(f"الأوقات · Times: {', '.join(times)}")
     if meet_link:
         lines.append(f"Meet: {meet_link}")
     design = tasks.get(PipelineTeam.DESIGN)

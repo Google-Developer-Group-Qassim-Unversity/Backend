@@ -869,6 +869,17 @@ def test_an_online_day_going_live_tells_registrants_not_checked_in(db_session, p
     assert sweep(db_session, frozen.now + timedelta(minutes=5)).push_event_live == 0
 
 
+def test_a_day_without_a_length_is_still_told_when_it_goes_live(db_session, push_on, frozen):
+    start = datetime(2026, 7, 20, 12, 0)
+    event = make_event(db_session, start=start, end=start, location_type=EventsLocationType.ONLINE, location="Online")
+    register(db_session, event, app_user(db_session))
+    db_session.commit()
+
+    assert sweep(db_session, frozen.now).push_event_live == 1
+    [row] = rows(db_session, PushKind.EVENT_LIVE)
+    assert row.expires_at == datetime(2026, 7, 21, 9, 0)  # the same time the next day, Riyadh
+
+
 def test_live_is_for_online_events_and_only_just_after_the_start(db_session, push_on):
     on_site = make_event(db_session, start=datetime(2026, 7, 20, 12, 0))
     online = make_event(db_session, start=datetime(2026, 7, 20, 12, 0), location_type=EventsLocationType.ONLINE)
