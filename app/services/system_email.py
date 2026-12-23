@@ -6,7 +6,7 @@ the event, what happened, what to do, the few facts that matter, one button.
 
     render(SystemEmail(
         art="new", title="ورشة Flutter", heading="...", ask="...",
-        button="افتح الطلب", link=url, recipient="قسم التصميم",
+        button="شوف تفاصيل الفعالية", link=url, recipient="قسم التصميم",
         facts=(Fact("التاريخ", "21 و22 ديسمبر", "الاثنين والثلاثاء"),),
         note=Note("سارة", "..."), english="What happened, in English.",
     ))

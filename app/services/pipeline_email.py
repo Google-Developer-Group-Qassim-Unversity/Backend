@@ -10,7 +10,7 @@ values with the old ones under them. Arabic leads; one English sentence closes i
 """
 
 import datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.DB.schema import PipelineNotificationKind as Kind
 from app.DB.schema import PipelineTeam as Team
@@ -24,7 +24,7 @@ class Copy:
     heading: str
     ask: str
     english: str
-    button: str = "افتح الطلب"
+    button: str
     detail: str | None = None
 
 
@@ -32,14 +32,16 @@ COPY: dict[Kind, Copy] = {
     Kind.REQUEST_RECEIVED: Copy(
         "new",
         "وصلكم طلب فعالية جديد",
-        "راجعوا الطلب وابدؤوا شغلكم عليه.",
-        "Your department has a new event request to work on.",
+        "شوفوا التفاصيل وابدوا شغلكم.",
+        "Your department has a new event to work on.",
+        button="شوف تفاصيل الفعالية",
     ),
     Kind.MEDIA_RECEIVED: Copy(
         "your-turn",
         "البوستر جاهز، والدور عليكم",
-        "انشروا البوستر في حسابات النادي، وأضيفوا الروابط في الطلب.",
-        "The poster is ready. Post it on the club's accounts and add the links to the request.",
+        "انشروا البوستر في حسابات النادي، وبعدها سجّلوا وين نشرتوه.",
+        "The poster is ready. Post it on the club's accounts, then record where you posted it.",
+        button="شوف البوستر",
     ),
     Kind.RETURNED: Copy(
         "returned",
@@ -51,81 +53,111 @@ COPY: dict[Kind, Copy] = {
     Kind.READY_TO_PUBLISH: Copy(
         "ready",
         "فعاليتكم جاهزة للنشر",
-        "راجعوا الصفحة وانشروها.",
-        "Every team is done. You can publish the event now.",
-        button="راجعها وانشرها",
+        "راجعوا التفاصيل وانشروها للأعضاء.",
+        "Every department is done. Check the details and publish the event.",
+        button="راجع الفعالية وانشرها",
         detail="كل الأقسام خلّصت شغلها.",
     ),
     Kind.DATES_CHANGED: Copy(
         "dates",
         "تغيّرت تواريخ فعاليتكم",
         "تأكدوا إن التواريخ الجديدة تناسبكم.",
-        "Logistics moved your event to dates it could book. Check that they work for you.",
-        detail="قسم اللوجستيات نقلها حسب الحجز المتاح.",
+        "Logistics changed your event's dates when confirming the booking. Check that they work for you.",
+        button="شوف التواريخ الجديدة",
+        detail="قسم اللوجستيات غيّرها وقت تأكيد الحجز.",
     ),
     Kind.CONFIRMATION_CHANGED: Copy(
         "details",
-        "تأكدت فعاليتكم بتفاصيل مختلفة",
+        "تأكدت فعاليتكم وتغيّرت تفاصيلها",
         "تأكدوا إن التفاصيل الجديدة تناسبكم.",
         "Logistics confirmed your event with different details. Check that they work for you.",
-        detail="قسم اللوجستيات أكّدها حسب الحجز المتاح.",
+        button="شوف التفاصيل الجديدة",
+        detail="قسم اللوجستيات غيّرها وقت تأكيد الحجز.",
     ),
     Kind.CANCELLED: Copy(
         "cancelled",
         "انلغى طلب الفعالية",
-        "ما يحتاج تكمّلون الشغل عليه.",
-        "The requesting department cancelled this request. There is nothing left to do on it.",
+        "تقدرون توقفون شغلكم عليها.",
+        "This event request was cancelled. You can stop working on it.",
+        button="شوف الطلب الملغي",
     ),
     Kind.HOLD_EXPIRED: Copy(
         "expired",
-        "انتهت مهلة حجز تواريخكم",
-        "احجزوا تواريخ جديدة وأرسلوا الطلب.",
-        "The 24-hour hold ran out and the dates were released. Everything else is kept.",
-        detail="مرّت 24 ساعة والطلب ما انرسل. باقي بياناته محفوظة.",
+        "انتهى حجز تواريخكم",
+        "اختاروا تواريخ جديدة وأرسلوا الطلب.",
+        "The 24-hour hold on your dates ran out. Pick new dates and send the request. Everything else is saved.",
+        button="اختر تواريخ جديدة",
+        detail="مرّت 24 ساعة والطلب ما انرسل. باقي اللي عبّيتوه محفوظ.",
     ),
     Kind.OVERRIDDEN: Copy(
         "taken",
         "انحجزت تواريخكم لفعالية ثانية",
-        "احجزوا تواريخ جديدة وأرسلوا الطلب من جديد.",
-        "A super admin booked your dates for another event. Your request is a draft again, with the rest kept.",
-        detail="رجع طلبكم مسودة، وباقي بياناته محفوظة.",
+        "اختاروا تواريخ جديدة وأرسلوا الطلب من جديد.",
+        "A super admin gave your dates to another event. Pick new dates and send the request again.",
+        button="اختر تواريخ جديدة",
+        detail="رجع طلبكم مسودة، وباقي اللي عبّيتوه محفوظ.",
     ),
     Kind.REQUEST_AMENDED: Copy(
         "details",
-        "تعدّلت بيانات الفعالية",
-        "راجعوا التعديل قبل تكمّلون شغلكم.",
-        "This event's details changed after it was submitted. Check them before you carry on.",
+        "تغيّرت تفاصيل الفعالية",
+        "تأكدوا إن التغيير ما يأثر على شغلكم.",
+        "This event's details changed. Check that your work still fits.",
+        button="شوف الفعالية بعد التغيير",
     ),
+    # The event changed after the team finished; REOPENED_BY_HAND is a person asking for a fix.
     Kind.TASK_REOPENED: Copy(
         "again",
-        "انفتحت مهمتكم من جديد",
-        "راجعوا المهمة وكمّلوها من جديد.",
-        "Your team's finished task on this event was reopened. Finish it again.",
-        button="افتح المهمة",
+        "تغيّرت تفاصيل الفعالية",
+        "عدّلوا شغلكم على التفاصيل الجديدة.",
+        "The event changed after your team finished. Update your work to match.",
+        button="شوف التفاصيل الجديدة",
     ),
 }
+
+REOPENED_BY_HAND = Copy(
+    "again",
+    "شغلكم يحتاج تعديل",
+    "شوفوا الملاحظة وعدّلوا عليها.",
+    "Your team's work on this event needs a fix. The note says what.",
+    button="شوف تفاصيل الفعالية",
+)
 
 # A super admin took the dates and cancelled the request with them, instead of sending it back to a draft.
 OVERRIDDEN_AND_CANCELLED = Copy(
     "cancelled",
     "انحجزت تواريخكم وانلغى طلبكم",
-    "ما يحتاج منكم شي على هذا الطلب.",
-    "A super admin booked your dates for another event and cancelled your request.",
-    detail="مشرف عام حجزها لفعالية ثانية.",
+    "ما يحتاج تسوون شي.",
+    "A super admin gave your dates to another event and cancelled your request. There is nothing to do.",
+    button="شوف الطلب الملغي",
+    detail="سوبر ادمن حجزها لفعالية ثانية.",
 )
 
-# What the team does now, where that differs by team.
-NEW_REQUEST_ASKS = {Team.DESIGN: "صمّموا البوستر وسلّموه في الطلب.", Team.LOGISTICS: "أكّدوا الحجز وتفاصيل الفعالية."}
-# Reopened because the event changed, and reopened by hand with a note.
-REOPENED_ASKS = {
-    Team.DESIGN: "حدّثوا البوستر بالتفاصيل الجديدة وسلّموه من جديد.",
-    Team.LOGISTICS: "عدّلوا الحجز على التفاصيل الجديدة وأكّدوه.",
-    Team.MEDIA: "حدّثوا المنشورات بالتفاصيل الجديدة.",
+# What the team does now, in its own words. Each button names what the team finds on the request's page.
+TEAM_COPY: dict[tuple[Kind, Team], dict[str, str]] = {
+    (Kind.REQUEST_RECEIVED, Team.DESIGN): {"ask": "صمّموا البوستر وارفعوه في صفحة الطلب."},
+    (Kind.REQUEST_RECEIVED, Team.LOGISTICS): {"ask": "احجزوا للفعالية، وبعدها أكّدوا تفاصيل الحجز."},
+    (Kind.TASK_REOPENED, Team.DESIGN): {
+        "ask": "عدّلوا البوستر على التفاصيل الجديدة وارفعوه.",
+        "button": "ارفع البوستر الجديد",
+    },
+    (Kind.TASK_REOPENED, Team.LOGISTICS): {
+        "ask": "عدّلوا الحجز على التفاصيل الجديدة وأكّدوه.",
+        "button": "راجع الحجز وأكّده",
+    },
+    (Kind.TASK_REOPENED, Team.MEDIA): {"ask": "عدّلوا المنشورات على التفاصيل الجديدة."},
 }
-REOPENED_BY_HAND_ASKS = {
-    Team.DESIGN: "راجعوا الملاحظة وسلّموا البوستر من جديد.",
-    Team.LOGISTICS: "راجعوا الملاحظة وأكّدوا الحجز من جديد.",
-    Team.MEDIA: "راجعوا الملاحظة وكمّلوا النشر من جديد.",
+TEAM_REOPENED_BY_HAND: dict[Team, dict[str, str]] = {
+    Team.DESIGN: {
+        "heading": "البوستر يحتاج تعديل",
+        "ask": "عدّلوه حسب الملاحظة وارفعوه من جديد.",
+        "button": "ارفع البوستر الجديد",
+    },
+    Team.LOGISTICS: {
+        "heading": "الحجز يحتاج تعديل",
+        "ask": "عدّلوه حسب الملاحظة وأكّدوه من جديد.",
+        "button": "راجع الحجز وأكّده",
+    },
+    Team.MEDIA: {"heading": "النشر يحتاج تعديل", "ask": "عدّلوا المنشورات حسب الملاحظة.", "button": "افتح صفحة النشر"},
 }
 
 # What Logistics can confirm differently or an amendment can change.
@@ -187,15 +219,6 @@ def department(name: str) -> str:
 
 def _is_arabic(text: str) -> bool:
     return any("\u0600" <= ch <= "\u06ff" for ch in text)
-
-
-def subject(kind: Kind, title: str | None, cancelled: bool = False) -> str:
-    heading = _copy(kind, cancelled).heading
-    return f"{heading} · {title}" if title else heading
-
-
-def _copy(kind: Kind, cancelled: bool) -> Copy:
-    return OVERRIDDEN_AND_CANCELLED if kind == Kind.OVERRIDDEN and cancelled else COPY[kind]
 
 
 def _parsed(value: datetime.date | str | None) -> datetime.date | None:
@@ -289,28 +312,38 @@ class Content:
     team: Team | None = None  # the team the recipient department is, if it is one
 
 
-def _heading(c: Content, copy: Copy, facts: tuple[Fact, ...]) -> str:
-    """Name what changed where the change is the news; past two changes the facts list them."""
-    if c.kind not in (Kind.TASK_REOPENED, Kind.REQUEST_AMENDED) or not facts:
-        return copy.heading
-    if len(facts) > 2:
-        return "تغيّرت تفاصيل الفعالية"
-    return "تغيير في " + " و".join(fact.label for fact in facts)
+def _copy(c: Content, changed: tuple[Fact, ...]) -> Copy:
+    """The words for this email: its kind's, then its team's, with the heading naming what changed."""
+    if c.kind == Kind.OVERRIDDEN and c.cancelled:
+        return OVERRIDDEN_AND_CANCELLED
+    if c.kind == Kind.TASK_REOPENED and not changed:
+        return replace(REOPENED_BY_HAND, **(TEAM_REOPENED_BY_HAND.get(c.team, {}) if c.team else {}))
+    copy = COPY[c.kind]
+    if c.team:
+        copy = replace(copy, **TEAM_COPY.get((c.kind, c.team), {}))
+    # Past two changes the facts list them.
+    if prefix := _NAMES_CHANGES.get(c.kind):
+        if 0 < len(changed) <= 2:
+            copy = replace(copy, heading=prefix + " و".join(fact.label for fact in changed))
+    return copy
 
 
-def _ask(c: Content, copy: Copy) -> str:
-    asks: dict[Team, str] = {}
-    if c.kind == Kind.REQUEST_RECEIVED:
-        asks = NEW_REQUEST_ASKS
-    elif c.kind == Kind.TASK_REOPENED:
-        asks = REOPENED_ASKS if c.changes else REOPENED_BY_HAND_ASKS
-    return asks.get(c.team, copy.ask) if c.team else copy.ask
+_NAMES_CHANGES = {
+    Kind.TASK_REOPENED: "تغيير في ",
+    Kind.REQUEST_AMENDED: "تغيير في ",
+    Kind.CONFIRMATION_CHANGED: "تأكدت فعاليتكم مع تغيير في ",
+}
+
+
+def subject(c: Content) -> str:
+    heading = _copy(c, _change_facts(c.changes)).heading
+    return f"{heading} · {c.title}" if c.title else heading
 
 
 def render(c: Content) -> str:
-    copy = _copy(c.kind, c.cancelled)
     requester, recipient = department(c.requester), department(c.recipient)
     changed = _change_facts(c.changes)
+    copy = _copy(c, changed)
     facts = changed
     if not facts:
         facts = (Fact("التاريخ", date_range(c.start, c.end), weekdays(c.start, c.end)),)
@@ -322,8 +355,8 @@ def render(c: Content) -> str:
         SystemEmail(
             art=copy.art,
             title=c.title,
-            heading=_heading(c, copy, changed),
-            ask=_ask(c, copy),
+            heading=copy.heading,
+            ask=copy.ask,
             detail=copy.detail,
             facts=facts,
             note=Note(c.by, said) if said else None,

@@ -137,7 +137,7 @@ def department_email(
     by = None if kind == PipelineNotificationKind.HOLD_EXPIRED else triggered_by.name
     team = next((t for t, d in team_queries.get_teams(session).items() if d.id == department_id), None)
     content = _content(request, kind, department_name, note, changes, reason, by, team)
-    subject = pipeline_email.subject(kind, content.title, content.cancelled)
+    subject = pipeline_email.subject(content)
     body = pipeline_email.render(content)
     data = {"pipeline": {"request_id": request.id, "kind": kind.value, "department_id": department_id}}
 

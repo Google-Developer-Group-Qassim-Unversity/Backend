@@ -114,7 +114,7 @@ def write(out: Path) -> list[tuple[pipeline_email.Content, str]]:
             re.sub(r'src="cid:([a-z-]+)"', rf'src="file://{EMAIL_ART_DIR}/\1.png"', body), encoding="utf-8"
         )
         frames.append(
-            f"<h3>{_name(c)} · {html.escape(pipeline_email.subject(c.kind, c.title, c.cancelled))}</h3>"
+            f"<h3>{_name(c)} · {html.escape(pipeline_email.subject(c))}</h3>"
             f'<iframe src="{_name(c)}.html" style="width:640px;height:900px;border:1px solid #ccc"></iframe>'
         )
     (out / "index.html").write_text(
@@ -128,7 +128,7 @@ async def send(rendered: list[tuple[pipeline_email.Content, str]]) -> None:
     for c, body in rendered:
         await call_blast_api(
             ["pipeline-email-preview@example.com"],
-            f"[{config.ENV}] " + pipeline_email.subject(c.kind, c.title, c.cancelled),
+            f"[{config.ENV}] " + pipeline_email.subject(c),
             body,
             EmailProvider.GOOGLE,
             None,

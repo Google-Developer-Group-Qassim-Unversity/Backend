@@ -26,6 +26,11 @@ def _render(kind, **extra):
     return pipeline_email.render(pipeline_email.Content(kind=kind, **(base | extra)))
 
 
+def _subject(kind, **extra):
+    base = {"title": "ورشة", "requester": "", "recipient": "", "start": None, "end": None, "link": ""}
+    return pipeline_email.subject(pipeline_email.Content(kind=kind, **(base | extra)))
+
+
 @pytest.mark.parametrize("kind", list(pipeline_email.COPY))
 def test_each_kind_renders(kind):
     body = _render(
@@ -51,7 +56,9 @@ def test_each_kind_renders(kind):
 
 
 def test_subject_names_the_event():
-    assert pipeline_email.subject(Kind.RETURNED, "ورشة") == "رجع طلبكم للتعديل · ورشة"
+    assert _subject(Kind.RETURNED) == "رجع طلبكم للتعديل · ورشة"
+    room = {"field": "room", "from": "قاعة 104", "to": "المسرح"}
+    assert _subject(Kind.TASK_REOPENED, changes=(room,)) == "تغيير في القاعة · ورشة"
 
 
 @pytest.mark.parametrize(
@@ -72,7 +79,8 @@ def test_the_heading_names_what_changed():
     time = {"field": "daily_start_time", "from": "10:00:00", "to": "11:00:00"}
     assert "تغيير في القاعة والمكان" in _render(Kind.TASK_REOPENED, changes=(room, venue))
     assert "تغيّرت تفاصيل الفعالية" in _render(Kind.TASK_REOPENED, changes=(room, venue, time))
-    assert "انفتحت مهمتكم من جديد" in _render(Kind.TASK_REOPENED, note="البوستر ناقص")
+    assert "تأكدت فعاليتكم مع تغيير في القاعة" in _render(Kind.CONFIRMATION_CHANGED, changes=(room,))
+    assert "البوستر يحتاج تعديل" in _render(Kind.TASK_REOPENED, team=Team.DESIGN, note="البوستر ناقص")
 
 
 def test_each_team_is_told_its_own_work():
@@ -113,6 +121,6 @@ def test_changes_read_as_words_not_stored_values():
 
 def test_losing_the_dates_says_whether_the_request_was_cancelled_too():
     draft, cancelled = _render(Kind.OVERRIDDEN), _render(Kind.OVERRIDDEN, cancelled=True)
-    assert "احجزوا تواريخ جديدة" in draft
-    assert "احجزوا تواريخ جديدة" not in cancelled and "انلغى طلبكم" in cancelled
-    assert "انلغى" in pipeline_email.subject(Kind.OVERRIDDEN, "ورشة", cancelled=True)
+    assert "اختاروا تواريخ جديدة" in draft
+    assert "اختاروا تواريخ جديدة" not in cancelled and "انلغى طلبكم" in cancelled
+    assert "انلغى" in _subject(Kind.OVERRIDDEN, cancelled=True)
