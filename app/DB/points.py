@@ -1,6 +1,21 @@
+"""Points, calculated: nothing stores a total.
+
+A member's points for an event are the days they attended times what a day
+pays an attendee; a department's are the event's days times what a day pays
+it (``event_points``). Bonuses are added to both.
+"""
+
 from datetime import datetime
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+
+# When each event starts and ends, from its days. Joined as ``span``.
+_EVENT_SPANS = """
+        event_spans AS (
+            SELECT event_id, MIN(starts_at) AS start_datetime, MAX(ends_at) AS end_datetime
+            FROM event_days
+            GROUP BY event_id
+        )"""
 
 
 def _month_bounds(month: str) -> tuple[datetime, datetime]:
@@ -13,31 +28,28 @@ def _month_bounds(month: str) -> tuple[datetime, datetime]:
 
 
 def _members_points_query(monthly: bool) -> str:
-    event_month_filter = " AND e.start_datetime >= :month_start AND e.start_datetime < :month_end" if monthly else ""
+    event_month_filter = (
+        " AND span.start_datetime >= :month_start AND span.start_datetime < :month_end" if monthly else ""
+    )
     bonus_month_filter = (
-        " AND COALESCE(e.start_datetime, b.given_at) >= :month_start"
-        " AND COALESCE(e.start_datetime, b.given_at) < :month_end"
+        " AND COALESCE(span.start_datetime, b.given_at) >= :month_start"
+        " AND COALESCE(span.start_datetime, b.given_at) < :month_end"
         if monthly
         else ""
     )
     return f"""
-        WITH event_pts AS (
+        WITH {_EVENT_SPANS.strip()},
+        event_pts AS (
             SELECT
-                ml.member_id AS member_id,
-                SUM(l.points + COALESCE(mods.mod_value_sum, 0)) AS pts
-            FROM members_logs ml
-            JOIN logs l ON l.id = ml.log_id
-            JOIN events e ON e.id = l.event_id
-            LEFT JOIN (
-                SELECT mo.log_id AS log_id,
-                    SUM(CASE WHEN mo.type = 'discount' THEN -(ABS(COALESCE(mo.value, 0)))
-                             WHEN mo.type = 'bonus' THEN ABS(COALESCE(mo.value, 0))
-                             ELSE COALESCE(mo.value, 0) END) AS mod_value_sum
-                FROM modifications mo
-                GROUP BY mo.log_id
-            ) mods ON mods.log_id = l.id
+                a.member_id AS member_id,
+                SUM(ep.base_points + ep.adjustment) AS pts
+            FROM attendances a
+            JOIN event_days d ON d.id = a.event_day_id
+            JOIN events e ON e.id = d.event_id
+            JOIN event_points ep ON ep.event_id = e.id AND ep.recipient = 'attendee'
+            JOIN event_spans span ON span.event_id = e.id
             WHERE e.semester_id = :semester_id AND e.status = 'published'{event_month_filter}
-            GROUP BY ml.member_id
+            GROUP BY a.member_id
         ),
         bonus_pts AS (
             SELECT
@@ -47,6 +59,7 @@ def _members_points_query(monthly: bool) -> str:
             JOIN bonus_grants bg ON bg.id = bgr.bonus_grant_id
             JOIN bonuses b ON b.id = bg.bonus_id
             LEFT JOIN events e ON e.id = b.event_id
+            LEFT JOIN event_spans span ON span.event_id = e.id
             WHERE bgr.member_id IS NOT NULL
               AND COALESCE(e.semester_id, b.semester_id) = :semester_id
               AND COALESCE(e.status, b.legacy_status) = 'published'{bonus_month_filter}
@@ -93,40 +106,34 @@ def get_member_points_by_id_semester(session: Session, semester_id: str, member_
 
 def get_member_points_history_semester(session: Session, semester_id: str, member_id: int) -> list[dict]:
     """Unified chronological history of published event attendance and public bonuses for one member."""
-    statement = text("""
-        WITH log_modifications AS (
-            SELECT modifications.log_id AS log_id,
-                SUM(CASE WHEN modifications.type = 'discount' THEN -(ABS(COALESCE(modifications.value, 0)))
-                         WHEN modifications.type = 'bonus' THEN ABS(COALESCE(modifications.value, 0))
-                         ELSE COALESCE(modifications.value, 0) END) AS mod_value_sum
-            FROM modifications
-            GROUP BY modifications.log_id
-        ),
+    statement = text(f"""
+        WITH {_EVENT_SPANS.strip()},
         event_rows AS (
             SELECT
                 'event' AS kind,
                 CAST(CONCAT('event:', e.id) AS CHAR(64)) COLLATE utf8mb4_0900_ai_ci AS id,
                 e.name AS title,
-                GROUP_CONCAT(DISTINCT a.action_name ORDER BY a.action_name ASC SEPARATOR ', ') AS label_en,
-                GROUP_CONCAT(DISTINCT a.ar_action_name ORDER BY a.action_name ASC SEPARATOR ', ') AS label_ar,
-                SUM(l.points + COALESCE(lm.mod_value_sum, 0)) AS points,
-                e.start_datetime AS occurred_at,
-                e.end_datetime AS end_datetime,
+                ac.action_name AS label_en,
+                ac.ar_action_name AS label_ar,
+                SUM(ep.base_points + ep.adjustment) AS points,
+                span.start_datetime AS occurred_at,
+                span.end_datetime AS end_datetime,
                 e.id AS event_id,
                 e.id AS legacy_event_id,
                 CAST(NULL AS CHAR(36)) COLLATE utf8mb4_0900_ai_ci AS bonus_id,
                 CAST(e.location_type AS CHAR(16)) COLLATE utf8mb4_0900_ai_ci AS location_type
             FROM members m
-            JOIN members_logs ml ON m.id = ml.member_id
-            JOIN logs l ON ml.log_id = l.id
-            JOIN events e ON l.event_id = e.id
-            JOIN actions a ON l.action_id = a.id
-            LEFT JOIN log_modifications lm ON l.id = lm.log_id
+            JOIN attendances a ON a.member_id = m.id
+            JOIN event_days d ON d.id = a.event_day_id
+            JOIN events e ON e.id = d.event_id
+            JOIN event_points ep ON ep.event_id = e.id AND ep.recipient = 'attendee'
+            JOIN actions ac ON ac.id = ep.action_id
+            JOIN event_spans span ON span.event_id = e.id
             WHERE m.id = :member_id
                 AND m.deleted_at IS NULL
                 AND e.semester_id = :semester_id
                 AND e.status = 'published'
-            GROUP BY e.id, e.name, e.start_datetime, e.end_datetime, e.location_type
+            GROUP BY e.id, e.name, span.start_datetime, span.end_datetime, e.location_type, ac.action_name, ac.ar_action_name
         ),
         bonus_rows AS (
             SELECT
@@ -136,8 +143,8 @@ def get_member_points_history_semester(session: Session, semester_id: str, membe
                 bg.label_en AS label_en,
                 bg.label_ar AS label_ar,
                 bg.points AS points,
-                COALESCE(e.start_datetime, b.given_at) AS occurred_at,
-                COALESCE(e.end_datetime, b.legacy_end_datetime) AS end_datetime,
+                COALESCE(span.start_datetime, b.given_at) AS occurred_at,
+                COALESCE(span.end_datetime, b.legacy_end_datetime) AS end_datetime,
                 b.event_id AS event_id,
                 COALESCE(b.event_id, b.legacy_id) AS legacy_event_id,
                 CONVERT(b.id USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS bonus_id,
@@ -147,6 +154,7 @@ def get_member_points_history_semester(session: Session, semester_id: str, membe
             JOIN bonus_grants bg ON bg.id = bgr.bonus_grant_id
             JOIN bonuses b ON b.id = bg.bonus_id
             LEFT JOIN events e ON e.id = b.event_id
+            LEFT JOIN event_spans span ON span.event_id = e.id
             WHERE m.id = :member_id
                 AND m.deleted_at IS NULL
                 AND COALESCE(e.semester_id, b.semester_id) = :semester_id
@@ -166,30 +174,28 @@ def get_member_points_history_semester(session: Session, semester_id: str, membe
 
 
 def _departments_points_query(monthly: bool) -> str:
-    event_month_filter = " AND e.start_datetime >= :month_start AND e.start_datetime < :month_end" if monthly else ""
+    event_month_filter = (
+        " AND span.start_datetime >= :month_start AND span.start_datetime < :month_end" if monthly else ""
+    )
     bonus_month_filter = (
-        " AND COALESCE(e.start_datetime, b.given_at) >= :month_start"
-        " AND COALESCE(e.start_datetime, b.given_at) < :month_end"
+        " AND COALESCE(span.start_datetime, b.given_at) >= :month_start"
+        " AND COALESCE(span.start_datetime, b.given_at) < :month_end"
         if monthly
         else ""
     )
     return f"""
-        WITH event_pts AS (
+        WITH {_EVENT_SPANS.strip()},
+        event_pts AS (
             SELECT
-                dl.department_id AS department_id,
-                SUM((l.points + COALESCE(m.bonus, 0)) - COALESCE(m.discount, 0)) AS pts
-            FROM departments_logs dl
-            JOIN logs l ON l.id = dl.log_id
-            JOIN events e ON e.id = l.event_id
-            LEFT JOIN (
-                SELECT modifications.log_id AS log_id,
-                    SUM(CASE WHEN modifications.type = 'bonus' THEN COALESCE(modifications.value, 0) ELSE 0 END) AS bonus,
-                    SUM(CASE WHEN modifications.type = 'discount' THEN COALESCE(modifications.value, 0) ELSE 0 END) AS discount
-                FROM modifications
-                GROUP BY modifications.log_id
-            ) m ON m.log_id = l.id
-            WHERE e.semester_id = :semester_id AND e.status = 'published'{event_month_filter}
-            GROUP BY dl.department_id
+                e.department_id AS department_id,
+                SUM(ep.base_points + ep.adjustment) AS pts
+            FROM events e
+            JOIN event_days d ON d.event_id = e.id
+            JOIN event_points ep ON ep.event_id = e.id AND ep.recipient = 'department'
+            JOIN event_spans span ON span.event_id = e.id
+            WHERE e.semester_id = :semester_id AND e.status = 'published'
+              AND e.department_id IS NOT NULL{event_month_filter}
+            GROUP BY e.department_id
         ),
         bonus_pts AS (
             SELECT
@@ -199,6 +205,7 @@ def _departments_points_query(monthly: bool) -> str:
             JOIN bonus_grants bg ON bg.id = bgr.bonus_grant_id
             JOIN bonuses b ON b.id = bg.bonus_id
             LEFT JOIN events e ON e.id = b.event_id
+            LEFT JOIN event_spans span ON span.event_id = e.id
             WHERE bgr.department_id IS NOT NULL
               AND COALESCE(e.semester_id, b.semester_id) = :semester_id
               AND COALESCE(e.status, b.legacy_status) = 'published'{bonus_month_filter}
@@ -257,38 +264,31 @@ def get_department_points_by_id_semester(session: Session, semester_id: str, dep
 
 def get_department_points_history_semester(session: Session, semester_id: str, department_id: int) -> list[dict]:
     """Unified chronological history of published event actions and public bonuses for one department."""
-    statement = text("""
-        WITH log_modifications AS (
-            SELECT mo.log_id AS log_id,
-                SUM(CASE WHEN mo.type = 'discount' THEN -(ABS(COALESCE(mo.value, 0)))
-                         WHEN mo.type = 'bonus' THEN ABS(COALESCE(mo.value, 0))
-                         ELSE COALESCE(mo.value, 0) END) AS mod_value_sum
-            FROM modifications mo
-            GROUP BY mo.log_id
-        ),
+    statement = text(f"""
+        WITH {_EVENT_SPANS.strip()},
         event_rows AS (
             SELECT
                 'event' AS kind,
-                CAST(CONCAT('event:', e.id, ':', l.action_id) AS CHAR(64)) COLLATE utf8mb4_0900_ai_ci AS id,
+                CAST(CONCAT('event:', e.id, ':', ep.action_id) AS CHAR(64)) COLLATE utf8mb4_0900_ai_ci AS id,
                 e.name AS title,
-                a.action_name AS label_en,
-                a.ar_action_name AS label_ar,
-                SUM(l.points + COALESCE(lm.mod_value_sum, 0)) AS points,
-                e.start_datetime AS occurred_at,
-                e.end_datetime AS end_datetime,
+                ac.action_name AS label_en,
+                ac.ar_action_name AS label_ar,
+                SUM(ep.base_points + ep.adjustment) AS points,
+                span.start_datetime AS occurred_at,
+                span.end_datetime AS end_datetime,
                 e.id AS event_id,
                 e.id AS legacy_event_id,
                 CAST(NULL AS CHAR(36)) COLLATE utf8mb4_0900_ai_ci AS bonus_id,
                 CAST(e.location_type AS CHAR(16)) COLLATE utf8mb4_0900_ai_ci AS location_type
-            FROM departments_logs dl
-            JOIN logs l ON l.id = dl.log_id
-            JOIN events e ON e.id = l.event_id
-            JOIN actions a ON a.id = l.action_id
-            LEFT JOIN log_modifications lm ON lm.log_id = l.id
-            WHERE dl.department_id = :department_id
+            FROM events e
+            JOIN event_days d ON d.event_id = e.id
+            JOIN event_points ep ON ep.event_id = e.id AND ep.recipient = 'department'
+            JOIN actions ac ON ac.id = ep.action_id
+            JOIN event_spans span ON span.event_id = e.id
+            WHERE e.department_id = :department_id
                 AND e.semester_id = :semester_id
                 AND e.status = 'published'
-            GROUP BY e.id, e.name, e.start_datetime, e.end_datetime, e.location_type, l.action_id, a.action_name, a.ar_action_name
+            GROUP BY e.id, e.name, span.start_datetime, span.end_datetime, e.location_type, ep.action_id, ac.action_name, ac.ar_action_name
         ),
         bonus_rows AS (
             SELECT
@@ -298,8 +298,8 @@ def get_department_points_history_semester(session: Session, semester_id: str, d
                 bg.label_en AS label_en,
                 bg.label_ar AS label_ar,
                 bg.points AS points,
-                COALESCE(e.start_datetime, b.given_at) AS occurred_at,
-                COALESCE(e.end_datetime, b.legacy_end_datetime) AS end_datetime,
+                COALESCE(span.start_datetime, b.given_at) AS occurred_at,
+                COALESCE(span.end_datetime, b.legacy_end_datetime) AS end_datetime,
                 b.event_id AS event_id,
                 COALESCE(b.event_id, b.legacy_id) AS legacy_event_id,
                 CONVERT(b.id USING utf8mb4) COLLATE utf8mb4_0900_ai_ci AS bonus_id,
@@ -308,6 +308,7 @@ def get_department_points_history_semester(session: Session, semester_id: str, d
             JOIN bonus_grants bg ON bg.id = bgr.bonus_grant_id
             JOIN bonuses b ON b.id = bg.bonus_id
             LEFT JOIN events e ON e.id = b.event_id
+            LEFT JOIN event_spans span ON span.event_id = e.id
             WHERE bgr.department_id = :department_id
                 AND COALESCE(e.semester_id, b.semester_id) = :semester_id
                 AND b.is_public = 1

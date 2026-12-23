@@ -17,6 +17,8 @@ fix: both job functions must re-raise and end up FAILED.
 
 import asyncio
 
+from datetime import datetime
+
 import pytest
 
 from app.DB import email_jobs as job_queries
@@ -39,6 +41,7 @@ from app.routers.email_models import BlastGuaranteedRecipient, BlastSendRequest,
 from app.services import email_jobs
 from app.services.email_recipients import resolve_ad_hoc_recipients
 from app.services.job_tracker import EMAIL_JOB_QUERIES, job_boundary
+from tests.event_support import days
 
 
 def _boom(*args, **kwargs):
@@ -190,8 +193,7 @@ def invited_submission(db_session, seed_refs):
         name="acceptance event",
         location_type=EventsLocationType.ONLINE,
         location="space",
-        start_datetime="2026-06-29 00:00:00",
-        end_datetime="2026-06-29 00:00:00",
+        days=days(datetime(2026, 6, 29), datetime(2026, 6, 29)),
         semester_id=semester_id_on(db_session, "2026-06-29"),
         status=EventsStatus.PUBLISHED,
     )

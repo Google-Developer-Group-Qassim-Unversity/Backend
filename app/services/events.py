@@ -14,12 +14,14 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.DB import event_days
 from app.DB import event_pipeline as pipeline_queries
+from app.DB import event_points as points_queries
 from app.DB import events as events_queries
 from app.DB import forms as form_queries
-from app.DB import logs as log_queries
 from app.DB.schema import (
     EventHistoryAction,
+    EventPointsRecipient,
     EventRequestLocationScope,
     EventRequestStage,
     Events,
@@ -28,10 +30,8 @@ from app.DB.schema import (
     FormRegistrationStatus,
     Forms,
     FormType,
-    Logs,
 )
-from app.exceptions import DataIntegrityError
-from app.routers.models import Form_model, UpdateEventModel, UpdateEventStatus_model, createEvent_model
+from app.routers.models import EventDayInput, Form_model, UpdateEventModel, UpdateEventStatus_model, createEvent_model
 from app.services import event_history, event_lifecycle
 from app.services.event_follow_ups import FollowUps
 from app.services.permissions.dependencies import Caller
@@ -48,10 +48,14 @@ def check_official_event(is_official: int | bool | None, location_type: EventsLo
         )
 
 
+def _sent_days(days: list[EventDayInput]) -> list[event_days.DaySpan]:
+    return event_days.check([event_days.DaySpan(day.starts_at, day.ends_at, day.id) for day in days])
+
+
 def create_full_event(
     session: Session, event_data: createEvent_model, *, responsible_member_id: int, created_by: int
-) -> tuple[Events, Logs]:
-    """Returns the event and its department log (where department points and discounts go).
+) -> Events:
+    """The event with its days, its form, and what a day pays its department and its attendees.
 
     ``responsible_member_id`` is who answers for the event, ``created_by`` who is
     creating it now; the same member on ``POST /events/``, often not in the pipeline.
@@ -63,7 +67,14 @@ def create_full_event(
         event_payload = event_payload.model_copy(
             update={"meeting_url_visibility": "public" if form_type == FormType.NONE else "accepted"}
         )
-    new_event = events_queries.create_event(session, event_payload, responsible_member_id, created_by)
+    days = (
+        _sent_days(event_data.days)
+        if event_data.days is not None
+        else event_days.from_span(event_payload.start_datetime, event_payload.end_datetime)
+    )
+    new_event = events_queries.create_event(
+        session, event_payload, responsible_member_id, created_by, department_id=event_data.department_id, days=days
+    )
     logger.info(
         "Created Event [%s]: %s, responsible member [%s], created by member [%s]",
         new_event.id,
@@ -88,28 +99,20 @@ def create_full_event(
     )
     logger.info(f"Created Form [{new_form.id}] for Event [{new_event.id}]")
 
-    # 3. create logs for event
-    department_log = log_queries.create_log(session, new_event.id, event_data.department_action_id)
-    # the member-type Logs row is looked up later by (event_id, action_id) via
-    # get_attendable_logs, not through this reference, so it is create-only here.
-    log_queries.create_log(session, new_event.id, event_data.member_action_id)
-
-    # 4. give department points for each day
-    days = (event_data.event.end_datetime - event_data.event.start_datetime).days + 1
-    for day in range(days):
-        logger.info(f"Giving department {event_data.department_id} points for day [{day + 1}]/[{days}]")
-        log_queries.create_department_log(session, event_data.department_id, department_log.id)
-
+    # 3. what a day pays
+    points_queries.set_action(session, new_event.id, EventPointsRecipient.DEPARTMENT, event_data.department_action_id)
+    points_queries.set_action(session, new_event.id, EventPointsRecipient.ATTENDEE, event_data.member_action_id)
     logger.info(
-        f"Created logs for event department: [{event_data.department_action_id}] and member: [{event_data.member_action_id}]"
+        f"Event [{new_event.id}] has [{len(days)}] day(s); department [{event_data.department_id}] is paid for action "
+        f"[{event_data.department_action_id}], attendees for [{event_data.member_action_id}]"
     )
-    return new_event, department_log
+    return new_event
 
 
 def update_full_event(
     session: Session, event_id: int, event_data: UpdateEventModel, caller: Caller
 ) -> tuple[Events, FollowUps]:
-    """Update an event, its action logs, points, history, and any linked pipeline request.
+    """Update an event, its days, what they pay, history, and any linked pipeline request.
 
     Holds ``booking_lock`` through ``session.commit()`` when moving dates of a
     published pipeline event. Returns ``(updated_event, follow_ups)`` for
@@ -125,7 +128,7 @@ def update_full_event(
 
     # 1. Validate event dates and official eligibility early before locking
     check_official_event(event_data.event.is_official, event_data.event.location_type)
-    if event_data.event.end_datetime < event_data.event.start_datetime:
+    if event_data.days is None and event_data.event.end_datetime < event_data.event.start_datetime:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="End datetime must be after start datetime. For overnight events, the end date should be the next day.",
@@ -142,8 +145,13 @@ def update_full_event(
             detail="Official events must be on-site at the university (off-campus events cannot be marked official)",
         )
     is_linked_published = linked_request is not None and linked_request.stage == EventRequestStage.PUBLISHED
-    new_start_date = event_data.event.start_datetime.date()
-    new_end_date = event_data.event.end_datetime.date()
+    current = events_queries.get_event_by_id(session, event_id)
+    days = (
+        _sent_days(event_data.days)
+        if event_data.days is not None
+        else event_days.planned(current, event_data.event.start_datetime, event_data.event.end_datetime)
+    )
+    new_start_date, new_end_date = days[0].starts_at.date(), days[-1].starts_at.date()
     dates_moving = bool(
         linked_request is not None
         and is_linked_published
@@ -173,13 +181,12 @@ def update_full_event(
         existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
         before = event_history.snapshot(existing) if existing else {}
         push_before = push_cases.event_state(existing) if existing else {}
-        attendance_log = log_queries.get_attendable_logs(session, event_id)
-        attendance_before = log_queries.get_log_points(session, attendance_log.id) if attendance_log else None
+        attendance_before = points_queries.attendance_points(session, event_id)
         if event_data.legacy_status is not None and existing is not None:
             # An old app build sent the old status back: keep the event's own.
             event_data.event.status = existing.status.value
         updated_event = events_queries.update_event(
-            session, event_id, event_data.event, keep_meeting_url=keep_meeting_url
+            session, event_id, event_data.event, days, keep_meeting_url=keep_meeting_url
         )
         assert updated_event != -1, f"Event with id [{event_id}] hit an IntegrityError while updating."
 
@@ -188,111 +195,39 @@ def update_full_event(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
         logger.info(f"Updated Event [{event_id}]: {updated_event.name}")
 
-        # 2. Get all logs for this event
-        logs = log_queries.get_logs_by_event_id(session, event_id)
-        if not logs or len(logs) < 2:
-            logger.error(f"HTTP 500: Event [{event_id}] does not have expected logs")
-            raise DataIntegrityError("Event logs not found")
-        logger.info(f"Found [{len(logs)}] logs for event [{event_id}]")
-
-        # 3. Identify department log and member log
-        # Department log has DepartmentsLogs entries, member log doesn't
-        department_log = None
-        member_log = None
-        for log_entry in logs:
-            current_dept_id = log_queries.get_department_id_from_log(session, log_entry.id)
-            if current_dept_id is not None:
-                department_log = log_entry
-            else:
-                member_log = log_entry
-
-        if not department_log or not member_log:
-            logger.error(f"HTTP 500: Could not identify department and member logs for event [{event_id}]")
-            raise DataIntegrityError("Could not identify logs")
-
-        points_before = {
-            "department_action_id": department_log.action_id,
-            "member_action_id": member_log.action_id,
-            "department_id": log_queries.get_department_id_from_log(session, department_log.id),
-        }
-
-        # 4. Actions list: first = department action, second = member action
+        # 2. What a day pays, and who runs it. Actions list: first = department action, second = member action
         department_action = event_data.actions[0]
         member_action = event_data.actions[1]
-        logger.info(f"Department action: [{department_action.action_id}], Member action: [{member_action.action_id}]")
-
-        # 5. Update department log action_id
-        log_queries.update_log_action_id(session, department_log.id, department_action.action_id)
-        logger.info(f"Updated department log [{department_log.id}] action_id to [{department_action.action_id}]")
-
-        # 6. Update member log action_id
-        log_queries.update_log_action_id(session, member_log.id, member_action.action_id)
-        logger.info(f"Updated member log [{member_log.id}] action_id to [{member_action.action_id}]")
-
-        # 7. Handle department_id and/or days change
-        current_dept_id = log_queries.get_department_id_from_log(session, department_log.id)
-        new_dept_id = department_action.department_id
-        current_dept_logs_count = log_queries.get_department_logs_count(session, department_log.id)
-
-        new_days = (updated_event.end_datetime - updated_event.start_datetime).days + 1
-
-        logger.info(
-            f"Current: dept_id=[{current_dept_id}], days=[{current_dept_logs_count}]. New: dept_id=[{new_dept_id}], days=[{new_days}]"
+        department_points = points_queries.get(session, event_id, EventPointsRecipient.DEPARTMENT)
+        member_points = points_queries.get(session, event_id, EventPointsRecipient.ATTENDEE)
+        points_before = {
+            "department_action_id": department_points.action_id if department_points else None,
+            "member_action_id": member_points.action_id if member_points else None,
+            "department_id": updated_event.department_id,
+        }
+        points_queries.set_action(session, event_id, EventPointsRecipient.DEPARTMENT, department_action.action_id)
+        member_points = points_queries.set_action(
+            session, event_id, EventPointsRecipient.ATTENDEE, member_action.action_id
         )
-
-        # if Department changed - delete all and recreate
-        if new_dept_id is not None and current_dept_id != new_dept_id:
-            logger.info(f"Department changed from [{current_dept_id}] to [{new_dept_id}]")
-
-            deleted_count = log_queries.delete_department_logs_by_log_id(session, department_log.id)
-            logger.info(f"Deleted [{deleted_count}] old department logs for log [{department_log.id}]")
-
-            for _ in range(new_days):
-                log_queries.create_department_log(session, new_dept_id, department_log.id)
-            logger.info(f"Created [{new_days}] department logs for new department [{new_dept_id}]")
-
-        # if Same department but days changed
-        elif current_dept_logs_count != new_days:
-            dept_id_to_use = new_dept_id if new_dept_id is not None else current_dept_id
-            if dept_id_to_use is None:
-                raise DataIntegrityError(
-                    f"Log [{department_log.id}] has no department id and none was provided in the update"
-                )
-
-            # if days increased - add more department logs
-            if new_days > current_dept_logs_count:
-                days_to_add = new_days - current_dept_logs_count
-                logger.info(
-                    f"Days increased from [{current_dept_logs_count}] to [{new_days}], adding [{days_to_add}] department logs"
-                )
-                for _ in range(days_to_add):
-                    log_queries.create_department_log(session, dept_id_to_use, department_log.id)
-            # if Days decreased - remove some department logs
-            else:
-                days_to_remove = current_dept_logs_count - new_days
-                logger.info(
-                    f"Days decreased from [{current_dept_logs_count}] to [{new_days}], removing [{days_to_remove}] department logs"
-                )
-                log_queries.delete_n_department_logs(session, department_log.id, days_to_remove)
-
+        if department_action.department_id is not None:
+            updated_event.department_id = department_action.department_id
         if event_data.attendance_points is not None:
-            attendance_log = log_queries.get_attendable_logs(session, event_id)
-            if attendance_log is None:
-                raise HTTPException(status_code=400, detail="Event has no attendable log")
-            log_queries.set_log_points(session, attendance_log, event_data.attendance_points)
+            member_points.adjustment = event_data.attendance_points - member_points.base_points
+        session.flush()
 
         changed = event_history.changes(before, event_history.snapshot(updated_event))
         if event_data.attendance_points is not None:
             changed |= event_history.changes(
                 {"attendance_points": attendance_before}, {"attendance_points": event_data.attendance_points}
             )
-        if points_before:
-            points_after = {
-                "department_action_id": event_data.actions[0].action_id,
-                "member_action_id": event_data.actions[1].action_id,
-                "department_id": event_data.actions[0].department_id or points_before["department_id"],
-            }
-            changed |= event_history.changes(points_before, points_after)
+        changed |= event_history.changes(
+            points_before,
+            {
+                "department_action_id": department_action.action_id,
+                "member_action_id": member_action.action_id,
+                "department_id": updated_event.department_id,
+            },
+        )
         recorded = (
             event_history.record(session, updated_event, EventHistoryAction.EDITED, member, changed)
             if changed
@@ -360,8 +295,8 @@ def update_event_status(
             event_pipeline.check_bookable(
                 session,
                 caller,
-                event.start_datetime.date(),
-                event.end_datetime.date(),
+                event.days[0].starts_at.date(),
+                event.days[-1].starts_at.date(),
                 linked_request.id,
                 booking_rules=False,
             )

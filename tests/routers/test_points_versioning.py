@@ -1,15 +1,15 @@
 """GDG-25: editing an action's points changes new events only, never past ones.
 
-Each log keeps its own copy of the action's points (``logs.points``), taken when
-the log is created or its action changes, and every points read uses it.
+Each event keeps its own copy of the action's points (``event_points.base_points``), taken when
+the action is chosen, and every points read uses it.
 """
 
 import pytest
 from sqlalchemy import select
 
-from app.DB import logs as log_queries, points as point_queries
-from app.DB.schema import Actions, Events, Logs
-from app.services import event_points
+from app.DB import event_points as event_points_queries, points as point_queries
+from app.DB.schema import Actions, EventPointsRecipient, Events
+from tests.event_support import attend
 from tests.factories import make_create_event_payload, make_event
 from tests.utils import assert_2xx
 
@@ -29,8 +29,7 @@ def _set_action_points(client, action_id, points):
 
 
 def _attend(db_session, seed_refs, event_id, member_id):
-    student, _ = event_points.point_logs(db_session, db_session.get(Events, event_id))
-    log_queries.create_member_log(db_session, member_id, student.id)
+    attend(db_session, db_session.get(Events, event_id), member_id)
     db_session.commit()
 
 
@@ -98,18 +97,18 @@ def test_adjustments_on_a_past_event_build_on_its_own_points(super_admin_client,
 
 def test_resaving_the_same_action_keeps_the_snapshot(super_admin_client, db_session, seed_refs):
     event_id = _create_event(super_admin_client, seed_refs, "Re-saved")
-    student, _ = event_points.point_logs(db_session, db_session.get(Events, event_id))
-    old_points = student.points
+    old_points = seed_refs.member_action.points
     _set_action_points(super_admin_client, seed_refs.member_action.id, old_points + 10)
     db_session.expire_all()
 
-    log_queries.update_log_action_id(db_session, student.id, seed_refs.member_action.id)
-    assert db_session.get(Logs, student.id).points == old_points
+    row = event_points_queries.set_action(
+        db_session, event_id, EventPointsRecipient.ATTENDEE, seed_refs.member_action.id
+    )
+    assert row.base_points == old_points
 
 
 def test_moving_an_event_to_another_action_takes_that_actions_points(super_admin_client, db_session, seed_refs):
     event_id = _create_event(super_admin_client, seed_refs, "Tier changed")
-    student, _ = event_points.point_logs(db_session, db_session.get(Events, event_id))
     other = db_session.scalar(
         select(Actions).where(
             Actions.action_type == seed_refs.member_action.action_type, Actions.id != seed_refs.member_action.id
@@ -120,6 +119,5 @@ def test_moving_an_event_to_another_action_takes_that_actions_points(super_admin
         db_session.add(other)
         db_session.flush()
 
-    log_queries.update_log_action_id(db_session, student.id, other.id)
-    log = db_session.get(Logs, student.id)
-    assert (log.action_id, log.points) == (other.id, other.points)
+    row = event_points_queries.set_action(db_session, event_id, EventPointsRecipient.ATTENDEE, other.id)
+    assert (row.action_id, row.base_points) == (other.id, other.points)

@@ -1,5 +1,6 @@
 """Migration test for a7b8c9d0e1f2: fake events, real-event custom logs, penalties, and pushes."""
 
+from collections import Counter
 from datetime import datetime
 import json
 
@@ -8,15 +9,13 @@ from alembic.config import Config
 import pytest
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import Session
-
-from app.DB import points
 
 from app.DB.main import _build_connect_args
 from tests.conftest import _drill_server_root
 
 BEFORE = "f6a7b8c9d0e1"
 AFTER = "a7b8c9d0e1f2"
+LAST_WITH_LOGS = "f6a7b8c9d020"
 
 
 def _legacy_totals(conn):
@@ -45,18 +44,29 @@ def _legacy_totals(conn):
 
 
 def _current_totals(conn):
-    totals = {}
-    semester_ids = conn.execute(text("SELECT id FROM semesters")).scalars().all()
-    with Session(bind=conn) as session:
-        for semester_id in semester_ids:
-            members = points.get_members_points_semester(session, semester_id)
-            departments = points.get_departments_points_semester(session, semester_id)
-            for recipient, rows in (("member", members), ("department", departments)):
-                for row in rows:
-                    total = int(row["total_points"])
-                    if total:
-                        totals[recipient, semester_id, row[f"{recipient}_id"]] = total
-    return totals
+    """Every total between this migration and b9c0d1e2f3a4: logs worth ``logs.points``, plus bonuses."""
+    totals = Counter()
+    for recipient in ("member", "department"):
+        rows = conn.execute(
+            text(f"""
+            SELECT e.semester_id, r.{recipient}_id, l.points + COALESCE((
+                SELECT SUM(CASE WHEN type = 'discount' THEN -CAST(value AS SIGNED) ELSE CAST(value AS SIGNED) END)
+                FROM modifications WHERE log_id = l.id
+            ), 0)
+            FROM {recipient}s_logs r JOIN logs l ON l.id = r.log_id JOIN events e ON e.id = l.event_id
+            WHERE e.status = 'published'
+            UNION ALL
+            SELECT COALESCE(e.semester_id, b.semester_id), r.{recipient}_id, g.points
+            FROM bonus_grant_recipients r
+            JOIN bonus_grants g ON g.id = r.bonus_grant_id
+            JOIN bonuses b ON b.id = g.bonus_id
+            LEFT JOIN events e ON e.id = b.event_id
+            WHERE r.{recipient}_id IS NOT NULL AND COALESCE(e.status, b.legacy_status) = 'published'
+        """)
+        )
+        for semester_id, recipient_id, points in rows:
+            totals[recipient, semester_id, recipient_id] += int(points)
+    return {key: total for key, total in totals.items() if total}
 
 
 def test_bonuses_migration_preserves_points_pushes_and_penalties(downgrade_drill_database_url, monkeypatch):
@@ -173,8 +183,8 @@ def test_bonuses_migration_preserves_points_pushes_and_penalties(downgrade_drill
                 ("department", next_semester, 91): 10,
             }
 
-        # Head, not AFTER: _current_totals runs today's points queries, which read logs.points (GDG-25).
-        command.upgrade(config, "head")
+        # The last revision with logs, not AFTER: _current_totals reads logs.points (GDG-25).
+        command.upgrade(config, LAST_WITH_LOGS)
 
         with engine.connect() as conn:
             assert _current_totals(conn) == before
@@ -286,12 +296,10 @@ def test_bonuses_migration_preserves_points_pushes_and_penalties(downgrade_drill
                 {"type": "custom", "log_id": 100},
                 {"type": "custom", "log_id": 104},
             ]
-        # Head, not AFTER: _current_totals runs today's points queries, which read logs.points (GDG-25).
-        command.upgrade(config, "head")
+        # The last revision with logs, not AFTER: _current_totals reads logs.points (GDG-25).
+        command.upgrade(config, LAST_WITH_LOGS)
         with engine.connect() as conn:
             assert _current_totals(conn) == before
-        command.upgrade(config, "head")
-        command.check(config)
     finally:
         engine.dispose()
         with root_engine.begin() as conn:
@@ -402,8 +410,8 @@ def test_bonuses_migration_handles_email_jobs_real_none_events_and_detached_requ
             before = _legacy_totals(conn)
             assert before == {("member", sem_id, 91): 7, ("department", sem_id, 91): 50, ("department", sem_id, 92): 10}
 
-        # Head, not AFTER: _current_totals runs today's points queries, which read logs.points (GDG-25).
-        command.upgrade(config, "head")
+        # The last revision with logs, not AFTER: _current_totals reads logs.points (GDG-25).
+        command.upgrade(config, LAST_WITH_LOGS)
 
         with engine.connect() as conn:
             assert _current_totals(conn) == before

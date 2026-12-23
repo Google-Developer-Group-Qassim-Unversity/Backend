@@ -37,7 +37,7 @@ prefixed with the environment.
 """
 
 import logging
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from fastapi import BackgroundTasks
@@ -207,9 +207,8 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
     tasks = {task.team: task for task in request.tasks}
     if event is not None:
         title = event.name
-        start, end = event.start_datetime, event.end_datetime
-        first_day, last_day = start.date(), end.date()
-        daily = (start.time(), end.time())
+        dates = [day.starts_at.date() for day in event.days]
+        daily = (event.days[0].starts_at.time(), event.days[0].ends_at.time())
         location = event.location if event.location and event.location != "-" else None
         meet_link = event.meeting_url
         modes = request.day_modes
@@ -221,7 +220,9 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
         ):
             return None
         title = request.title
-        first_day, last_day = request.start_date, request.end_date
+        dates = [
+            request.start_date + timedelta(days=i) for i in range((request.end_date - request.start_date).days + 1)
+        ]
         confirmed = _logistics(request, tasks.get(PipelineTeam.LOGISTICS))
         daily = (confirmed.daily_start_time, confirmed.daily_end_time)
         location = " · ".join(p.strip() for p in (confirmed.venue, confirmed.room) if p and p.strip()) or None
@@ -238,7 +239,7 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
         "source": {"title": "GDG Qassim admin", "url": request_link(request)},
         "extendedProperties": {"private": {"request_id": request.id}},
         "reminders": {"useDefault": False, "overrides": []},
-        **when(first_day, last_day, *daily),
+        **when(dates, *daily),
     }
     if location:
         body["location"] = location
@@ -254,18 +255,32 @@ def _logistics(request: EventRequests, task: EventRequestTasks | None) -> event_
     return event_deliverables.logistics_prefill(request, task.brief if task else None)
 
 
-def when(first_day, last_day, start: time | None, end: time | None) -> dict[str, Any]:
-    """All day over the dates, or the daily times on each of them (wall-clock Riyadh)."""
+def when(dates: list[date], start: time | None, end: time | None) -> dict[str, Any]:
+    """All day on the dates, or the daily times on each of them (wall-clock Riyadh)."""
+    first_day, last_day = dates[0], dates[-1]
+    one_run = (last_day - first_day).days + 1 == len(dates)
     if start is None or end is None or end <= start:
-        return {"start": {"date": first_day.isoformat()}, "end": {"date": (last_day + timedelta(days=1)).isoformat()}}
+        if one_run:
+            return {
+                "start": {"date": first_day.isoformat()},
+                "end": {"date": (last_day + timedelta(days=1)).isoformat()},
+            }
+        others = ",".join(f"{day:%Y%m%d}" for day in dates[1:])
+        return {
+            "start": {"date": first_day.isoformat()},
+            "end": {"date": (first_day + timedelta(days=1)).isoformat()},
+            "recurrence": [f"RDATE;VALUE=DATE:{others}"],
+        }
     zone = str(CLUB_TIMEZONE)
-    days = (last_day - first_day).days + 1
     timed: dict[str, Any] = {
         "start": {"dateTime": datetime.combine(first_day, start).isoformat(), "timeZone": zone},
         "end": {"dateTime": datetime.combine(first_day, end).isoformat(), "timeZone": zone},
     }
-    if days > 1:
-        timed["recurrence"] = [f"RRULE:FREQ=DAILY;COUNT={days}"]
+    if not one_run:
+        others = ",".join(f"{datetime.combine(day, start):%Y%m%dT%H%M%S}" for day in dates[1:])
+        timed["recurrence"] = [f"RDATE;TZID={zone}:{others}"]
+    elif len(dates) > 1:
+        timed["recurrence"] = [f"RRULE:FREQ=DAILY;COUNT={len(dates)}"]
     return timed
 
 

@@ -15,7 +15,6 @@ from app.DB.schema import Base
 LEGACY_INTEGER_IDS = {
     "actions",
     "departments",
-    "departments_logs",
     "email_jobs",
     "email_logs",
     "email_templates",
@@ -23,11 +22,8 @@ LEGACY_INTEGER_IDS = {
     "form_access_grants",
     "form_sync_jobs",
     "forms",
-    "logs",
     "member_profiles",
     "members",
-    "members_logs",
-    "modifications",
     "submissions",
 }
 

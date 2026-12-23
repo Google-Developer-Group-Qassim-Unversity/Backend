@@ -3,17 +3,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.DB.schema import AttendanceFeedback, Logs, Members, MembersLogs
-
-
-def has_member_attended_event(session: Session, event_id: int, member_id: int) -> bool:
-    row = session.scalar(
-        select(MembersLogs.id)
-        .join(Logs, Logs.id == MembersLogs.log_id)
-        .where(Logs.event_id == event_id, MembersLogs.member_id == member_id)
-        .limit(1)
-    )
-    return row is not None
+from app.DB.schema import AttendanceFeedback, Members
 
 
 def get_member_feedback(session: Session, event_id: int, member_id: int) -> AttendanceFeedback | None:

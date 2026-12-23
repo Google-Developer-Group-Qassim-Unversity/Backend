@@ -11,6 +11,7 @@ import datetime
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.DB import event_days
 from app.DB.schema import EventHistory, EventHistoryAction, Events, Members
 
 # What an edit compares. The edit form also sends the status, so a status
@@ -24,6 +25,7 @@ EDITED_FIELDS = (
     "location",
     "start_datetime",
     "end_datetime",
+    "separate_days",
     "image_url",
     "is_official",
     "semester_id",
@@ -38,8 +40,18 @@ def _plain(value):
     return value
 
 
+def separate_days(event: Events) -> list[str] | None:
+    """The event's days as "start/end", when its start and end do not already say them; None when they do."""
+    days = event_days.spans(event)
+    if event_days.follow_each_other(days):
+        return None
+    return [f"{day.starts_at.isoformat()}/{day.ends_at.isoformat()}" for day in days]
+
+
 def snapshot(event: Events, fields=EDITED_FIELDS) -> dict:
-    return {field: _plain(getattr(event, field)) for field in fields}
+    return {
+        field: separate_days(event) if field == "separate_days" else _plain(getattr(event, field)) for field in fields
+    }
 
 
 def changes(before: dict, after: dict) -> dict:

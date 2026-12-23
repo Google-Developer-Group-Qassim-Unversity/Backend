@@ -6,7 +6,6 @@ from app.config import config
 from app.DB import emails as email_queries
 from app.DB.main import db_session
 from app.DB.schema import EmailLogsFromAddress, Events
-from app.helpers import get_effective_date
 
 logger = logging.getLogger(__name__)
 
@@ -16,12 +15,13 @@ def _personalize(text: str, name: str, event_name: str) -> str:
 
 
 def format_event_date(event: Events) -> str:
-    start_effective = get_effective_date(event.start_datetime, config.ATTENDANCE_EARLY_HOURS_THRESHOLD)
-    end_effective = get_effective_date(event.end_datetime, config.ATTENDANCE_EARLY_HOURS_THRESHOLD)
-    days = (end_effective - start_effective).days
-    if days == 0:
-        return start_effective.strftime("%Y-%m-%d")
-    return f"{start_effective.strftime('%Y-%m-%d')} - {end_effective.strftime('%Y-%m-%d')}"
+    """The event's dates as a certificate prints them: one, "first - last" for days in a row, or each of them."""
+    dates = [day.starts_at.date() for day in event.days]
+    if len(dates) == 1:
+        return dates[0].isoformat()
+    if (dates[-1] - dates[0]).days + 1 == len(dates):
+        return f"{dates[0].isoformat()} - {dates[-1].isoformat()}"
+    return ", ".join(day.isoformat() for day in dates)
 
 
 def get_from_address() -> EmailLogsFromAddress:

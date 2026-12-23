@@ -11,9 +11,10 @@ The repos sit side by side; `Admin/lib/api.ts` means that file in the sibling re
 - A merge to `dev` deploys **staging** (`api-dev.gdg-q.com`, database `scores_staging`, Infisical
   `staging`); a merge to `main` deploys **production** (`refactor.albrrak773.com`, database `scores`,
   Infisical `prod`). `docs/STAGING.md` has the full table.
-- The deploy runs `alembic upgrade head` on that environment's database before it swaps the release,
-  so a failed migration stops the deploy and the old release keeps serving. After the swap there is no
-  fallback: if the new release fails its smoke test, that environment is down until a fix deploys.
+- When a release has a migration, the deploy stops the API, runs `alembic upgrade head` on that
+  environment's database, then swaps the release and starts it: every migration is a short outage. If the
+  migration fails, the deploy starts the old release again. After the swap there is no fallback: if the
+  new release fails its smoke test, that environment is down until a fix deploys.
   Nobody runs migrations against staging or prod by hand.
 - Local `poe dev` uses Infisical `dev`, whose database is a local MySQL (`scores-local`), never staging.
 - Staging and local dev redirect every email away from real members (`app/services/email_redirect.py`).
@@ -88,8 +89,8 @@ dry-run a data migration against a local copy of staging before merging.
 
 ## Gotchas
 
-- `app/DB/logs.py` and `app/routers/action.py` hardcode production `actions` ids. They are wrong in every
-  other database. Read `docs/HARDCODED_ACTION_IDS.md` before touching events, attendance or actions.
+- An event is on the days it stores (`event_days`), never on the dates between its start and end, which are
+  calculated. Read `docs/EVENT_DAYS.md` before touching event dates, attendance or points.
 - The Website caches public data (30 s on its server, 60 s in the browser). After committing a change to
   points, events, members or semesters, call one of the best-effort helpers in `app/leaderboard_cache.py`
   (`refresh_attendance_points_cache()` for points, as `attendance.py` and `bonuses.py` do;

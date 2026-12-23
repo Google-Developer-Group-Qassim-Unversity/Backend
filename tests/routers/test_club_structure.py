@@ -1,6 +1,6 @@
 """The club structure per semester, through the HTTP boundary with the real guards."""
 
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -13,12 +13,10 @@ from app.DB.schema import (
     ClubMembershipChanges,
     ClubMemberships,
     Departments,
-    DepartmentsLogs,
     DepartmentsType,
     Events,
     EventsLocationType,
     EventsStatus,
-    Logs,
     Members,
     SemesterDepartments,
     Semesters,
@@ -32,6 +30,7 @@ from app.services.permissions.access import Access
 from app.services.permissions.dependencies import get_access
 from tests.access_doubles import ADMIN, POINTS_ADMIN, SUPER_ADMIN
 from tests.factories import make_member
+from tests.event_support import days, pay_department
 
 PREFIX = "/club-structure"
 SETTINGS = {
@@ -416,18 +415,13 @@ def test_a_department_with_points_stays_in_the_semester(sign_in, club, db_sessio
         name="Workshop",
         location_type=EventsLocationType.ON_SITE,
         location="Hall",
-        start_datetime="2026-07-01 10:00:00",
-        end_datetime="2026-07-01 12:00:00",
+        days=days(datetime(2026, 7, 1, 10), datetime(2026, 7, 1, 12)),
         status=EventsStatus.PUBLISHED,
         semester_id=club.semester.id,
     )
     db_session.add(event)
     db_session.flush()
-    log = Logs(action_id=seed_refs.dept_action.id, event_id=event.id, points=seed_refs.dept_action.points)
-    db_session.add(log)
-    db_session.flush()
-    db_session.add(DepartmentsLogs(department_id=club.design.id, log_id=log.id))
-    db_session.flush()
+    pay_department(db_session, event, seed_refs.dept_action, club.design.id)
     response = sign_in().delete(scope(club))
     assert response.status_code == 409
     assert "points" in response.json()["detail"]

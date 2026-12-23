@@ -8,7 +8,7 @@ from app.DB import (
     forms as form_queries,
     recommendations as rec_queries,
     submissions as submission_queries,
-    logs as log_queries,
+    event_points as points_queries,
 )
 
 from app.routers.models import (
@@ -298,7 +298,6 @@ def get_event_details(event_id: int, session: DB):
     # never attached onto the event object, so only a code path that asks for
     # the whole set can ever return it (a serializer reading the event row
     # sees published rows only, or none).
-    attendance_log = log_queries.get_attendable_logs(session, event_id)
     local_now = event_lifecycle.riyadh_now()
     event_lifecycle.attach_event_phase(event, local_now)
     form = session.scalar(select(Forms).where(Forms.event_id == event_id))
@@ -307,7 +306,7 @@ def get_event_details(event_id: int, session: DB):
     return {
         "event": event,
         "form": form,
-        "attendance_points": log_queries.get_log_points(session, attendance_log.id) if attendance_log else None,
+        "attendance_points": points_queries.attendance_points(session, event_id),
         "actions": actions,
         "responsible": _person(event.responsible_member),
         "created_by": _person(event.creator),
@@ -337,9 +336,10 @@ def update_event_points(
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     before = event_points.snapshot(session, event)
-    student, department = event_points.point_logs(session, event)
-    log_queries.set_log_adjustment(session, student, data.student_adjustment)
-    log_queries.set_log_adjustment(session, department, data.department_adjustment)
+    student, department = event_points.rates(session, event)
+    student.adjustment = data.student_adjustment
+    department.adjustment = data.department_adjustment
+    session.flush()
     after = event_points.snapshot(session, event)
     changed = event_history.changes(
         {"student_adjustment": before.student.adjustment, "department_adjustment": before.department.adjustment},
@@ -373,7 +373,7 @@ def create_event(
     events_service.check_official_event(event_data.event.is_official, event_data.event.location_type)
     try:
         logger.info("Member [%s] creating New Event and Associated Form", member.id)
-        new_event, _ = create_full_event(session, event_data, responsible_member_id=member.id, created_by=member.id)
+        new_event = create_full_event(session, event_data, responsible_member_id=member.id, created_by=member.id)
         event_history.record(
             session,
             new_event,

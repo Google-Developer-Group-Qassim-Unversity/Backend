@@ -509,8 +509,8 @@ def test_amending_a_published_request_keeps_events_page_edits_it_did_not_touch(p
     ev = publish_ready(pipeline, world)
     # An Events page edit from before the two-way sync existed: the request never heard of it.
     ev.location = "Hall 9"
-    ev.start_datetime = datetime(2026, 7, 23, 16, 0)
-    ev.end_datetime = datetime(2026, 7, 24, 18, 0)
+    for day, date in zip(ev.days, (23, 24), strict=True):
+        day.starts_at, day.ends_at = datetime(2026, 7, date, 16, 0), datetime(2026, 7, date, 18, 0)
     ev.meeting_url = None
     pipeline.session.flush()
 

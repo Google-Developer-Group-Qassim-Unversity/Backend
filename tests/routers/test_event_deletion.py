@@ -4,8 +4,9 @@ from datetime import datetime
 
 from sqlalchemy import select
 
-from app.DB.schema import Events, Forms, Logs, Members, MembersLogs, Submissions, EventContentLinks, EventHistory
+from app.DB.schema import Events, Forms, Members, Submissions, EventContentLinks, EventHistory
 from app.services.event_deletion import resource_filters
+from tests.event_support import attend
 from tests.factories import make_create_event_payload
 from tests.utils import assert_2xx, assert_not_found
 
@@ -15,7 +16,9 @@ def test_inventory_matches_rows_actually_deleted(super_admin_client, db_session,
     event = client.post("/events", json=make_create_event_payload(seed_refs=seed_refs)).json()
     other = client.post("/events", json=make_create_event_payload(seed_refs=seed_refs)).json()
     form = db_session.scalar(select(Forms).where(Forms.event_id == event["id"]))
-    log = db_session.scalar(select(Logs).where(Logs.event_id == event["id"]).order_by(Logs.id))
+    attend(
+        db_session, db_session.get(Events, event["id"]), seed_refs.ahmed.id, recorded_at=datetime(2026, 6, 29, 17, 30)
+    )
     db_session.add_all(
         [
             Submissions(
@@ -27,7 +30,6 @@ def test_inventory_matches_rows_actually_deleted(super_admin_client, db_session,
             Submissions(
                 form_id=form.id, member_id=seed_refs.sara.id, submission_type="none", cancelled_at=datetime(2026, 7, 1)
             ),
-            MembersLogs(log_id=log.id, member_id=seed_refs.ahmed.id, date=datetime(2026, 6, 29)),
             EventContentLinks(
                 event_id=event["id"], label="Slides", url="https://example.com/slides", kind="slides", published=False
             ),
@@ -39,7 +41,7 @@ def test_inventory_matches_rows_actually_deleted(super_admin_client, db_session,
     body = preview.json()
     counts = {row["key"]: row["count"] for row in body["resources"]}
     assert counts["submissions"] == 2
-    assert counts["members_logs"] == 1
+    assert counts["attendances"] == 1
     assert counts["event_content_links"] == 1
     assert body["total"] == 1 + sum(counts.values())
     assert set(counts) == set(resource_filters(event["id"])) - {"events"}
@@ -50,8 +52,9 @@ def test_inventory_matches_rows_actually_deleted(super_admin_client, db_session,
     assert {rows["items"][0]["label"], second["items"][0]["label"]} == {seed_refs.ahmed.name, seed_refs.sara.name}
     assert rows["items"][0]["details"]["submitted_at"] == "2026-06-29T17:30:00"
     assert second["items"][0]["details"]["cancelled_at"] == "2026-07-01T00:00:00"
-    attendance = client.get(f"/events/{event['id']}/deletion-impact/members_logs").json()
-    assert attendance["items"][0]["details"]["date"] == "2026-06-29T00:00:00"
+    attendance = client.get(f"/events/{event['id']}/deletion-impact/attendances").json()
+    assert attendance["items"][0]["label"] == seed_refs.ahmed.name
+    assert attendance["items"][0]["details"]["recorded_at"] == "2026-06-29T17:30:00"
     for resource in counts:
         assert_2xx(client.get(f"/events/{event['id']}/deletion-impact/{resource}"))
     assert_2xx(client.delete(f"/events/{event['id']}"))

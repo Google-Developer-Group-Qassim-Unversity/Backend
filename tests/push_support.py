@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from app.config import reload_settings
 from app.DB.schema import (
+    EventPoints,
     Actions,
     ActionsActionType,
     Events,
@@ -24,7 +25,6 @@ from app.DB.schema import (
     FormRegistrationStatus,
     Forms,
     FormType,
-    Logs,
     MemberDevices,
     MemberNotificationPrefs,
     Members,
@@ -38,6 +38,7 @@ from app.DB.schema import (
 from app.services import event_pipeline_clock
 from app.services.push import apns, delivery
 from tests.utils import semester_id_on
+from tests.event_support import days, pay
 
 KEY_ID = "TESTKEY001"
 
@@ -199,8 +200,7 @@ def make_event(
         name=name,
         location_type=location_type,
         location=location,
-        start_datetime=start,
-        end_datetime=end,
+        days=days(start, end),
         status=status,
         semester_id=semester_id_on(session, end.date().isoformat()),
         created_at=created_at,
@@ -242,17 +242,14 @@ def register(session, event: Events, member: Members, *, accepted: bool = True) 
     return submission
 
 
-def attendance_log(session, event: Events, points: int = 5) -> Logs:
+def pays(session, event: Events, points: int = 5) -> EventPoints:
+    """A day of the event pays each attendee this."""
     action = Actions(
         action_name=f"push test attendance {next(_numbers)}",
         points=points,
         action_type=ActionsActionType.MEMBER,
         ar_action_name="حضور",
-        is_attendable=1,
     )
     session.add(action)
     session.flush()
-    log = Logs(action_id=action.id, event_id=event.id, points=action.points)
-    session.add(log)
-    session.flush()
-    return log
+    return pay(session, event, action)

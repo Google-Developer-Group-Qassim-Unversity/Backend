@@ -25,6 +25,7 @@ from app.services.permissions.catalogue import Perm
 from tests.access_doubles import StaffEverywhere
 from tests.conftest import FAKE_ADMIN_CREDENTIALS, _as
 from tests.utils import assert_2xx, assert_conflict, assert_forbidden, assert_not_found, semester_id_on
+from tests.event_support import days
 
 
 def _make_event_with_form(db_session: Session, date_str: str = "2026-07-15") -> tuple[Events, Forms]:
@@ -33,8 +34,7 @@ def _make_event_with_form(db_session: Session, date_str: str = "2026-07-15") -> 
         name="Summer Workshop",
         location_type=EventsLocationType.ON_SITE,
         location="Hall A",
-        start_datetime=datetime.fromisoformat(f"{date_str}T10:00:00"),
-        end_datetime=datetime.fromisoformat(f"{date_str}T12:00:00"),
+        days=days(datetime.fromisoformat(f"{date_str}T10:00:00"), datetime.fromisoformat(f"{date_str}T12:00:00")),
         status=EventsStatus.PUBLISHED,
         semester_id=sem_id,
     )

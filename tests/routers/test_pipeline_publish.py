@@ -5,16 +5,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select, update
 
-from app.DB.schema import (
-    DepartmentsLogs,
-    EventRequests,
-    EventRequestTasks,
-    Events,
-    Forms,
-    Logs,
-    Modifications,
-    PipelinePenalties,
-)
+from app.DB.schema import EventPoints, EventRequests, EventRequestTasks, Events, Forms, PipelinePenalties
 from tests.pipeline_support import MEET_LINK, book_complete, finish, submit
 
 
@@ -80,8 +71,7 @@ def test_publish_creates_the_event_like_post_events(pipeline, world):
     assert event.level.value == "beginner"
     form = pipeline.session.scalar(select(Forms).where(Forms.event_id == event.id))
     assert form.form_type.value == "registration"
-    logs = pipeline.session.scalars(select(Logs).where(Logs.event_id == event.id)).all()
-    assert {log.action_id for log in logs} == set(world["actions"].values())
+    assert {row.action_id for row in event.points} == set(world["actions"].values())
 
     days = pipeline.client.get("/pipeline/calendar", params={"from": "2026-07-20", "to": "2026-07-21"}).json()["days"]
     assert [d["status"] for d in days] == ["published", "published"]
@@ -117,16 +107,13 @@ def test_a_late_penalty_is_taken_off_once(pipeline, world):
     bonus = pipeline.session.get(Bonuses, grant.bonus_id)
     assert bonus is not None
     assert bonus.event_id == event_id
-    # The event lasts two days, so its department log has a row per day.
+    # The event lasts two days, so its department is paid for each.
     # The penalty sits on its own bonus grant with one recipient row, so it counts once, not twice.
     recipients = pipeline.session.scalars(
         select(BonusGrantRecipients).where(BonusGrantRecipients.bonus_grant_id == grant.id)
     ).all()
     assert [row.department_id for row in recipients] == [world["ai"].id]
-    department_log = pipeline.session.scalar(
-        select(Logs).where(Logs.event_id == event_id, Logs.action_id == world["actions"]["department_action_id"])
-    )
-    assert pipeline.session.scalars(select(Modifications).where(Modifications.log_id == department_log.id)).all() == []
+    assert {row.adjustment for row in pipeline.session.get(Events, event_id).points} == {0}
 
     assert publish(pipeline, world).status_code == 409  # already published: nothing twice
 
@@ -204,7 +191,6 @@ def test_deleting_a_published_event_takes_everything_with_it(pipeline, world):
     assert grant is not None
     bonus = pipeline.session.get(Bonuses, grant.bonus_id)
     assert bonus is not None and bonus.event_id == event_id and bonus.is_public
-    log_ids = pipeline.session.scalars(select(Logs.id).where(Logs.event_id == event_id)).all()
     bonus_id = bonus.id
     grant_id = grant.id
 
@@ -237,8 +223,8 @@ def test_deleting_a_published_event_takes_everything_with_it(pipeline, world):
         ).all()
         == []
     )
-    # Points: the event's department and member rows, and the penalty's bonus grant.
-    assert pipeline.session.scalars(select(DepartmentsLogs).where(DepartmentsLogs.log_id.in_(log_ids))).all() == []
+    # Points: what the event paid, and the penalty's bonus grant.
+    assert pipeline.session.scalars(select(EventPoints).where(EventPoints.event_id == event_id)).all() == []
     assert pipeline.session.get(Bonuses, bonus_id) is None
     assert pipeline.session.get(BonusGrants, grant_id) is None
     assert pipeline.client.get(url).status_code == 404

@@ -10,10 +10,10 @@ from app.DB.schema import (
     ClubMemberships,
     ClubRoles,
     DepartmentRoleLimits,
-    DepartmentsLogs,
     Events,
     EventsStatus,
-    Logs,
+    EventPoints,
+    EventPointsRecipient,
     SemesterDepartments,
 )
 
@@ -168,9 +168,8 @@ def department_has_points(session: Session, semester_id: str, department_id: int
         session.scalar(
             select(
                 exists()
-                .where(DepartmentsLogs.department_id == department_id)
-                .where(Logs.id == DepartmentsLogs.log_id)
-                .where(Events.id == Logs.event_id)
+                .where(Events.department_id == department_id)
+                .where(EventPoints.event_id == Events.id, EventPoints.recipient == EventPointsRecipient.DEPARTMENT)
                 .where(Events.semester_id == semester_id, Events.status == EventsStatus.PUBLISHED)
             )
         )

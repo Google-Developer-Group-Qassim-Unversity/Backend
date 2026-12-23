@@ -68,7 +68,6 @@ def get_all_actions(session: DB):
             usage_count=usage_counts.get(action.id, 0),
             order=action.order,
             is_hidden=bool(action.is_hidden),
-            is_attendable=bool(action.is_attendable),
         )
         for action in actions
     ]
@@ -82,11 +81,7 @@ def get_all_actions(session: DB):
 )
 def create_action(payload: CreateAction_model, session: DB):
     new_action = actions_queries.create_action(
-        session,
-        name=payload.action_name,
-        points=payload.points,
-        type=payload.action_type,
-        is_attendable=payload.is_attendable,
+        session, name=payload.action_name, points=payload.points, type=payload.action_type
     )
     new_action.ar_action_name = payload.ar_action_name
     session.commit()
@@ -109,7 +104,6 @@ def update_action(action_id: int, payload: UpdateAction_model, session: DB):
         action_type=payload.action_type,
         ar_action_name=payload.ar_action_name,
         is_hidden=payload.is_hidden,
-        is_attendable=payload.is_attendable,
     )
     if not updated_action:
         raise HTTPException(status_code=404, detail="Action not found")
@@ -154,7 +148,7 @@ def delete_action(action_id: int, session: DB, replacement_id: Annotated[Optiona
         if not replacement:
             raise HTTPException(status_code=404, detail="Replacement action not found")
 
-        actions_queries.update_logs_action(session, action_id, replacement_id)
+        actions_queries.replace_action(session, action_id, replacement_id)
 
     actions_queries.delete_action_by_id(session, action_id)
     session.commit()

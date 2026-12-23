@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 import pytest
 from sqlalchemy import select
 
-from app.DB import logs as log_queries
+from app.DB import attendances, event_days
 from app.DB.schema import (
     EventContentLinks,
     EventHistory,
@@ -20,7 +20,6 @@ from app.DB.schema import (
     EventsStatus,
     FormRegistrationStatus,
     FormType,
-    MembersLogs,
     PushKind,
     PushNotifications,
     PushStatus,
@@ -32,7 +31,8 @@ from app.services.push import cases, delivery, links, messages, outbox
 from app.services.push.outbox import Push
 from tests.factories import make_create_event_payload
 from tests.factories import make_event as event_body
-from tests.push_support import add_device, attendance_log, deliver, make_event, make_member, register, set_prefs
+from tests.event_support import attend
+from tests.push_support import add_device, pays, deliver, make_event, make_member, register, set_prefs
 from tests.utils import assert_2xx
 
 NAME = "\u2068Intro to ML\u2069"
@@ -65,6 +65,9 @@ def sweep(session, now) -> SweepResult:
 def change(session, event: Events, **values) -> int:
     """Change the event as a route would, record it in its history, then run the trigger the routes run."""
     before = cases.event_state(event)
+    start, end = event.start_datetime, event.end_datetime
+    start, end = values.pop("start_datetime", start), values.pop("end_datetime", end)
+    event_days.replace(session, event, event_days.planned(event, start, end))
     for key, value in values.items():
         setattr(event, key, value)
     session.flush()
@@ -90,12 +93,10 @@ def kicks(monkeypatch):
     return calls
 
 
-def attended(session, event: Events, *members, day: datetime | None = None):
-    log = attendance_log(session, event)
+def attended(session, event: Events, *members, day: int = 1):
+    pays(session, event)
     for member in members:
-        session.add(MembersLogs(member_id=member.id, log_id=log.id, date=day or event.start_datetime))
-    session.flush()
-    return log
+        attend(session, event, member.id, day)
 
 
 # ---------------------------------------------------------------- event_updated
@@ -184,8 +185,7 @@ def test_a_double_submit_pushes_once(db_session, push_on, apns_mock, frozen):
     event = make_event(db_session, start=datetime(2026, 7, 28, 16, 0))
     register(db_session, event, app_user(db_session))
     stale = cases.event_state(event)
-    event.start_datetime = datetime(2026, 7, 28, 17, 0)
-    db_session.flush()
+    event_days.replace(db_session, event, [event_days.spans(event)[0]._replace(starts_at=datetime(2026, 7, 28, 17, 0))])
     for _ in range(2):
         recorded = event_history.record(db_session, event, EventHistoryAction.EDITED, None, {"start": []})
         assert cases.event_changed(db_session, event, stale, recorded.id) == 1
@@ -515,7 +515,7 @@ def test_an_update_for_an_event_that_ended_meanwhile_is_skipped(db_session, push
     event = make_event(db_session, start=datetime(2026, 7, 20, 11, 0), end=datetime(2026, 7, 20, 13, 0))
     register(db_session, event, app_user(db_session))
     assert change(db_session, event, location="Hall 61") == 1
-    event.end_datetime = datetime(2026, 7, 20, 12, 1)  # finished early (a change that queues nothing)
+    event.days[0].ends_at = datetime(2026, 7, 20, 12, 1)  # finished early (a change that queues nothing)
     db_session.commit()
     frozen.advance(minutes=2)
     deliver()
@@ -857,7 +857,7 @@ def test_an_online_day_going_live_tells_registrants_not_checked_in(db_session, p
     for member in (waiting, checked_in):
         register(db_session, event, member)
     register(db_session, event, pending, accepted=False)
-    attended(db_session, event, checked_in, day=datetime(2026, 7, 20, 11, 58))
+    attended(db_session, event, checked_in)
     db_session.commit()
 
     assert sweep(db_session, frozen.now).push_event_live == 1
@@ -897,7 +897,7 @@ def test_checking_in_before_delivery_skips_the_live_push(db_session, push_on, ap
     register(db_session, event, member)
     db_session.commit()
     sweep(db_session, frozen.now)
-    attended(db_session, event, member, day=datetime(2026, 7, 20, 12, 1))
+    attended(db_session, event, member)
     db_session.commit()
     deliver()
     [row] = rows(db_session, PushKind.EVENT_LIVE)
@@ -975,14 +975,14 @@ def test_registering_before_delivery_skips_the_closing_push(db_session, push_on,
 
 def send_certificates(session, event: Events, sent_by) -> None:
     """The certificate job, as ``POST /emails/{event_id}`` runs it after its response."""
-    attendance = log_queries.get_event_attendance(session, event.id, "exclusive_all")
+    attendance = attendances.for_event(session, event, every_day=True)
     email_jobs.send_certificates_by_event_id(event, attendance, "18 July 2026", sent_by.id, event.id)
 
 
 def test_each_certificate_sent_pushes_to_its_member_once(db_session, outbound, push_on, apns_mock, frozen):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
     member, muted = app_user(db_session), app_user(db_session, points=False)
-    attended(db_session, event, member, muted, day=datetime(2026, 7, 18, 16, 30))
+    attended(db_session, event, member, muted)
     db_session.commit()
 
     send_certificates(db_session, event, member)
@@ -1081,7 +1081,7 @@ def test_attendance_recorded_after_the_slides_tells_that_member(
     admin_client, db_session, outbound, push_on, frozen, kicks
 ):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
-    attendance_log(db_session, event)
+    pays(db_session, event)
     late = app_user(db_session)
     recent = EventContentLinks(
         event_id=event.id,
@@ -1118,7 +1118,7 @@ def test_a_draft_published_today_counts_from_today_for_late_attendance(
     admin_client, db_session, outbound, push_on, frozen, kicks
 ):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0))
-    attendance_log(db_session, event)
+    pays(db_session, event)
     late = app_user(db_session)
     db_session.commit()
     draft = add_link(
@@ -1141,7 +1141,7 @@ def test_late_attendance_looks_up_the_content_once_per_request(
     admin_client, db_session, outbound, push_on, frozen, kicks, monkeypatch
 ):
     event = make_event(db_session, start=datetime(2026, 7, 18, 16, 0), end=datetime(2026, 7, 19, 18, 0))
-    attendance_log(db_session, event)
+    pays(db_session, event)
     members = [app_user(db_session), app_user(db_session)]
     db_session.commit()
     calls: list[list[int]] = []
@@ -1188,19 +1188,12 @@ THURSDAY_8PM = datetime(2026, 7, 23, 17, 0)  # 20:00 Riyadh, ISO week 2026-W30, 
 def test_on_thursday_evening_each_member_with_points_gets_their_week(db_session, push_on):
     this_week = make_event(db_session, start=datetime(2026, 7, 21, 16, 0))
     earlier = make_event(db_session, start=datetime(2026, 7, 5, 16, 0))
-    week_log, earlier_log = (
-        attendance_log(db_session, this_week, points=5),
-        attendance_log(db_session, earlier, points=3),
-    )
+    pays(db_session, this_week, points=5)
+    pays(db_session, earlier, points=3)
     busy, steady, muted = app_user(db_session), app_user(db_session), app_user(db_session, points=False)
     app_user(db_session)  # no points
-    for member, log, day in (
-        (busy, week_log, datetime(2026, 7, 21, 16, 30)),
-        (busy, earlier_log, datetime(2026, 7, 5, 16, 30)),
-        (steady, earlier_log, datetime(2026, 7, 5, 16, 30)),
-        (muted, week_log, datetime(2026, 7, 21, 16, 30)),
-    ):
-        db_session.add(MembersLogs(member_id=member.id, log_id=log.id, date=day))
+    for member, event in ((busy, this_week), (busy, earlier), (steady, earlier), (muted, this_week)):
+        attend(db_session, event, member.id)
     db_session.commit()
 
     assert sweep(db_session, THURSDAY_8PM - timedelta(minutes=1)).push_weekly_summaries == 0
@@ -1288,8 +1281,8 @@ def test_editing_a_custom_points_entry_keeps_when_its_points_were_given(
 def test_no_summary_on_other_days_late_at_night_or_between_semesters(db_session, push_on):
     event = make_event(db_session, start=datetime(2026, 7, 21, 16, 0))
     member = app_user(db_session)
-    log = attendance_log(db_session, event)
-    db_session.add(MembersLogs(member_id=member.id, log_id=log.id, date=datetime(2026, 7, 21, 16, 30)))
+    pays(db_session, event)
+    attend(db_session, event, member.id)
     db_session.commit()
     assert sweep(db_session, datetime(2026, 7, 22, 17, 0)).push_weekly_summaries == 0  # Wednesday
     assert sweep(db_session, datetime(2026, 7, 23, 19, 0)).push_weekly_summaries == 0  # 22:00, quiet hours

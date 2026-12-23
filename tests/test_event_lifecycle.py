@@ -21,7 +21,6 @@ from sqlalchemy import create_engine, select, text
 
 from app.DB import club_structure as club_queries
 from app.DB.schema import (
-    DepartmentsLogs,
     EventHistoryAction,
     Events,
     EventsLocationType,
@@ -29,11 +28,9 @@ from app.DB.schema import (
     FormRegistrationStatus,
     Forms,
     FormType,
-    Logs,
     MemberProfiles,
     Members,
     MembersGender,
-    MembersLogs,
     PushKind,
     PushNotifications,
     PushStatus,
@@ -43,6 +40,7 @@ from app.services.pipeline_sweep import run_sweep
 from tests.factories import make_create_event_payload, make_event
 from tests.push_support import add_device, deliver, make_event as make_push_event, make_member
 from tests.utils import assert_2xx, assert_bad_request, assert_conflict, link_google_form, semester_id_on
+from tests.event_support import attend, days, pay, pay_department
 
 
 # ---------------------------------------------------------------- pure helper unit tests
@@ -59,8 +57,7 @@ def _stub_event(
         name="Workshop",
         location_type=EventsLocationType.ON_SITE,
         location="Hall 1",
-        start_datetime=start,
-        end_datetime=end,
+        days=days(start, end),
         status=status,
         semester_id="00000000-0000-0000-0000-000000000000",
     )
@@ -453,9 +450,7 @@ def test_attendance_rejects_non_published_events(
     db_session.add(member)
     db_session.commit()
     token = jwt.encode(
-        {"eventId": event_id, "exp": datetime(2030, 1, 1), "requireAttendanceTimeWindow": False},
-        "test_jwt_secret_for_testing_only",
-        algorithm="HS256",
+        {"eventId": event_id, "exp": datetime(2030, 1, 1)}, "test_jwt_secret_for_testing_only", algorithm="HS256"
     )
     res_qr = clerk_client.post(f"/attendance/{event_id}", params={"token": token})
     assert_bad_request(res_qr)
@@ -469,19 +464,15 @@ def test_cancelled_event_excluded_from_points_member_events_and_club_structure(
         name="Cancelled Workshop",
         location_type=EventsLocationType.ON_SITE,
         location="Hall 1",
-        start_datetime=datetime(2026, 7, 1, 10, 0),
-        end_datetime=datetime(2026, 7, 1, 12, 0),
+        days=days(datetime(2026, 7, 1, 10, 0), datetime(2026, 7, 1, 12, 0)),
         status=EventsStatus.CANCELLED,
         semester_id=semester_id_on(db_session, "2026-07-01"),
     )
     db_session.add(event)
     db_session.flush()
-    dept_log = Logs(action_id=seed_refs.dept_action.id, event_id=event.id, points=seed_refs.dept_action.points)
-    mem_log = Logs(action_id=seed_refs.member_action.id, event_id=event.id, points=seed_refs.member_action.points)
-    db_session.add_all([dept_log, mem_log])
-    db_session.flush()
-    db_session.add(DepartmentsLogs(department_id=seed_refs.dept_business.id, log_id=dept_log.id))
-    db_session.add(MembersLogs(member_id=seed_refs.ahmed.id, log_id=mem_log.id, date=datetime(2026, 7, 1, 11, 0)))
+    pay_department(db_session, event, seed_refs.dept_action, seed_refs.dept_business.id)
+    pay(db_session, event, seed_refs.member_action)
+    attend(db_session, event, seed_refs.ahmed.id)
     db_session.commit()
 
     assert (

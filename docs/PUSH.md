@@ -91,7 +91,7 @@ app keeps the same list): `gdgq://events/{id}`, `gdgq://points/history`,
 | `registration_closing` | 24 hours before an `open` online or on-site event with a `registration` or `google` form starts, if it was already open then; sent within 6 hours of that mark or not at all (sweep) | members with club news on and no submission on the event (a cancelled or partial one counts as one) | `news` | quiet hours; capped; expires at the start |
 | `certificate` | each certificate e-mail sent for an event (`POST /emails/{event_id}`, and `POST /emails/manual-certificate` for a member of an event) | that member | `points` | quiet hours; capped; 7 days |
 | `event_content` | slides or a recording published on an event (`POST /events/{id}/content-links`, a draft link published with `PUT`, `POST /upload/drive-slides/`); `other` links send nothing. Attendance staff record later (scan, manual, import) brings the content published in the last 7 days (`published_at`) to those members, looked up once per request | members with attendance on the event | `remind` | quiet hours; capped; 7 days |
-| `weekly_summary` | Thursday 20:00-22:00 Riyadh while a semester runs (today between its start and end dates) (sweep) | members with points this semester: "+N this week · M this semester". A point counts for the day its `members_logs` row was written (attendance: the day it records; custom points: when given). Editing a custom-points entry (`PUT /custom/members/{log_id}`) now keeps the rows of the members who stay on it, so an edit moves no points into this week | `points` | capped; 12 hours |
+| `weekly_summary` | Thursday 20:00-22:00 Riyadh while a semester runs (today between its start and end dates) (sweep) | members with points this semester: "+N this week · M this semester". Attendance counts in the week of the event day it is for, a bonus in the week it was given. Editing a custom-points entry (`PUT /custom/members/{log_id}`) now keeps the rows of the members who stay on it, so an edit moves no points into this week | `points` | capped; 12 hours |
 | `welcome` | a member's first phone registers (`POST /notifications/devices`) within 7 days of their member record's creation | that member | `news` | quiet hours; capped; 3 days |
 | `rank_top5` | the member entered the semester's top 5 from outside it (sweep, [rank pushes](#rank-pushes)): "You're in the top 5!" · "You're #N this semester…" | that member | `points` | after the standing held 10 minutes; quiet hours; one rank push a day; not capped; 12 hours |
 | `rank_first` | the member reached #1, a shared #1 too, from the top 5 or from outside it: "You're #1!" · "…with P points…" | that member | `points` | as `rank_top5` |
@@ -249,8 +249,8 @@ foreground refresh only refreshes the feed. It never calls
 every phone, whatever its `app_build`, and the feed lists them for everyone.
 
 Times: event `start_datetime` / `end_datetime` are Riyadh wall clock; the new
-columns are UTC. Attendance rows (`members_logs.date`) use the process clock and
-are read through `get_effective_date`, the way attendance itself reads them.
+columns are UTC. Attendance says which event day it is for
+([EVENT_DAYS.md](EVENT_DAYS.md)), so no push works a day out from a time.
 
 ## Delivery
 

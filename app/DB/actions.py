@@ -1,7 +1,7 @@
 from typing import Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func, delete, update, or_
-from .schema import Actions, ActionsActionType, BonusGrants, CompositeActions, Logs
+from .schema import Actions, ActionsActionType, BonusGrants, CompositeActions, EventPoints
 
 
 def get_actions(session: Session):
@@ -45,20 +45,14 @@ def get_action_by_id(session: Session, action_id: int):
     return action
 
 
-def create_action(session: Session, name: str, points: int, type: str, is_attendable: bool = False):
+def create_action(session: Session, name: str, points: int, type: str):
     max_order_stmt = select(func.max(Actions.order))
     max_order = session.scalar(max_order_stmt) or -1
 
     is_hidden = type == "bonus"
 
     new_action = Actions(
-        action_name=name,
-        points=points,
-        action_type=type,
-        ar_action_name=name,
-        order=max_order + 1,
-        is_hidden=is_hidden,
-        is_attendable=is_attendable,
+        action_name=name, points=points, action_type=type, ar_action_name=name, order=max_order + 1, is_hidden=is_hidden
     )
     session.add(new_action)
     session.flush()
@@ -95,8 +89,8 @@ def get_all_actions(session: Session):
 
 
 def get_action_usage_counts(session: Session) -> dict[int, int]:
-    log_counts = session.execute(select(Logs.action_id, func.count(Logs.id)).group_by(Logs.action_id)).all()
-    counts: dict[int, int] = {int(row[0]): int(row[1]) for row in log_counts}
+    event_counts = session.execute(select(EventPoints.action_id, func.count()).group_by(EventPoints.action_id)).all()
+    counts: dict[int, int] = {int(row[0]): int(row[1]) for row in event_counts}
     bonus_counts = session.execute(
         select(BonusGrants.source_action_id, func.count(BonusGrants.id))
         .where(BonusGrants.source_action_id.is_not(None))
@@ -115,7 +109,6 @@ def update_action(
     action_type: Optional[str] = None,
     ar_action_name: Optional[str] = None,
     is_hidden: Optional[bool] = None,
-    is_attendable: Optional[bool] = None,
 ):
     statement = select(Actions).where(Actions.id == action_id)
     action = session.scalars(statement).first()
@@ -131,8 +124,6 @@ def update_action(
         action.ar_action_name = ar_action_name
     if is_hidden is not None:
         action.is_hidden = is_hidden
-    if is_attendable is not None:
-        action.is_attendable = is_attendable
     session.flush()
     return action
 
@@ -147,15 +138,18 @@ def update_actions_order(session: Session, action_orders: list[dict]):
 
 
 def get_action_usage_count(session: Session, action_id: int) -> int:
-    log_count = session.scalar(select(func.count(Logs.id)).where(Logs.action_id == action_id)) or 0
+    event_count = (
+        session.scalar(select(func.count()).select_from(EventPoints).where(EventPoints.action_id == action_id)) or 0
+    )
     bonus_count = (
         session.scalar(select(func.count(BonusGrants.id)).where(BonusGrants.source_action_id == action_id)) or 0
     )
-    return int(log_count) + int(bonus_count)
+    return int(event_count) + int(bonus_count)
 
 
-def update_logs_action(session: Session, old_action_id: int, new_action_id: int):
-    statement = update(Logs).where(Logs.action_id == old_action_id).values(action_id=new_action_id)
+def replace_action(session: Session, old_action_id: int, new_action_id: int):
+    """Events and bonuses given for the old action are now for the new one; what they paid does not change."""
+    statement = update(EventPoints).where(EventPoints.action_id == old_action_id).values(action_id=new_action_id)
     session.execute(statement)
     session.execute(
         update(BonusGrants).where(BonusGrants.source_action_id == old_action_id).values(source_action_id=new_action_id)

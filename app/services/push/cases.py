@@ -44,17 +44,21 @@ delivery.
 import logging
 from datetime import datetime, time, timedelta
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app.config import config
 from app.DB.schema import (
+    Attendances,
     Bonuses,
     BonusGrantRecipients,
     BonusGrants,
     EmailLogs,
     EmailLogsEmailType,
     EventContentLinks,
+    EventDays,
+    EventPoints,
+    EventPointsRecipient,
     EventRequests,
     Events,
     EventsContentLinkKind,
@@ -63,11 +67,7 @@ from app.DB.schema import (
     EventsStatus,
     FormRegistrationStatus,
     Forms,
-    Logs,
     Members,
-    MembersLogs,
-    Modifications,
-    ModificationsType,
     PipelineTeam,
     PushKind,
     PushNotifications,
@@ -75,21 +75,13 @@ from app.DB.schema import (
     Submissions,
     SubmissionsSubmissionType,
 )
+from app.DB import attendances as attendance_queries, event_days
 from app.DB.semesters import get_semester_started_by
+from app.helpers import get_effective_date
 from app.services import event_deliverables, event_history
 from app.services.push import clock, links, messages, outbox
 from app.services.push.outbox import Push
-from app.services.push.triggers import (
-    ATTENDED_LOCATIONS,
-    REGISTRATION_FORMS,
-    _checked_in,
-    _effective_day,
-    _sweep_rule,
-    became_open_at,
-    day_start,
-    event_days,
-    never_blocks,
-)
+from app.services.push.triggers import ATTENDED_LOCATIONS, REGISTRATION_FORMS, _sweep_rule, became_open_at, never_blocks
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +109,7 @@ NEWEST_ONLY = frozenset({PushKind.EVENT_UPDATED, PushKind.EVENT_CANCELLED})
 PUBLIC = (EventsStatus.PUBLISHED,)
 PUBLIC_VALUES = frozenset(status.value for status in PUBLIC)
 # What a registrant is told about when it changes. The edit form also sends the status.
-WATCHED = ("start_datetime", "end_datetime", "location_type", "location", "meeting_url")
+WATCHED = ("start_datetime", "end_datetime", "separate_days", "location_type", "location", "meeting_url")
 # event_updated and event_cancelled wait this long, so quick edits (and a double submit) end as one push.
 DEBOUNCE = timedelta(minutes=2)
 # An ordinary update waits out quiet hours only for an event that starts this long after they end (09:00).
@@ -269,13 +261,24 @@ def _known_start(states: list[dict], local_now: datetime) -> datetime | None:
     """
     starts = []
     for state in states:
-        start, end = _riyadh(state.get("start_datetime")), _riyadh(state.get("end_datetime"))
-        if start is None or end is None or end < start:
+        days = _known_days(state)
+        if not days:
             continue
-        _, _, day_starts, _ = _next_day(start, end, local_now)
+        _, _, day_starts, _ = _next_day(days, local_now)
         if day_starts > local_now:
             starts.append(day_starts)
     return min(starts, default=None)
+
+
+def _known_days(state: dict) -> list[event_days.DaySpan]:
+    """The days of an ``event_state``."""
+    if state.get("separate_days"):
+        pairs = (day.split("/") for day in state["separate_days"])
+        return [event_days.DaySpan(datetime.fromisoformat(s), datetime.fromisoformat(e)) for s, e in pairs]
+    start, end = _riyadh(state.get("start_datetime")), _riyadh(state.get("end_datetime"))
+    if start is None or end is None or end < start:
+        return []
+    return event_days.from_span(start, end)
 
 
 def _queue_updates(
@@ -301,7 +304,7 @@ def _queue_updates(
     if not pushes:
         return 0
     local_now = clock.to_riyadh(now)
-    _, _, starts, _ = _next_day(event.start_datetime, event.end_datetime, local_now)
+    _, _, starts, _ = _next_day(event_days.spans(event), local_now)
     # The next day registrants knew counts too (``known``): moved at 23:00 from 07:30 to 10:00 tomorrow,
     # they hear it now.
     if known is not None:
@@ -398,24 +401,22 @@ def _cancelled(session: Session, event: Events, change_id: str, before: dict, pl
     )
 
 
-def _next_day(start: datetime, end: datetime, local_now: datetime) -> tuple[int, int, datetime, datetime]:
+def _next_day(days: list[event_days.DaySpan], local_now: datetime) -> tuple[int, int, datetime, datetime]:
     """(day, days, its start, its end) of the first day that has not ended; the last day when all have.
 
-    Of an event from ``start`` to ``end`` (Riyadh wall clock), days counted as ``event_days`` and ``day_start``
-    count them: the event as it is, or as registrants knew it (``_known_start``).
+    Riyadh wall clock. The event as it is, or as registrants knew it (``_known_start``).
     """
-    total = (end - start).days + 1
-    for day in range(1, total + 1):
-        starts = start + timedelta(days=day - 1)
-        ends = _day_end(starts, end)
-        if ends > local_now or day == total:
-            return day, total, starts, ends
+    for number, day in enumerate(days, start=1):
+        # A day without a length lasts to the same time the next day: nobody gave its end.
+        ends = day.ends_at if day.ends_at > day.starts_at else day.starts_at + timedelta(days=1)
+        if ends > local_now or number == len(days):
+            return number, len(days), day.starts_at, ends
     raise AssertionError("an event has at least one day")
 
 
 def _update_text(event: Events, cause: dict, local_now: datetime) -> messages.Text:
     """The event as it is: its next day's date and time and its place (or Online), never a diff."""
-    day, total, starts, ends = _next_day(event.start_datetime, event.end_datetime, local_now)
+    day, total, starts, ends = _next_day(event_days.spans(event), local_now)
     return messages.event_updated(
         event.name,
         starts,
@@ -524,13 +525,7 @@ def content_added(session: Session, link: EventContentLinks) -> int:
     event = session.get(Events, link.event_id)
     if event is None:
         return 0
-    attendees = session.scalars(
-        select(MembersLogs.member_id)
-        .distinct()
-        .join(Logs, Logs.id == MembersLogs.log_id)
-        .where(Logs.event_id == event.id)
-    ).all()
-    return _content(session, event, link, attendees)
+    return _content(session, event, link, attendance_queries.member_ids_of_event(session, event.id))
 
 
 @never_blocks
@@ -628,19 +623,18 @@ def enqueue_event_live(session: Session, now: datetime, result) -> None:
     ).all()
     mixed = online_days(session, [e for e in events if e.location_type == EventsLocationType.ON_SITE])
     for event in events:
-        total = event_days(event)
-        for day in range(1, total + 1):
-            starts = day_start(event, day)
+        for number, day in enumerate(event.days, start=1):
+            starts = day.starts_at
             # A mixed event's online day needs its Meet link: an edit clears it (update_event).
             online = event.location_type == EventsLocationType.ONLINE or (
-                day in mixed.get(event.id, ()) and bool(event.meeting_url)
+                event_days.calendar_number(event, day) in mixed.get(event.id, ()) and bool(event.meeting_url)
             )
             if online and local_now - LIVE_WINDOW < starts <= local_now:
-                result.push_event_live += _live(session, event, day, total, starts, now)
+                result.push_event_live += _live(session, event, day, number, now)
 
 
 def online_days(session: Session, events) -> dict[int, set[int]]:
-    """{event: its online day numbers (1-based)} for on-site events a pipeline request published with online days.
+    """{event: its online days, as calendar numbers from its first day (1-based)} for on-site events a pipeline request published with online days.
 
     The pipeline publishes a mix of on-site and online days as one on-site event
     with the Meet link (``event_pipeline``); which days are online is in what
@@ -669,17 +663,12 @@ def online_days(session: Session, events) -> dict[int, set[int]]:
     return found
 
 
-def _day_end(starts: datetime, end: datetime) -> datetime:
-    """That day's end: its date at the event's end time, the next day for an overnight one. Riyadh wall clock."""
-    ends = datetime.combine(starts.date(), end.time())
-    return ends if ends > starts else ends + timedelta(days=1)
-
-
-def _live(session: Session, event: Events, day: int, total: int, starts: datetime, now: datetime) -> int:
+def _live(session: Session, event: Events, day: EventDays, number: int, now: datetime) -> int:
+    starts = day.starts_at
     registrations = _accepted(session, event.id)
     if not registrations:
         return 0
-    checked_in = _checked_in(session, event.id, starts.date())
+    checked_in = attendance_queries.member_ids_on_day(session, day.id)
     day_key = starts.date().isoformat()
     pushes = [
         Push(
@@ -694,11 +683,11 @@ def _live(session: Session, event: Events, day: int, total: int, starts: datetim
         session,
         PushKind.EVENT_LIVE,
         pushes,
-        text=messages.event_live(event.name, day, total),
+        text=messages.event_live(event.name, number, len(event.days)),
         url=links.event_url(event.id),
         thread_id=f"event-{event.id}",
         event_id=event.id,
-        expires_at=clock.to_utc(_day_end(starts, event.end_datetime)),
+        expires_at=clock.to_utc(day.ends_at),
         quiet_hours=False,
         now=now,
     )
@@ -798,41 +787,25 @@ def semester_points(
     """{member: (points this semester, points earned from ``week_from`` on)}.
 
     The semester total is the leaderboard's (``app/DB/points.py``): the
-    action's points plus the log's bonuses and discounts, on events of the
-    semester that are not drafts. Points count for the day their
-    ``members_logs`` row was written, read as attendance reads it: attendance on
-    the day it records, custom points when they were given. Editing a bonus
+    days attended times what a day pays, on published events of the semester,
+    plus bonuses. Attendance counts in the week of the event day it is for,
+    bonuses in the week they were given. Editing a bonus
     keeps the ``given_at`` of the recipients who stay on it, so an edit never
     moves points into this week.
     """
     if not member_ids:
         return {}
-    modifiers = (
-        select(
-            Modifications.log_id,
-            func.sum(
-                case(
-                    (
-                        Modifications.type == ModificationsType.DISCOUNT,
-                        -func.abs(func.coalesce(Modifications.value, 0)),
-                    ),
-                    (Modifications.type == ModificationsType.BONUS, func.abs(func.coalesce(Modifications.value, 0))),
-                    else_=func.coalesce(Modifications.value, 0),
-                )
-            ).label("value"),
-        )
-        .group_by(Modifications.log_id)
-        .subquery()
-    )
     rows = session.execute(
-        select(MembersLogs.member_id, MembersLogs.date, Logs.points + func.coalesce(modifiers.c.value, 0))
-        .join(Logs, Logs.id == MembersLogs.log_id)
-        .join(Events, Events.id == Logs.event_id)
-        .outerjoin(modifiers, modifiers.c.log_id == Logs.id)
+        select(Attendances.member_id, EventDays.date, EventPoints.total)
+        .join(EventDays, EventDays.id == Attendances.event_day_id)
+        .join(Events, Events.id == EventDays.event_id)
+        .join(
+            EventPoints, and_(EventPoints.event_id == Events.id, EventPoints.recipient == EventPointsRecipient.ATTENDEE)
+        )
         .where(
             Events.semester_id == semester_id,
             Events.status == EventsStatus.PUBLISHED,
-            MembersLogs.member_id.in_(member_ids),
+            Attendances.member_id.in_(member_ids),
         )
     ).all()
     bonus_rows = session.execute(
@@ -847,12 +820,14 @@ def semester_points(
         )
     ).all()
     found: dict[int, tuple[int, int]] = {}
-    for member_id, logged, value in (*rows, *bonus_rows):
+    threshold = config.ATTENDANCE_EARLY_HOURS_THRESHOLD
+    given = [(member_id, get_effective_date(given_at, threshold), value) for member_id, given_at, value in bonus_rows]
+    for member_id, earned_on, value in (*rows, *given):
         if member_id is None:
             continue
         total, week = found.get(member_id, (0, 0))
         value = int(value or 0)
-        found[member_id] = (total + value, week + (value if _effective_day(logged) >= week_from else 0))
+        found[member_id] = (total + value, week + (value if earned_on >= week_from else 0))
     return found
 
 
@@ -915,13 +890,12 @@ def cause_gone(session: Session, row: PushNotifications) -> str | None:
             return "not_accepted"
         if event is None or event.status not in PUBLIC:
             return "event_closed"
-        starts = [day_start(event, day).isoformat() for day in range(1, event_days(event) + 1)]
-        if cause.get("starts") not in starts:
+        day = next((day for day in event.days if day.starts_at.isoformat() == cause.get("starts")), None)
+        if day is None:
             return "event_changed"
         if event.location_type != EventsLocationType.ONLINE and not event.meeting_url:
             return "no_link"  # a mixed event whose Meet link was removed: nothing to join
-        day = datetime.fromisoformat(cause["starts"]).date()
-        return "checked_in" if row.member_id in _checked_in(session, event.id, day) else None
+        return "checked_in" if row.member_id in attendance_queries.member_ids_on_day(session, day.id) else None
     if row.kind == PushKind.REGISTRATION_CLOSING:
         if event is None or event.status != EventsStatus.PUBLISHED:
             return "event_closed"

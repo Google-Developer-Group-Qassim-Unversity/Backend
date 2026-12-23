@@ -49,18 +49,35 @@ jobs:
               --client-secret="$INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET" --plain --silent)
             export INFISICAL_TOKEN
 
-            # 1. Build the release next to the live one. Until step 3 the running
-            #    app is untouched, so any failure here leaves it serving.
+            # Starts the release in $DIR. The token is this run's: the one pm2 holds may have expired.
+            start_api() {
+              cd "$DIR"
+              pm2 delete $NAME || true
+              pm2 start "INFISICAL_TOKEN=$INFISICAL_TOKEN $SECRETS uv run uvicorn app.main:app --port $BACKEND_PORT --host 0.0.0.0 --workers $BACKEND_WORKERS" --name $NAME --time
+              pm2 save
+            }
+
+            # 1. Build the release next to the live one, which keeps serving meanwhile.
             rm -rf "$DIR.new"
             git clone --depth 1 --branch "$BRANCH" https://github.com/${{ github.repository }}.git "$DIR.new"
             rm -rf "$DIR.new/.git"
             cd "$DIR.new"
             uv sync --locked --no-dev
 
-            # 2. Migrate this deployment's database to the release's head, then confirm it got there.
+            # 2. Migrate this deployment's database to the release's head, with the API stopped:
+            #    the old release would write to tables the migration is moving. A release without
+            #    a migration skips this. A failed migration starts the old release again.
             echo "$INFISICAL_ENV is at: $($SECRETS uv run alembic current 2>/dev/null)"
-            $SECRETS uv run alembic upgrade head
-            $SECRETS uv run alembic current --check-heads
+            if ! $SECRETS uv run alembic current --check-heads >/dev/null 2>&1; then
+              echo "API stopped at $(date -u +%T)"
+              pm2 stop $NAME || true
+              if ! $SECRETS uv run alembic upgrade head; then
+                echo "Migration failed, starting the old release again ❌"
+                start_api
+                exit 1
+              fi
+              $SECRETS uv run alembic current --check-heads
+            fi
 
             # 3. Replace the live release and restart. The venv is rebuilt because
             #    its scripts hardcode the directory path.
@@ -69,14 +86,12 @@ jobs:
             cd "$DIR"
             rm -rf .venv
             uv sync --locked --no-dev
-            pm2 delete $NAME || true
-            pm2 start "INFISICAL_TOKEN=$INFISICAL_TOKEN $SECRETS uv run uvicorn app.main:app --port $BACKEND_PORT --host 0.0.0.0 --workers $BACKEND_WORKERS" --name $NAME --time
-            pm2 save
+            start_api
 
             # 4. Smoke test: the app is up, reaches the DB, and a real ORM query works.
             for i in $(seq 30); do
               if curl -fsS -o /dev/null localhost:$BACKEND_PORT/health/db && curl -fsS -o /dev/null localhost:$BACKEND_PORT/events/; then
-                echo "Backend is serving ✅"; exit 0
+                echo "Backend is serving at $(date -u +%T) ✅"; exit 0
               fi
               sleep 2
             done
