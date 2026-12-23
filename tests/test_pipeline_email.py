@@ -5,7 +5,9 @@ import datetime
 import pytest
 
 from app.DB.schema import PipelineNotificationKind as Kind
+from app.DB.schema import PipelineTeam as Team
 from app.services import pipeline_email
+from app.services.email_delivery import EMAIL_ART_DIR, _build_blast_message
 
 
 def test_every_kind_has_copy():
@@ -40,12 +42,11 @@ def test_each_kind_renders(kind):
         by="سارة",
     )
     copy = pipeline_email.COPY[kind]
-    assert copy.heading in body and copy.ask in body
-    assert ("linear-gradient" in body) == copy.your_turn  # the ribbon means it's the reader's turn
+    assert copy.ask in body
+    assert f'src="cid:{copy.art}"' in body and (EMAIL_ART_DIR / f"{copy.art}.png").is_file()
     assert body.count("<a ") == 1
     assert "ورشة &lt;Flutter&gt;" in body
-    assert "الاثنين 14 إلى الثلاثاء 15 ديسمبر" in body
-    assert "قسم التصميم" in body and "قاعة 104" in body and "سطر<br>سطر" in body
+    assert "قسم التصميم" in body and "بدل قاعة 104" in body and "سطر<br>سطر" in body
     assert 'href="https://admin.example/pipeline/requests/r1"' in body
 
 
@@ -53,9 +54,40 @@ def test_subject_names_the_event():
     assert pipeline_email.subject(Kind.RETURNED, "ورشة") == "رجع طلبكم للتعديل · ورشة"
 
 
-def test_a_range_across_months_names_both():
-    text = pipeline_email.date_range(datetime.date(2026, 12, 31), datetime.date(2027, 1, 1))
-    assert text == "الخميس 31 ديسمبر إلى الجمعة 1 يناير"
+@pytest.mark.parametrize(
+    ("end", "text"),
+    [
+        (datetime.date(2026, 12, 30), "30 ديسمبر"),
+        (datetime.date(2026, 12, 31), "30 و31 ديسمبر"),
+        (datetime.date(2027, 1, 2), "30 ديسمبر إلى 2 يناير"),
+    ],
+)
+def test_date_ranges(end, text):
+    assert pipeline_email.date_range(datetime.date(2026, 12, 30), end) == text
+
+
+def test_the_heading_names_what_changed():
+    room = {"field": "room", "from": "قاعة 104", "to": "المسرح"}
+    venue = {"field": "venue", "from": None, "to": "كلية الحاسب"}
+    time = {"field": "daily_start_time", "from": "10:00:00", "to": "11:00:00"}
+    assert "تغيير في القاعة والمكان" in _render(Kind.TASK_REOPENED, changes=(room, venue))
+    assert "تغيّرت تفاصيل الفعالية" in _render(Kind.TASK_REOPENED, changes=(room, venue, time))
+    assert "انفتحت مهمتكم من جديد" in _render(Kind.TASK_REOPENED, note="البوستر ناقص")
+
+
+def test_each_team_is_told_its_own_work():
+    asks = {_render(Kind.TASK_REOPENED, team=team, note="ملاحظة") for team in Team}
+    assert len(asks) == len(Team)
+    assert "صمّموا البوستر" in _render(Kind.REQUEST_RECEIVED, team=Team.DESIGN)
+
+
+def test_the_pictures_travel_inside_the_email():
+    body = _render(Kind.READY_TO_PUBLISH) + '<img src="cid:not-ours">'
+    message = _build_blast_message("club@example.com", ["a@example.com"], body, "s", None, [])
+    pictures = {p["Content-ID"]: p for p in message.walk() if p.get_content_maintype() == "image"}
+    assert set(pictures) == {"<ready>", "<logo>"}
+    assert all(p.get_content_disposition() == "inline" for p in pictures.values())
+    assert message.get_body(("html",)) is not None
 
 
 def test_changes_read_as_words_not_stored_values():
@@ -74,8 +106,8 @@ def test_changes_read_as_words_not_stored_values():
             {"field": "meet_event_id", "from": "secret-id", "to": None},
         ),
     )
-    assert "الاثنين 14 إلى الثلاثاء 15 ديسمبر" in body and "الاثنين 21 إلى الثلاثاء 22 ديسمبر" in body
-    assert "طلاب وطالبات" in body and "ورشة" in body and "نعم" in body and "الاثنين 21 ديسمبر: حضوري" in body
+    assert "بدل 14 و15 ديسمبر" in body and "21 و22 ديسمبر" in body
+    assert "طلاب وطالبات" in body and "ورشة" in body and "بدل غير رسمية" in body and "21 ديسمبر: حضوري" in body
     assert not any(raw in body for raw in ("mixed", "on_site", "901", "906", "secret-id", "meet_event_id"))
 
 

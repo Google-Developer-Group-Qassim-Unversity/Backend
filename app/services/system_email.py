@@ -1,174 +1,151 @@
 """The one layout for emails the system itself sends to the people running the club.
 
-Describe an email as a ``SystemEmail`` and pass it to ``render``. It answers two
-questions at a glance: what happened (``heading``, ``lede``) and what the reader
-does about it (``ask`` and the one button). When it's the reader's turn, Google's
-ribbon runs across the top of the card, as it does on Admin's "waiting on you"
-card; an email that is only for information has no ribbon.
+Describe an email as a ``SystemEmail`` and pass it to ``render``. The reader is
+glancing at a phone, so it goes: a picture that says what kind of news this is,
+the event, what happened, what to do, the few facts that matter, one button.
 
     render(SystemEmail(
-        tone=Tone.WAITING, tag="طلب جديد", heading="...", lede="...", ask="...", your_turn=True,
+        art="new", title="ورشة Flutter", heading="...", ask="...",
         button="افتح الطلب", link=url, recipient="قسم التصميم",
-        subject_title="ورشة Flutter", facts=(("التواريخ", "..."),),
-        blocks=(note("الملاحظات", text),), english="What happened, in English.",
+        facts=(Fact("التاريخ", "21 و22 ديسمبر", "الاثنين والثلاثاء"),),
+        note=Note("سارة", "..."), english="What happened, in English.",
     ))
 
-Every value is plain text and is escaped here; only ``blocks`` is HTML, and it
-comes from ``note`` and ``changes`` below. Emails to members, such as the
-certificates, have their own templates.
+``art`` names a picture in ``assets/email``, drawn by ``scripts/draw_email_art.py``.
+Pictures travel inside the email (``cid:``, attached by ``email_delivery``), so
+they show even where remote images are blocked. Every value is plain text and is
+escaped here. Emails to members, such as the certificates, have their own templates.
 
-The look is Admin's (``DESIGN.md`` and ``app/globals.css`` there). What mail
-clients force on it: tables and inline styles; a web font only Apple Mail loads;
-square corners and a flat ribbon in Outlook on Windows; and dark colours in a
-``<style>``, which Gmail's apps ignore because they darken the light version.
+What mail clients force on it: tables and inline styles; a web font only Apple
+Mail loads; dark colours in a ``<style>``, which Gmail's apps ignore because they
+darken the light version themselves. The pictures and the blue button keep their
+colours there, which is why the button isn't Admin's near-black one.
 """
 
 import html
 from dataclasses import dataclass
-from enum import Enum
 
 
-class Tone(Enum):
-    """The tag's ground and text, light then dark. Colour is a state, as in Admin."""
+@dataclass(frozen=True)
+class Fact:
+    """One thing worth knowing: its name, its value in large type, and a line under it."""
 
-    WAITING = ("#FEF4D6", "#7A4B00", "#3A2E10", "#FDE293")
-    PROBLEM = ("#FCE8E6", "#A50E0E", "#3B1F1D", "#F6AEA9")
-    INFO = ("#E8F0FE", "#174EA6", "#1B2A44", "#AECBFA")
-    DONE = ("#E6F4EA", "#0D652D", "#173222", "#A8DAB5")
-    CLOSED = ("#E7ECF5", "#454C5A", "#2A2F39", "#C2C9D4")
+    label: str
+    value: str
+    detail: str | None = None
+
+
+@dataclass(frozen=True)
+class Note:
+    """What a person wrote, in their own words."""
+
+    author: str | None
+    text: str
 
 
 @dataclass(frozen=True)
 class SystemEmail:
-    tone: Tone
-    tag: str
-    heading: str
-    lede: str  # what happened
+    art: str
+    title: str  # the thing it is about, such as the event
+    heading: str  # what happened
     ask: str  # what the reader does now, or that there is nothing to do
-    your_turn: bool
     button: str
     link: str
-    recipient: str  # the group it goes to, as it reads after "إلى"
-    subject_title: str  # the thing it is about, such as the event
-    facts: tuple[tuple[str, str], ...] = ()
-    blocks: tuple[str, ...] = ()
-    english: str = ""  # one sentence, under the card
-    english_facts: tuple[tuple[str, str], ...] = ()
-    by: str | None = None
+    recipient: str  # the group it goes to, as it reads after "في"
+    detail: str | None = None  # why, when the heading doesn't already say it
+    facts: tuple[Fact, ...] = ()
+    note: Note | None = None
+    by: str | None = None  # who caused it, when there's no note of theirs
+    english: str = ""  # one sentence
 
 
-LOGO_URL = "https://admin.gdg-q.com/gdg.png"
-_FONT = "Tajawal,'Google Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',Tahoma,Arial,sans-serif"
-_PAD = "padding:20px 28px 0"
+# A fact longer than this gets a row of its own instead of half of one.
+_SHORT = 22
+# Longer than this it is reading text, not a value to spot at a glance.
+_LONG = 60
 
-_INK, _INK_2, _INK_3 = "#101114", "#454C5A", "#5F6878"
-_LINE = "#E3E8F1"
+_FONT = "Tajawal,'Google Sans',Roboto,-apple-system,BlinkMacSystemFont,'Segoe UI',Tahoma,Arial,sans-serif"
+_COLORS = {"ink": "#101114", "ink2": "#454C5A", "ink3": "#5F6878"}
 
-# class -> (property, dark value). Every element with a colour carries one of these.
-_DARK = {
-    "bg": ("background", "#0E1014"),
-    "card": ("background", "#171A20"),
-    "sunk": ("background", "#1F232B"),
-    "btn": ("background", "#F4F6FA"),
-    "ink": ("color", "#F4F6FA"),
-    "ink2": ("color", "#C2C9D4"),
-    "ink3": ("color", "#9AA3B2"),
-    "btnt": ("color", "#101114"),
-    "ln": ("border-color", "#2A2F38"),
-    # Only there so the button keeps an edge where an app darkens the card but leaves the button black.
-    "btnl": ("border-color", "#F4F6FA"),
-}
+_DARK = """
+.bg{background:#0E1014!important}.card{background:#171A20!important}.sunk{background:#1F232B!important}
+.ink{color:#F4F6FA!important}.ink2{color:#C2C9D4!important}.ink3{color:#9AA3B2!important}
+"""
+# Outlook.com and its apps mark what they recoloured instead of reporting the reader's theme.
+_DARK_OUTLOOK = """
+[data-ogsb] .bg{background:#0E1014!important}[data-ogsb] .card{background:#171A20!important}
+[data-ogsb] .sunk{background:#1F232B!important}[data-ogsc] .ink{color:#F4F6FA!important}
+[data-ogsc] .ink2{color:#C2C9D4!important}[data-ogsc] .ink3{color:#9AA3B2!important}
+"""
 
 
 def _text(value: str) -> str:
     return html.escape(value).replace("\n", "<br>")
 
 
-def _label(text: str) -> str:
-    return f'<div class="ink3" style="font-size:13px;line-height:1.6;color:{_INK_3}">{_text(text)}</div>'
+def _line(kind: str, style: str, value: str) -> str:
+    return f'<div class="{kind}" style="color:{_COLORS[kind]};{style}"><bdi>{_text(value)}</bdi></div>'
 
 
-def note(label: str, text: str) -> str:
-    """Something a person wrote, in their own words."""
+def _row(top: int, content: str) -> str:
+    return f'<tr><td class="pad" style="padding:{top}px 32px 0">{content}</td></tr>'
+
+
+def _fact(fact: Fact) -> str:
+    size = (
+        "font-size:20px;line-height:1.45;font-weight:700"
+        if len(fact.value) <= _LONG
+        else "font-size:16px;line-height:1.7"
+    )
     return (
-        f'{_label(label)}<div class="ink" style="padding-top:2px;font-size:15px;line-height:1.8;color:{_INK}">'
-        f"<bdi>{_text(text)}</bdi></div>"
+        _line("ink3", "font-size:14px;line-height:1.6", fact.label)
+        + _line("ink", size, fact.value)
+        + (_line("ink3", "font-size:14px;line-height:1.6", fact.detail) if fact.detail else "")
     )
 
 
-def changes(label: str, rows: list[tuple[str, str | None, str]]) -> str:
-    """What changed, as ``(name, old, new)``. Without an old value only the new one shows."""
-    cells = "".join(
-        f'<tr><td class="ln" style="padding:10px 0;border-top:1px solid {_LINE}">{_label(name)}'
-        + (
-            f'<div class="ink3" style="font-size:14px;line-height:1.7;color:{_INK_3};text-decoration:line-through">'
-            f"<bdi>{_text(old)}</bdi></div>"
-            if old
-            else ""
+def _facts(facts: tuple[Fact, ...]) -> str:
+    """Two short facts sit side by side; anything else is a row each."""
+    if len(facts) == 2 and all(len(f.value) <= _SHORT and len(f.detail or "") <= _SHORT + 6 for f in facts):
+        cells = "".join(f'<td width="50%" valign="top" style="padding-left:12px">{_fact(f)}</td>' for f in facts)
+        rows = f"<tr>{cells}</tr>"
+    else:
+        rows = "".join(
+            f'<tr><td style="padding-top:{0 if i == 0 else 14}px">{_fact(f)}</td></tr>' for i, f in enumerate(facts)
         )
-        + f'<div class="ink" style="font-size:15px;line-height:1.7;font-weight:700;color:{_INK}"><bdi>{_text(new)}</bdi></div>'
-        "</td></tr>"
-        for name, old, new in rows
-    )
+    return f'<table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0">{rows}</table>'
+
+
+def _note(note: Note) -> str:
+    author = _line("ink", "font-size:15px;line-height:1.7;font-weight:700", note.author) if note.author else ""
     return (
-        f'<div class="ink" style="padding-bottom:8px;font-size:15px;font-weight:700;color:{_INK}">{_text(label)}</div>'
-        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0">{cells}</table>'
+        '<table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0"><tr>'
+        '<td class="sunk" style="background:#F0F3F9;border-radius:16px;padding:14px 18px;text-align:right">'
+        f"{author}{_line('ink2', 'font-size:16px;line-height:1.75', note.text)}</td></tr></table>"
     )
-
-
-# Blue starts at the reading side. Outlook on Windows draws no gradients, so it gets three flat parts.
-_RIBBON = (
-    '<tr><td style="font-size:0;line-height:0">'
-    '<!--[if mso]><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'
-    + "".join(
-        f'<td width="{w}%" height="8" bgcolor="{c}">&nbsp;</td>'
-        for w, c in ((40, "#4285F4"), (35, "#EA4335"), (25, "#F9AB00"))
-    )
-    + "</tr></table><![endif]-->"
-    '<!--[if !mso]><!--><div style="height:8px;background:linear-gradient(to left,'
-    '#4285F4 0%,#8AB4F8 30%,#EA4335 52%,#F28B82 70%,#F9AB00 86%,#FDE293 100%)">&nbsp;</div><!--<![endif]-->'
-    "</td></tr>"
-)
-
-
-def _dark_rules(tone: Tone) -> tuple[str, str]:
-    """The dark palette for clients that report the reader's theme, and for Outlook.com and its apps."""
-    _, _, ground, text = tone.value
-    rules = [(name, *rule) for name, rule in _DARK.items()]
-    rules += [("tag", "background", ground), ("tag", "color", text)]
-    media = "".join(f".{name}{{{prop}:{value}!important}}" for name, prop, value in rules)
-    outlook = "".join(
-        f"[data-ogs{'c' if prop == 'color' else 'b'}] .{name}{{{prop}:{value}!important}}"
-        for name, prop, value in rules
-    )
-    return media, outlook
 
 
 def render(email: SystemEmail) -> str:
-    ground, tag_text, _, _ = email.tone.value
-    media, outlook = _dark_rules(email.tone)
-    ribbon = _RIBBON if email.your_turn else ""
-    link = html.escape(email.link)
-    blocks = "".join(f'<tr><td class="pad" style="{_PAD}">{block}</td></tr>' for block in email.blocks)
-    facts = "".join(
-        f'<div class="ink2" style="padding-top:2px;font-size:14px;line-height:1.7;color:{_INK_2}">'
-        f'<span class="ink3" style="color:{_INK_3}">{_text(name)}:</span> <bdi>{_text(value)}</bdi></div>'
-        for name, value in email.facts
-    )
-    by = (
-        f'<div class="ink3" style="padding-top:14px;font-size:13px;color:{_INK_3}">بواسطة <bdi>{_text(email.by)}</bdi></div>'
-        if email.by
-        else ""
-    )
-    english = _text(email.english) + "".join(
-        f"<br>{_text(name)}: <bdi>{_text(value)}</bdi>" for name, value in email.english_facts
-    )
-    english = (
-        f'<tr><td dir="ltr" align="left" class="ink3" style="padding:20px 8px 0;text-align:left;font-size:13px;'
-        f'line-height:1.6;color:{_INK_3}">{english}</td></tr>'
-        if email.english
-        else ""
-    )
+    rows = [
+        _row(
+            22,
+            _line("ink", "font-size:19px;line-height:1.5;font-weight:700", email.title)
+            + f'<h1 class="ink" style="margin:0;color:{_COLORS["ink"]};font-size:29px;line-height:1.35;font-weight:800">'
+            f"{_text(email.heading)}</h1>"
+            + _line("ink", "padding-top:8px;font-size:18px;line-height:1.65;font-weight:700", email.ask)
+            + (_line("ink2", "padding-top:2px;font-size:16px;line-height:1.7", email.detail) if email.detail else ""),
+        )
+    ]
+    if email.facts:
+        rows.append(_row(20, _facts(email.facts)))
+    if email.note:
+        rows.append(_row(20, _note(email.note)))
+
+    footer = [f"وصلك هذا الإيميل لأنك في <bdi>{_text(email.recipient)}</bdi>."]
+    if email.by and not email.note:
+        footer.insert(0, f"بواسطة <bdi>{_text(email.by)}</bdi>")
+    if email.english:
+        footer.append(f'<span dir="ltr">{_text(email.english)}</span>')
 
     return f"""<!doctype html>
 <html lang="ar" dir="rtl"><head><meta charset="utf-8">
@@ -178,47 +155,29 @@ def render(email: SystemEmail) -> str:
 <!--[if !mso]><!--><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Tajawal:wght@500;700;800&amp;display=swap"><!--<![endif]-->
 <!--[if mso]><style>*{{font-family:Tahoma,Arial,sans-serif!important}}</style><![endif]-->
 <style>:root{{color-scheme:light dark}}
-@media (max-width:480px){{.pad{{padding-left:20px!important;padding-right:20px!important}}.btn,.btn a{{display:block!important;text-align:center!important}}.btnw{{width:100%!important}}}}
-@media (prefers-color-scheme:dark){{{media}}}</style>
-<style>{outlook}</style>
+@media (max-width:480px){{.pad{{padding-left:22px!important;padding-right:22px!important}}}}
+@media (prefers-color-scheme:dark){{{_DARK}}}</style>
+<style>{_DARK_OUTLOOK}</style>
 </head>
 <body class="bg" style="margin:0;padding:0;background:#F6F8FC">
-<div style="display:none;max-height:0;overflow:hidden">{_text(f"{email.lede} {email.ask}")}</div>
+<div style="display:none;max-height:0;overflow:hidden">{_text(f"{email.title}: {email.ask}")}</div>
 <table role="presentation" dir="rtl" class="bg" width="100%" cellpadding="0" cellspacing="0" style="background:#F6F8FC;font-family:{_FONT};font-weight:500">
-<tr><td align="center" style="padding:28px 12px 36px">
+<tr><td align="center" style="padding:20px 12px 32px">
 <!--[if mso]><table role="presentation" width="560" cellpadding="0" cellspacing="0"><tr><td><![endif]-->
 <table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;text-align:right">
-<tr><td style="padding:0 8px 14px"><table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0"><tr>
-  <td width="46"><img src="{LOGO_URL}" width="36" height="20" alt="" style="display:block;border:0"></td>
-  <td class="ink" style="font-size:15px;font-weight:700;color:{_INK}">GDG Qassim</td>
-  <td class="ink3" align="left" style="font-size:13px;color:{_INK_3}">إلى <bdi>{_text(email.recipient)}</bdi></td>
-</tr></table></td></tr>
-<tr><td class="card ln" style="background:#FFFFFF;border:1px solid {_LINE};border-radius:20px"><div style="border-radius:19px;overflow:hidden">
+<tr><td class="card" style="background:#FFFFFF;border-radius:28px"><div style="border-radius:28px;overflow:hidden">
 <table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0" style="text-align:right">
-  {ribbon}
-  <tr><td class="pad" style="padding:24px 28px 0">
-    <span class="tag" style="display:inline-block;background:{ground};color:{tag_text};font-size:13px;line-height:18px;font-weight:700;padding:4px 12px;border-radius:99px">{_text(email.tag)}</span>
-    <h1 class="ink" style="margin:12px 0 4px;font-size:24px;line-height:1.4;font-weight:800;color:{_INK}">{_text(email.heading)}</h1>
-    <p class="ink2" style="margin:0;font-size:16px;line-height:1.8;color:{_INK_2}">{_text(email.lede)}</p>
-    <p class="ink" style="margin:0;font-size:16px;line-height:1.8;font-weight:700;color:{_INK}">{_text(email.ask)}</p>
-  </td></tr>
-  <tr><td class="pad" style="{_PAD}">
-    <table role="presentation" dir="rtl" width="100%" cellpadding="0" cellspacing="0"><tr>
-    <td class="sunk" style="background:#F0F3F9;border-radius:12px;padding:14px 18px;text-align:right">
-      <div class="ink" style="font-size:17px;line-height:1.6;font-weight:700;color:{_INK}"><bdi>{_text(email.subject_title)}</bdi></div>
-      {facts}
-    </td></tr></table>
-  </td></tr>
-  {blocks}
-  <tr><td class="pad" style="padding:24px 28px 28px">
-    <table role="presentation" class="btnw" cellpadding="0" cellspacing="0"><tr>
-    <td class="btn btnl" style="background:#101114;border:1px solid #CBD3E1;border-radius:99px;mso-padding-alt:12px 28px">
-      <a class="btnt" href="{link}" style="display:inline-block;padding:12px 28px;font-size:16px;line-height:22px;font-weight:700;color:#FFFFFF;text-decoration:none">{_text(email.button)}</a>
-    </td></tr></table>{by}
-  </td></tr>
+<tr><td style="font-size:0;line-height:0"><img src="cid:{html.escape(email.art)}" width="560" alt="" style="display:block;width:100%;height:auto;border:0"></td></tr>
+{"".join(rows)}
+<tr><td class="pad" style="padding:24px 32px 30px">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
+  <td align="center" style="background:#1967D2;border-radius:99px;mso-padding-alt:15px 24px">
+    <a href="{html.escape(email.link)}" style="display:block;padding:15px 24px;font-size:18px;line-height:24px;font-weight:700;color:#FFFFFF;text-decoration:none">{_text(email.button)}</a>
+  </td></tr></table>
+</td></tr>
 </table></div></td></tr>
-{english}
-<tr><td class="ink3" style="padding:16px 8px 0;font-size:13px;line-height:1.7;color:{_INK_3}">وصلك هذا الإيميل لأنك في <bdi>{_text(email.recipient)}</bdi>.</td></tr>
+<tr><td align="center" style="padding:20px 16px 0"><img src="cid:logo" width="44" height="24" alt="GDG" style="display:inline-block;border:0">
+<div class="ink3" style="padding-top:8px;font-size:13px;line-height:1.7;text-align:center;color:{_COLORS["ink3"]}">{"<br>".join(footer)}</div></td></tr>
 </table>
 <!--[if mso]></td></tr></table><![endif]-->
 </td></tr></table></body></html>"""

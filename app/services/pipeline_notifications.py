@@ -36,6 +36,7 @@ from app.DB.schema import (
     PipelineNotificationKind,
     PipelineNotificationReads,
     PipelineNotifications,
+    PipelineTeam,
 )
 from app.semesters import current_semester
 from app.services import pipeline_email
@@ -94,6 +95,7 @@ def _content(
     changes: list[dict] | None,
     reason: str | None,
     by: str | None,
+    team: PipelineTeam | None,
 ) -> pipeline_email.Content:
     return pipeline_email.Content(
         kind=kind,
@@ -108,6 +110,7 @@ def _content(
         reason=reason,
         by=by,
         cancelled=request.stage == EventRequestStage.CANCELLED,
+        team=team,
     )
 
 
@@ -132,7 +135,8 @@ def department_email(
     members = [m for m in department_members(session, department_id) if m.email]
     # The sweep sends hold expiries on the booker's behalf, but nobody did anything.
     by = None if kind == PipelineNotificationKind.HOLD_EXPIRED else triggered_by.name
-    content = _content(request, kind, department_name, note, changes, reason, by)
+    team = next((t for t, d in team_queries.get_teams(session).items() if d.id == department_id), None)
+    content = _content(request, kind, department_name, note, changes, reason, by, team)
     subject = pipeline_email.subject(kind, content.title, content.cancelled)
     body = pipeline_email.render(content)
     data = {"pipeline": {"request_id": request.id, "kind": kind.value, "department_id": department_id}}

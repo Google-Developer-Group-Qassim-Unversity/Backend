@@ -213,7 +213,7 @@ def test_the_department_hears_what_changed_and_why(pipeline, world):
     blast = next(b for b in pipeline.outbound.emails if b.subject.startswith("تأكدت فعاليتكم بتفاصيل مختلفة"))
     html = blast.html
     assert REASON in html
-    assert "Start time" in html and "10:00" in html and "11:00" in html
+    assert "وقت البداية" in html and "10:00" in html and "11:00" in html
     assert "بيت الثقافة" in html
 
     done = next(h for h in body["history"] if h["action"] == "task_done" and h["details"]["team"] == "logistics")
