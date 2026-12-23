@@ -2338,3 +2338,34 @@ class MonthlyTargets(Base):
     set_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
 
     setter: Mapped[Optional["Members"]] = relationship("Members")
+
+
+class Magazines(Base):
+    """Club magazines shown on the public site and managed from Admin (GDG-23)."""
+
+    __tablename__ = "magazines"
+    __table_args__ = (
+        ForeignKeyConstraint(["created_by"], ["members.id"], name="fk_magazines_created_by", ondelete="SET NULL"),
+        Index("uq_magazines_slug", "slug", unique=True),
+        Index("ix_magazines_visibility_date", "is_hidden", "publish_date"),
+        Index("fk_magazines_created_by", "created_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    slug: Mapped[str] = mapped_column(String(120), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[Optional[str]] = mapped_column(TEXT)
+    pdf_url: Mapped[str] = mapped_column(String(500), nullable=False)
+    cover_image: Mapped[str] = mapped_column(String(500), nullable=False)
+    publish_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    pages: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    is_hidden: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
+    created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
+    )
+
+    creator: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[created_by])

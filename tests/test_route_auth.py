@@ -306,6 +306,12 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "POST /pipeline/requests/{request_id}/return": "pipeline.design",
     "POST /pipeline/requests/{request_id}/resubmit": "admin.access",
     "POST /pipeline/requests/{request_id}/tasks/{team}/complete": "admin.access",
+    # Magazines (GDG-23).
+    "GET /magazines": "optional_clerk_guard",
+    "GET /magazines/{identifier}": "optional_clerk_guard",
+    "POST /magazines": "magazines.manage",
+    "PATCH /magazines/{magazine_id}": "magazines.manage",
+    "DELETE /magazines/{magazine_id}": "magazines.manage",
 }
 
 

@@ -75,6 +75,8 @@ class Perm(StrEnum):
     # Department KPI points (GDG-59)
     KPI_VIEW = "kpi.view"
     KPI_TARGETS = "kpi.targets"
+    # Content
+    MAGAZINES_MANAGE = "magazines.manage"
     # System
     UPLOADS = "uploads"
     CACHE_RESET = "cache.reset"
@@ -158,6 +160,7 @@ CATALOGUE: dict[Perm, PermInfo] = {
     ),
     Perm.KPI_VIEW: PermInfo("club", "See the teams' delivery points", "عرض نقاط تسليم الفرق"),
     Perm.KPI_TARGETS: PermInfo("club", "Set departments' monthly target points", "تحديد نقاط الهدف الشهري للأقسام"),
+    Perm.MAGAZINES_MANAGE: PermInfo("club", "Manage club magazines", "إدارة مجلات النادي"),
     Perm.UPLOADS: PermInfo("club", "Upload images and files", "رفع الصور والملفات"),
     Perm.CACHE_RESET: PermInfo("club", "Reset the leaderboard's cache", "تحديث ذاكرة لوحة الصدارة"),
     Perm.FORMS_ADMIN: PermInfo("club", "Maintain Google Forms syncing", "صيانة مزامنة نماذج Google"),
