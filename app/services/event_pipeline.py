@@ -400,7 +400,7 @@ def overlapping(
     ]
 
 
-def _check_bookable(
+def check_bookable(
     session: Session,
     caller: Caller,
     start: date,
@@ -539,7 +539,7 @@ def book(
     if session.get(Departments, department_id) is None:
         raise NotFound("Department", department_id)
     _check_one_live_hold(session, department_id)
-    bumped = _check_bookable(session, caller, start, end, None, bumps or {})
+    bumped = check_bookable(session, caller, start, end, None, bumps or {})
     request = EventRequests(
         department_id=department_id,
         requested_by=caller.member.id,
@@ -592,7 +592,7 @@ def redate(
     if is_draft:
         _check_one_live_hold(session, request.department_id, ignore_id=request.id)
     old_start, old_end = request.start_date, request.end_date
-    bumped = _check_bookable(session, caller, start, end, request.id, bumps or {})
+    bumped = check_bookable(session, caller, start, end, request.id, bumps or {})
     history.record(
         session,
         PipelineHistoryAction.REDATED,
@@ -1513,7 +1513,7 @@ def _apply_confirmation(
         logger.info("Request %s confirmed by Logistics with changes: %s", request.id, [c["field"] for c in changes])
     else:
         kind = PipelineNotificationKind.DATES_CHANGED
-        _check_bookable(session, caller, new[0], new[1], request.id)
+        check_bookable(session, caller, new[0], new[1], request.id)
         request.start_date, request.end_date = new
         request.day_modes = {d.isoformat(): m for d, m in (confirmation.day_modes or {}).items()}
         payload["from"] = [d.isoformat() if d else None for d in old]

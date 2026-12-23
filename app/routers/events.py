@@ -48,23 +48,21 @@ from app.routers.models import (
 from app.clients import GDrive
 from app.helpers import CurrentMember, MemberOrGuest
 from app.services.event_follow_ups import FollowUps, finish
+from app.services import event_points, events as events_service
 from app.services.events import create_full_event
-from app.services import event_points
 from app.services.google_client import set_form_publish_state
 from app.semesters import resolve_semester
 from time import perf_counter
 from typing import Annotated, Literal
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select
-from app.exceptions import DataIntegrityError, DriveIntegrationNotConfigured, PermissionDenied, RegistrationNotSupported
+from app.exceptions import DriveIntegrationNotConfigured, PermissionDenied, RegistrationNotSupported
 from app.dependencies import DB
 from sqlalchemy.orm import Session
 from app.DB import event_pipeline as pipeline_queries
 from app.DB.schema import (
     Events,
     EventHistoryAction,
-    EventRequestLocationScope,
-    EventRequestStage,
     EventsContentLinkKind,
     EventsLocationType,
     EventsMeetingUrlVisibility,
@@ -74,7 +72,7 @@ from app.DB.schema import (
     FormType,
     Members,
 )
-from app.services import event_history, event_lifecycle, event_pipeline, pipeline_amendment
+from app.services import event_history, event_lifecycle, pipeline_amendment
 from app.services.push import cases as push_cases
 
 from app.routers.responses import DetailResponse
@@ -357,14 +355,6 @@ def _person(member: Members | None) -> dict | None:
     return {"member_id": member.id, "name": member.name} if member else None
 
 
-def _check_official_event(is_official: int | bool | None, location_type: EventsLocationType) -> None:
-    if bool(is_official) and location_type == EventsLocationType.ONLINE:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Official events must be on-site at the university (not online)",
-        )
-
-
 @router.post(
     "/",
     status_code=status.HTTP_201_CREATED,
@@ -380,7 +370,7 @@ def create_event(
     background_tasks: BackgroundTasks,
 ):
     access.require(Perm.EVENTS_CREATE, event_data.department_id)
-    _check_official_event(event_data.event.is_official, event_data.event.location_type)
+    events_service.check_official_event(event_data.event.is_official, event_data.event.location_type)
     try:
         logger.info("Member [%s] creating New Event and Associated Form", member.id)
         new_event, _ = create_full_event(session, event_data, responsible_member_id=member.id, created_by=member.id)
@@ -417,213 +407,13 @@ def create_event(
 def update_event(
     event_id: int, event_data: UpdateEventModel, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks
 ):
-    member = caller.member
-    # A pipeline draft is changed, published and dropped from its request, not from here.
-    pipeline_event.refuse_if_held(session, event_id)
     try:
-        logger.info(f"Updating Event [{event_id}]")
-        # 1. Validate event dates early before locking
-        _check_official_event(event_data.event.is_official, event_data.event.location_type)
-        if event_data.event.end_datetime < event_data.event.start_datetime:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="End datetime must be after start datetime. For overnight events, the end date should be the next day.",
-            )
-
-        linked_request = pipeline_queries.get_request_for_event(session, event_id)
-        if (
-            bool(event_data.event.is_official)
-            and linked_request is not None
-            and linked_request.location_scope == EventRequestLocationScope.OUTSIDE
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Official events must be on-site at the university (off-campus events cannot be marked official)",
-            )
-        is_linked_published = linked_request is not None and linked_request.stage == EventRequestStage.PUBLISHED
-        new_start_date = event_data.event.start_datetime.date()
-        new_end_date = event_data.event.end_datetime.date()
-        dates_moving = is_linked_published and (
-            linked_request.start_date != new_start_date or linked_request.end_date != new_end_date
-        )
-
-        # Preserve Meet link on hybrid pipeline events when staying on the same dates (editing title/venue/etc.).
-        # Moving dates via the plain /events form (which has no per-day mode picker) resets it to plain on-site.
-        keep_meeting_url = bool(
-            is_linked_published
-            and not dates_moving
-            and event_data.event.location_type == EventsLocationType.ON_SITE
-            and "online" in (linked_request.day_modes or {}).values()
-        )
-
-        # Acquire booking lock and validate calendar availability when moving dates of a linked event.
-        if dates_moving:
-            with event_pipeline.booking_lock(session):
-                # Only another request on those days refuses the move; the lockout and bans bind bookings, not edits.
-                event_pipeline._check_bookable(
-                    session, caller, new_start_date, new_end_date, linked_request.id, booking_rules=False
-                )
-                existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
-                before = event_history.snapshot(existing) if existing else {}
-                push_before = push_cases.event_state(existing) if existing else {}
-                points_before: dict = {}
-                attendance_log = log_queries.get_attendable_logs(session, event_id)
-                attendance_before = log_queries.get_log_points(session, attendance_log.id) if attendance_log else None
-                if event_data.legacy_status is not None and existing is not None:
-                    event_data.event.status = existing.status.value
-                updated_event = events_queries.update_event(
-                    session, event_id, event_data.event, keep_meeting_url=keep_meeting_url
-                )
-        else:
-            # Serialize edits, including the first adjustment when no row exists yet.
-            existing = session.scalar(select(Events).where(Events.id == event_id).with_for_update())
-            before = event_history.snapshot(existing) if existing else {}
-            push_before = push_cases.event_state(existing) if existing else {}
-            points_before = {}
-            attendance_log = log_queries.get_attendable_logs(session, event_id)
-            attendance_before = log_queries.get_log_points(session, attendance_log.id) if attendance_log else None
-            if event_data.legacy_status is not None and existing is not None:
-                # An old app build sent the old status back: keep the event's own.
-                event_data.event.status = existing.status.value
-            updated_event = events_queries.update_event(
-                session, event_id, event_data.event, keep_meeting_url=keep_meeting_url
-            )
-        assert updated_event != -1, f"Event with id [{event_id}] hit an IntegrityError while updating."
-
-        if updated_event is None:
-            logger.error(f"HTTP 404: Event [{event_id}] not found")
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
-        logger.info(f"Updated Event [{event_id}]: {updated_event.name}")
-
-        # 2. Get all logs for this event
-        logs = log_queries.get_logs_by_event_id(session, event_id)
-        if not logs or len(logs) < 2:
-            logger.error(f"HTTP 500: Event [{event_id}] does not have expected logs")
-            raise DataIntegrityError("Event logs not found")
-        logger.info(f"Found [{len(logs)}] logs for event [{event_id}]")
-
-        # 3. Identify department log and member log
-        # Department log has DepartmentsLogs entries, member log doesn't
-        department_log = None
-        member_log = None
-        for log_entry in logs:
-            current_dept_id = log_queries.get_department_id_from_log(session, log_entry.id)
-            if current_dept_id is not None:
-                department_log = log_entry
-            else:
-                member_log = log_entry
-
-        if not department_log or not member_log:
-            logger.error(f"HTTP 500: Could not identify department and member logs for event [{event_id}]")
-            raise DataIntegrityError("Could not identify logs")
-
-        points_before = {
-            "department_action_id": department_log.action_id,
-            "member_action_id": member_log.action_id,
-            "department_id": log_queries.get_department_id_from_log(session, department_log.id),
-        }
-
-        # 4. Actions list: first = department action, second = member action
-        department_action = event_data.actions[0]
-        member_action = event_data.actions[1]
-        logger.info(f"Department action: [{department_action.action_id}], Member action: [{member_action.action_id}]")
-
-        # 5. Update department log action_id
-        log_queries.update_log_action_id(session, department_log.id, department_action.action_id)
-        logger.info(f"Updated department log [{department_log.id}] action_id to [{department_action.action_id}]")
-
-        # 6. Update member log action_id
-        log_queries.update_log_action_id(session, member_log.id, member_action.action_id)
-        logger.info(f"Updated member log [{member_log.id}] action_id to [{member_action.action_id}]")
-
-        # 7. Handle department_id and/or days change
-        current_dept_id = log_queries.get_department_id_from_log(session, department_log.id)
-        new_dept_id = department_action.department_id
-        current_dept_logs_count = log_queries.get_department_logs_count(session, department_log.id)
-
-        new_days = (updated_event.end_datetime - updated_event.start_datetime).days + 1
-
-        logger.info(
-            f"Current: dept_id=[{current_dept_id}], days=[{current_dept_logs_count}]. New: dept_id=[{new_dept_id}], days=[{new_days}]"
-        )
-
-        # if Department changed - delete all and recreate
-        if new_dept_id is not None and current_dept_id != new_dept_id:
-            logger.info(f"Department changed from [{current_dept_id}] to [{new_dept_id}]")
-
-            deleted_count = log_queries.delete_department_logs_by_log_id(session, department_log.id)
-            logger.info(f"Deleted [{deleted_count}] old department logs for log [{department_log.id}]")
-
-            for day in range(new_days):
-                log_queries.create_department_log(session, new_dept_id, department_log.id)
-            logger.info(f"Created [{new_days}] department logs for new department [{new_dept_id}]")
-
-        # if Same department but days changed
-        elif current_dept_logs_count != new_days:
-            dept_id_to_use = new_dept_id if new_dept_id is not None else current_dept_id
-            if dept_id_to_use is None:
-                raise DataIntegrityError(
-                    f"Log [{department_log.id}] has no department id and none was provided in the update"
-                )
-
-            # if days increased - add more department logs
-            if new_days > current_dept_logs_count:
-                days_to_add = new_days - current_dept_logs_count
-                logger.info(
-                    f"Days increased from [{current_dept_logs_count}] to [{new_days}], adding [{days_to_add}] department logs"
-                )
-                for _ in range(days_to_add):
-                    log_queries.create_department_log(session, dept_id_to_use, department_log.id)
-            # if Days decreased - remove some department logs
-            else:
-                days_to_remove = current_dept_logs_count - new_days
-                logger.info(
-                    f"Days decreased from [{current_dept_logs_count}] to [{new_days}], removing [{days_to_remove}] department logs"
-                )
-                log_queries.delete_n_department_logs(session, department_log.id, days_to_remove)
-
-        if event_data.attendance_points is not None:
-            attendance_log = log_queries.get_attendable_logs(session, event_id)
-            if attendance_log is None:
-                raise HTTPException(status_code=400, detail="Event has no attendable log")
-            log_queries.set_log_points(session, attendance_log, event_data.attendance_points)
-
-        changed = event_history.changes(before, event_history.snapshot(updated_event))
-        if event_data.attendance_points is not None:
-            changed |= event_history.changes(
-                {"attendance_points": attendance_before}, {"attendance_points": event_data.attendance_points}
-            )
-        if points_before:
-            points_after = {
-                "department_action_id": event_data.actions[0].action_id,
-                "member_action_id": event_data.actions[1].action_id,
-                "department_id": event_data.actions[0].department_id or points_before["department_id"],
-            }
-            changed |= event_history.changes(points_before, points_after)
-        recorded = (
-            event_history.record(session, updated_event, EventHistoryAction.EDITED, member, changed)
-            if changed
-            else None
-        )
-        pushed = push_cases.event_changed(session, updated_event, push_before, recorded.id if recorded else None)
-        follow_ups = pipeline_amendment.sync_from_event_edit(
-            session,
-            member,
-            updated_event,
-            department_action_id=department_action.action_id,
-            member_action_id=member_action.action_id,
-        ).merge(
-            FollowUps(
-                push=bool(pushed),
-                refresh_points_cache=event_data.attendance_points is not None or "semester_id" in changed,
-            )
-        )
-        finish(session, background_tasks, follow_ups)
+        updated_event, follow_ups = events_service.update_full_event(session, event_id, event_data, caller)
+        finish(session, background_tasks, follow_ups, commit=False)
         session.refresh(updated_event)
         event_lifecycle.attach_event_phase(updated_event)
         logger.info(f"Event [{event_id}] updated successfully")
         return updated_event
-
     finally:
         logger.debug("request body: %s", event_data.model_dump(mode="json"))
 
@@ -699,112 +489,18 @@ def update_event_status(
     caller: CurrentCaller,
     background_tasks: BackgroundTasks,
 ):
-    member = caller.member
-    # A pipeline draft is changed, published and dropped from its request, not from here.
-    pipeline_event.refuse_if_held(session, event_id)
-    event = events_queries.get_event_by_id(session, event_id)
-    if not event:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Event not found")
-    old_status = event.status
-    new_status = EventsStatus(status_data.status)
-    if status_data.legacy_status == "closed" and event_lifecycle.riyadh_now() < event.start_datetime:
-        # Old app builds: closing an event before its start was its cancellation.
-        new_status = EventsStatus.CANCELLED
-    linked_request = pipeline_queries.get_request_for_event(session, event_id)
-    restoring_request = (
-        linked_request is not None
-        and linked_request.stage == EventRequestStage.CANCELLED
-        and old_status == EventsStatus.CANCELLED
-        and new_status == EventsStatus.PUBLISHED
-    )
-    push_before = push_cases.event_state(event)
-    form = session.scalar(select(Forms).where(Forms.event_id == event_id))
-    old_reg_status = form.registration_status if form is not None else None
-    was_google_published = event_lifecycle.should_google_form_be_published(event, form)
-
-    def _apply_status_change() -> FollowUps:
-        event.status = new_status
-        if new_status != old_status:
-            now = event_lifecycle.utc_now()
-            if new_status == EventsStatus.PUBLISHED:
-                if event.published_at is None:
-                    event.published_at = now
-                event.cancelled_at = None
-            elif new_status == EventsStatus.CANCELLED:
-                event.cancelled_at = now
-            elif new_status == EventsStatus.DRAFT:
-                event.cancelled_at = None
-
-        if form is not None and form.form_type != FormType.NONE:
-            if new_status == EventsStatus.CANCELLED:
-                form.registration_status = FormRegistrationStatus.CLOSED
-            elif new_status == EventsStatus.DRAFT:
-                form.registration_status = FormRegistrationStatus.NOT_OPEN
-            elif new_status == EventsStatus.PUBLISHED:
-                if status_data.legacy_status in ("active", "closed"):
-                    form.registration_status = FormRegistrationStatus.CLOSED
-                elif status_data.open_registration is True:
-                    form.registration_status = FormRegistrationStatus.OPEN
-                elif status_data.open_registration is False and form.registration_status == FormRegistrationStatus.OPEN:
-                    form.registration_status = FormRegistrationStatus.NOT_OPEN
-
-        recorded = None
-        if event.status != old_status:
-            recorded = event_history.record(
-                session,
-                event,
-                EventHistoryAction.STATUS_CHANGED,
-                member,
-                {"status": [old_status.value, event.status.value]},
-            )
-        elif form is not None and old_reg_status is not None and form.registration_status != old_reg_status:
-            event_history.record(
-                session,
-                event,
-                EventHistoryAction.REGISTRATION_CHANGED,
-                member,
-                {"registration_status": [old_reg_status.value, form.registration_status.value]},
-            )
-        pushed = push_cases.event_changed(session, event, push_before, recorded.id if recorded else None)
-        cancelled_fu = (
-            pipeline_amendment.sync_from_event_cancelled(session, member, event)
-            if event.status == EventsStatus.CANCELLED and old_status != EventsStatus.CANCELLED
-            else FollowUps()
-        )
-        restored_fu = (
-            pipeline_amendment.sync_from_event_restored(session, member, event) if restoring_request else FollowUps()
-        )
-        cache_needed = event.status != old_status or (form is not None and form.registration_status != old_reg_status)
-        return cancelled_fu.merge(restored_fu).merge(FollowUps(push=bool(pushed), reset_cache=cache_needed))
-
-    if restoring_request and linked_request is not None:
-        with event_pipeline.booking_lock(session):
-            # Refuse restoring onto days another request booked while this event was cancelled.
-            event_pipeline._check_bookable(
-                session,
-                caller,
-                event.start_datetime.date(),
-                event.end_datetime.date(),
-                linked_request.id,
-                booking_rules=False,
-            )
-            follow_ups = _apply_status_change()
-            session.commit()
-    else:
-        follow_ups = _apply_status_change()
-        session.commit()
-
+    event, follow_ups, google_form_sync = events_service.update_event_status(session, event_id, status_data, caller)
     # Sync attached Google Form publish state when effective Google Form publishing flips.
     # Best-effort: the event and form state in MySQL is the source of truth.
-    is_google_published = event_lifecycle.should_google_form_be_published(event, form)
-    if form is not None and form.google_form_id and is_google_published != was_google_published:
+    if google_form_sync is not None:
+        google_form_id, is_google_published = google_form_sync
         try:
-            set_form_publish_state(form.google_form_id, is_published=is_google_published)
+            set_form_publish_state(google_form_id, is_published=is_google_published)
         except Exception:
             logger.exception(
                 "Failed to %s Google Form %s for event %s",
                 "publish" if is_google_published else "unpublish",
-                form.google_form_id,
+                google_form_id,
                 event_id,
             )
 

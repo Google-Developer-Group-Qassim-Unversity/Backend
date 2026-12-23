@@ -390,7 +390,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
         if new_start is None or new_end is None:
             raise PipelineConflict("bad_range", "Both start_date and end_date are required", 422)
         if (new_start, new_end) != (request.start_date, request.end_date):
-            bumped = pipeline._check_bookable(session, caller, new_start, new_end, request.id, bumps)
+            bumped = pipeline.check_bookable(session, caller, new_start, new_end, request.id, bumps)
             request.start_date = new_start
             request.end_date = new_end
             request.undated_reason = None
