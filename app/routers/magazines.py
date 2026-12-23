@@ -29,11 +29,15 @@ router = APIRouter(prefix="/magazines", tags=["Magazines"])
 SLUG_PATTERN = r"^[a-z0-9]+(?:-[a-z0-9]+)*$"
 
 
-def _slugify(title: str) -> str:
+def _slugify(title: str, publish_date: date) -> str:
+    """The magazine's address on the website, from its title when that is in English.
+
+    An Arabic title keeps only scraps such as "2026" or "pdf", so its month names it instead.
+    """
     ascii_part = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:100].strip("-")
-    if ascii_part:
+    if title.isascii() and ascii_part:
         return ascii_part
-    return f"magazine-{new_id()[:8]}"
+    return f"magazine-{publish_date:%Y-%m}"
 
 
 class MagazineFileResponse(BaseClassModel):
@@ -336,7 +340,7 @@ def get_magazine_file(file_id: str, session: DB):
     dependencies=[Depends(Require(Perm.MAGAZINES_MANAGE))],
 )
 def create_magazine(payload: CreateMagazineRequest, actor: CurrentMember, session: DB):
-    slug = payload.slug or _slugify(payload.title)
+    slug = payload.slug or _slugify(payload.title, payload.publish_date)
     if magazines_queries.get_magazine_by_slug(session, slug) is not None:
         if payload.slug is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Magazine slug '{slug}' already exists")
