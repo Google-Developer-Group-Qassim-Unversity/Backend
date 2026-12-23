@@ -33,6 +33,7 @@ from app.routers import (
     submissions,
     submissions_manual,
     points,
+    point_requests,
     semesters,
     health,
     cache,
@@ -128,6 +129,7 @@ app.include_router(health.router)
 app.include_router(members.router)
 app.include_router(events.router)
 app.include_router(points.router)
+app.include_router(point_requests.router)
 app.include_router(semesters.router)
 app.include_router(attendance.router)
 app.include_router(attendance_feedback.router)

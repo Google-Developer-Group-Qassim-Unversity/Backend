@@ -316,6 +316,13 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "PUT /attendance/{event_id:int}/feedback": "authenticated_guard",
     "GET /attendance/{event_id:int}/feedback/me": "authenticated_guard",
     "GET /attendance/{event_id:int}/feedback": "attendance.feedback_view for event",
+    # Point requests (GDG-36).
+    "POST /point-requests": "points.request",
+    "GET /point-requests": "points.request or points.request_review",
+    "GET /point-requests/{request_id}": "points.request or points.request_review",
+    "POST /point-requests/{request_id}/approve": "points.request_review",
+    "POST /point-requests/{request_id}/reject": "points.request_review",
+    "DELETE /point-requests/{request_id}": "points.request or points.request_review",
 }
 
 

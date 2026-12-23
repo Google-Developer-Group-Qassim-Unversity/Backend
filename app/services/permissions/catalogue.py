@@ -48,6 +48,8 @@ class Perm(StrEnum):
     # Points
     POINTS_CATALOGUE = "points.catalogue"
     POINTS_CUSTOM = "points.custom"
+    POINTS_REQUEST = "points.request"
+    POINTS_REQUEST_REVIEW = "points.request_review"
     # People and structure
     MEMBERS_CREATE = "members.create"
     CLUB_STRUCTURE_MANAGE_ROSTER = "club_structure.manage_roster"
@@ -117,6 +119,10 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.CERTIFICATES_MANUAL: PermInfo("club", "Issue a certificate by hand", "إصدار شهادة يدويًا"),
     Perm.POINTS_CATALOGUE: PermInfo("club", "Manage point actions", "إدارة بنود النقاط"),
     Perm.POINTS_CUSTOM: PermInfo("club", "Award custom points", "منح نقاط مخصصة"),
+    Perm.POINTS_REQUEST: PermInfo("club", "Request points for members or departments", "طلب نقاط للأعضاء أو الأقسام"),
+    Perm.POINTS_REQUEST_REVIEW: PermInfo(
+        "club", "Approve or reject point requests", "الموافقة على طلبات النقاط أو رفضها"
+    ),
     Perm.MEMBERS_CREATE: PermInfo("club", "Add members", "إضافة الأعضاء"),
     Perm.CLUB_STRUCTURE_MANAGE_ROSTER: PermInfo("dept", "Manage the department's roster", "إدارة أعضاء القسم"),
     Perm.CLUB_STRUCTURE_MANAGE: PermInfo(
