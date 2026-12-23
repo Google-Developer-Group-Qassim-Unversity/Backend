@@ -2342,15 +2342,55 @@ class MonthlyTargets(Base):
     setter: Mapped[Optional["Members"]] = relationship("Members")
 
 
+class MagazineFileStatus(str, enum.Enum):
+    PROCESSING = "processing"
+    READY = "ready"
+    FAILED = "failed"
+
+
+class MagazineFiles(Base):
+    """A magazine PDF in our storage and the page images made from it.
+
+    Everything lives under ``base_url``: ``magazine.pdf``, ``page-001.webp`` and
+    ``thumb-001.webp`` onwards. The storage copies outlive a deleted magazine.
+    """
+
+    __tablename__ = "magazine_files"
+    __table_args__ = (
+        ForeignKeyConstraint(["created_by"], ["members.id"], name="fk_magazine_files_created_by", ondelete="SET NULL"),
+        Index("fk_magazine_files_created_by", "created_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    base_url: Mapped[str] = mapped_column(String(300), nullable=False)
+    status: Mapped[MagazineFileStatus] = mapped_column(
+        Enum(MagazineFileStatus, values_callable=lambda cls: [member.value for member in cls]), nullable=False
+    )
+    page_count: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    pages_ready: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False, server_default=text("'0'"))
+    page_width: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    page_height: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
+    )
+
+
 class Magazines(Base):
     """Club magazines shown on the public site and managed from Admin (GDG-23)."""
 
     __tablename__ = "magazines"
     __table_args__ = (
         ForeignKeyConstraint(["created_by"], ["members.id"], name="fk_magazines_created_by", ondelete="SET NULL"),
+        ForeignKeyConstraint(["file_id"], ["magazine_files.id"], name="fk_magazines_file"),
         Index("uq_magazines_slug", "slug", unique=True),
         Index("ix_magazines_visibility_date", "is_hidden", "publish_date"),
         Index("fk_magazines_created_by", "created_by"),
+        Index("fk_magazines_file", "file_id"),
     )
 
     id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
@@ -2363,6 +2403,9 @@ class Magazines(Base):
     publish_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
     pages: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
     is_hidden: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
+    # Set when the magazine is a PDF uploaded to us. `pdf_url`, `cover_image` and `pages` are then copied from the file.
+    file_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
+    cover_page: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
     created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
@@ -2372,6 +2415,7 @@ class Magazines(Base):
     )
 
     creator: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[created_by])
+    file: Mapped[Optional["MagazineFiles"]] = relationship("MagazineFiles", lazy="joined")
 
 
 class AttendanceFeedback(Base):
