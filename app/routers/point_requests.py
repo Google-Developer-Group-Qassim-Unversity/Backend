@@ -41,7 +41,7 @@ class CreatePointRequestBody(BaseClassModel):
     title: str = Field(min_length=1, max_length=150)
     reason: str | None = Field(default=None, max_length=2000)
     recipient_type: Literal["member", "department"]
-    points: int
+    points: int = Field(ge=-10000, le=10000)
     source_action_id: int | None = None
     points_override: bool = False
     label_en: str | None = Field(default=None, max_length=150)
@@ -97,7 +97,7 @@ class PointRequestResponse(BaseClassModel):
     title: str
     reason: str | None = None
     recipient_type: Literal["member", "department"]
-    points: int
+    points: int = Field(ge=-10000, le=10000)
     source_action_id: int | None = None
     label_en: str | None = None
     label_ar: str | None = None
@@ -282,10 +282,16 @@ def approve_point_request(
     if req.status != PointRequestStatus.PENDING:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Point request is already {req.status.value}")
 
+    semester_id = req.semester_id
+    if req.event_id is not None:
+        event = events_queries.get_event_by_id(session, req.event_id)
+        semester_id = event.semester_id
+        req.semester_id = semester_id
+
     bonus = bonuses_queries.create_bonus(
         session,
         title=req.title,
-        semester_id=req.semester_id,
+        semester_id=semester_id,
         given_at=req.given_at,
         is_public=bool(req.is_public),
         event_id=req.event_id,
@@ -305,7 +311,7 @@ def approve_point_request(
         if req.recipient_type == BonusRecipientType.MEMBER
         else [r.department_id for r in req.recipients if r.department_id is not None]
     )
-    added = bonuses_queries.set_grant_recipients(session, grant, recipient_ids, now=req.given_at)
+    added = bonuses_queries.set_grant_recipients(session, grant, recipient_ids)
     pushed = False
     if req.recipient_type == BonusRecipientType.MEMBER and added:
         pushed = push_triggers.bonus_points_given(session, bonus, grant, added) > 0

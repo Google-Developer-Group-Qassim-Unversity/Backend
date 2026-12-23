@@ -118,3 +118,50 @@ def test_point_requests_require_permissions(clerk_client: TestClient, seed_refs)
             )
         )
         assert_forbidden(clerk_client.get("/point-requests"))
+
+
+def test_approved_past_dated_request_counts_in_weekly_summary_like_direct_bonus(
+    clerk_client: TestClient, db_session, seed_refs
+):
+    from datetime import date, timedelta
+
+    from app.services.push.cases import semester_points
+
+    past_given_at = "2026-06-29T10:00:00"
+
+    # 1. Direct bonus for Ahmed with a past given_at
+    with _as(StaffEverywhere(granted=frozenset({Perm.POINTS_CUSTOM})), FAKE_ADMIN_CREDENTIALS):
+        direct_resp = clerk_client.post(
+            "/bonuses",
+            json={
+                "title": "Direct Past Bonus",
+                "given_at": past_given_at,
+                "grants": [{"recipient_type": "member", "points": 15, "member_ids": [seed_refs.ahmed.id]}],
+            },
+        )
+        assert direct_resp.status_code == 201
+        sem_id = direct_resp.json()["semester_id"]
+
+    # 2. Point request for Sara with the exact same past given_at, then approved now
+    with _as(StaffEverywhere(granted=frozenset({Perm.POINTS_REQUEST})), FAKE_ADMIN_CREDENTIALS):
+        req_resp = clerk_client.post(
+            "/point-requests",
+            json={
+                "title": "Requested Past Bonus",
+                "recipient_type": "member",
+                "points": 15,
+                "given_at": past_given_at,
+                "member_ids": [seed_refs.sara.id],
+            },
+        )
+        assert req_resp.status_code == 201
+        req_id = req_resp.json()["id"]
+
+    with _as(StaffEverywhere(granted=frozenset({Perm.POINTS_REQUEST_REVIEW})), FAKE_ADMIN_CREDENTIALS):
+        assert_2xx(clerk_client.post(f"/point-requests/{req_id}/approve"))
+
+    db_session.expire_all()
+    week_from = date.today() - timedelta(days=6)
+    totals = semester_points(db_session, sem_id, {seed_refs.ahmed.id, seed_refs.sara.id}, week_from=week_from)
+    assert totals[seed_refs.ahmed.id] == (15, 15)
+    assert totals[seed_refs.sara.id] == (15, 15)
