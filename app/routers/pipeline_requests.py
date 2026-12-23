@@ -547,8 +547,9 @@ def generate_event_request_meet(request_id: str, session: DB, caller: CurrentCal
     request = service.get_request_for(session, caller, request_id)
     schedule = service.check_meet_generation(session, caller, request)
     title, description = service.meet_title(request, service.get_task(request, PipelineTeam.LOGISTICS))
+    cohost_emails = [request.presenter_email] if request.presenter_email else ()
     try:
-        meeting = google_meet.create_meeting(title, description, schedule)
+        meeting = google_meet.create_meeting(title, description, schedule, cohost_emails=cohost_emails)
     except google_meet.MeetError as error:
         logger.error("Request %s: Google refused the Meet link (%s)", request_id, error)
         raise PipelineConflict("meet_failed", f"Google could not create the link: {error}", 502) from error
