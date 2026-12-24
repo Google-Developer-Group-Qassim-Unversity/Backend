@@ -14,6 +14,7 @@ from app.DB import submissions as submission_queries
 from app.DB.schema import Events, FormRegistrationStatus, Forms, Members, MembersGender, Submissions
 from app.services import event_pipeline_clock
 from tests.utils import assert_2xx, assert_bad_request, assert_conflict, assert_not_found, semester_id_on
+from tests.event_support import days
 
 
 @pytest.fixture(autouse=True)
@@ -50,8 +51,7 @@ def make_form(
     event = Events(
         name="test event",
         description="test description",
-        start_datetime=start_datetime,
-        end_datetime=end_datetime,
+        days=days(start_datetime, end_datetime),
         semester_id=semester_id_on(db_session, end_datetime.date().isoformat()),
         status=status,
         location_type="on-site",

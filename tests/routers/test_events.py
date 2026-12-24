@@ -12,6 +12,10 @@ from tests.utils import (
     semester_id_on,
 )
 from app.DB.schema import Events, Submissions
+from app.main import app
+from app.services.permissions.access import Access
+from app.services.permissions.dependencies import get_access
+from tests.event_support import attend, days
 
 
 def test_authorized_create_event(admin_client: TestClient):
@@ -265,8 +269,7 @@ def test_unauthorized_update_event(clerk_client: TestClient, db_session):
     event = Events(
         name="test event",
         description="test description",
-        start_datetime=datetime(2026, 3, 1, 0, 0, 0),
-        end_datetime=datetime(2026, 3, 2, 0, 0),
+        days=days(datetime(2026, 3, 1, 0, 0, 0), datetime(2026, 3, 2, 0, 0)),
         semester_id=semester_id_on(db_session, "2026-03-02"),
         status="draft",
         location_type="on-site",
@@ -313,8 +316,7 @@ def test_unauthorized_delete_event(clerk_client: TestClient, db_session):
     event = Events(
         name="test event",
         description="test description",
-        start_datetime=datetime(2026, 3, 1, 0, 0, 0),
-        end_datetime=datetime(2026, 3, 2, 0, 0),
+        days=days(datetime(2026, 3, 1, 0, 0, 0), datetime(2026, 3, 2, 0, 0)),
         semester_id=semester_id_on(db_session, "2026-03-02"),
         status="draft",
         location_type="on-site",
@@ -713,20 +715,17 @@ def test_update_event_days_decrease(admin_client: TestClient, seed_refs):
 
 
 def test_paginated_events_include_department_and_attendance(admin_client: TestClient, db_session, seed_refs):
-    from app.DB.schema import Logs, MembersLogs
-
     event = admin_client.post(
-        "/events", json=make_create_event_payload(seed_refs=seed_refs, department_id=seed_refs.dept_business.id)
+        "/events",
+        json=make_create_event_payload(
+            seed_refs=seed_refs,
+            department_id=seed_refs.dept_business.id,
+            event=make_event(end_datetime="2026-06-30T00:00:00"),
+        ),
     ).json()
-    member_log_id = None
-    logs = db_session.query(Logs).filter(Logs.event_id == event["id"]).all()
-    for log in logs:
-        if log.action_id == seed_refs.member_action.id:
-            member_log_id = log.id
-    assert member_log_id is not None
-    db_session.add(MembersLogs(member_id=seed_refs.ahmed.id, log_id=member_log_id, date=datetime.now()))
-    db_session.add(MembersLogs(member_id=seed_refs.sara.id, log_id=member_log_id, date=datetime.now()))
-    db_session.add(MembersLogs(member_id=seed_refs.ahmed.id, log_id=member_log_id, date=datetime(2026, 6, 30)))
+    stored = db_session.get(Events, event["id"])
+    for member_id, day in ((seed_refs.ahmed.id, 1), (seed_refs.sara.id, 1), (seed_refs.ahmed.id, 2)):
+        attend(db_session, stored, member_id, day)
     db_session.commit()
 
     response = admin_client.get("/events/paginated")
@@ -741,15 +740,10 @@ def test_paginated_events_include_department_and_attendance(admin_client: TestCl
 
 
 def test_paginated_events_without_department_or_attendance(admin_client: TestClient, db_session, seed_refs):
-    from app.DB.schema import DepartmentsLogs, Logs
-
     event = admin_client.post(
         "/events", json=make_create_event_payload(seed_refs=seed_refs, department_id=seed_refs.dept_design.id)
     ).json()
-    for log in db_session.query(Logs).filter(Logs.event_id == event["id"]).all():
-        row = db_session.query(DepartmentsLogs).filter(DepartmentsLogs.log_id == log.id).first()
-        if row:
-            db_session.delete(row)
+    db_session.get(Events, event["id"]).department_id = None
     db_session.commit()
 
     response = admin_client.get("/events/paginated")
@@ -809,3 +803,23 @@ def test_open_events_carry_the_level(admin_client: TestClient, frozen):
 
     listed = next(e for e in admin_client.get("/events/open").json() if e["id"] == event["id"])
     assert listed["level"] == "advanced"
+
+
+def test_events_carry_their_attendance_for_staff_only(admin_client: TestClient, db_session, seed_refs, monkeypatch):
+    event = admin_client.post(
+        "/events",
+        json=make_create_event_payload(seed_refs=seed_refs, event=make_event(end_datetime="2026-06-30T00:00:00")),
+    ).json()
+    stored = db_session.get(Events, event["id"])
+    for member_id, day in ((seed_refs.ahmed.id, 1), (seed_refs.sara.id, 1), (seed_refs.ahmed.id, 2)):
+        attend(db_session, stored, member_id, day)
+    db_session.commit()
+
+    def counts():
+        listed = next(row for row in admin_client.get("/events").json() if row["id"] == event["id"])
+        return listed["attendance_count"], admin_client.get(f"/events/{event['id']}").json()["attendance_count"]
+
+    assert counts() == (2, 2)
+    # A member without any permission reads what the public site reads.
+    monkeypatch.setitem(app.dependency_overrides, get_access, lambda: Access())
+    assert counts() == (None, None)

@@ -1,9 +1,19 @@
 import re
 
-from pydantic import BaseModel, HttpUrl, EmailStr, Field, field_validator, conlist, ConfigDict, model_validator
+from pydantic import (
+    BaseModel,
+    NaiveDatetime,
+    HttpUrl,
+    EmailStr,
+    Field,
+    field_validator,
+    conlist,
+    ConfigDict,
+    model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 from typing import List, Literal, Dict
-from datetime import datetime
+from datetime import date as Date, datetime
 from pydantic.types import JsonValue
 from app.member_names import validate_member_name
 from app.config import config
@@ -25,6 +35,23 @@ class PaginationMeta_model(BaseClassModel):
     page: int
     page_size: int
     total_pages: int
+
+
+class EventDay_model(BaseClassModel):
+    """One day of an event (``event_days``), Riyadh wall clock. ``date`` is the date it starts."""
+
+    id: str
+    date: Date
+    starts_at: datetime
+    ends_at: datetime
+
+
+class EventDayInput(BaseModel):
+    """A day an event should have. ``id`` keeps a stored day, and its attendance, when its time changes."""
+
+    id: str | None = None
+    starts_at: NaiveDatetime
+    ends_at: NaiveDatetime
 
 
 EventLevel = Literal["beginner", "intermediate", "advanced"]
@@ -58,6 +85,19 @@ class EventFields_model(BaseClassModel):
     published_at: datetime | None = None
     cancelled_at: datetime | None = None
     phase: EventPhase | None = None
+    # Output only: when the event is, in order. The start and end above are the first
+    # day's start and the last day's end. Ignored here on input, so an event can be
+    # sent back as it was read; ``days`` next to ``event`` changes them.
+    days: list[EventDay_model] = []
+
+    @field_validator("days", mode="wrap")
+    @classmethod
+    def _days_never_refuse_input(cls, value, handler):
+        """A client that echoes the event back never fails on its days, whatever it made of them."""
+        try:
+            return handler(value)
+        except ValueError:
+            return []
 
 
 class Events_model(EventFields_model):
@@ -88,6 +128,8 @@ class EventsWithContentLinks_model(Events_model):
     in_pipeline_request_id: str | None = None
     # Set on ``GET /events/`` and ``GET /events/{id}`` for staff whenever this event came from a pipeline request.
     pipeline_request_id: str | None = None
+    # Distinct members who attended any day. Only for staff; null for everyone else.
+    attendance_count: int | None = None
 
 
 def _require_present(value) -> str:
@@ -314,6 +356,8 @@ class createEvent_model(BaseClassModel):
     department_action_id: int
     member_action_id: int
     department_id: int
+    # The event's days. Without them they come from the start and end, one every 24 hours.
+    days: list[EventDayInput] | None = None
     registration_status: RegistrationStatus | None = None
     # Deprecated (old app builds): `open` publishes with registration open,
     # `active` / `closed` publish with it closed.
@@ -391,7 +435,9 @@ class EventHistoryResponse(BaseClassModel):
 class UpdateEventModel(BaseClassModel):
     event: Events_model
     attendance_points: int | None = Field(default=None, ge=0, le=2147483647, strict=True)
-    actions: conlist(event_actions_model, min_length=1)  # pyright: ignore[reportInvalidTypeForm]
+    actions: conlist(event_actions_model, min_length=2)  # pyright: ignore[reportInvalidTypeForm]
+    # The event's days, all of them. Without them they follow the start and end.
+    days: list[EventDayInput] | None = None
     # Deprecated (old app builds send the status they read back): an old value
     # leaves the event's status as it is. Status changes go through /status.
     legacy_status: SkipJsonSchema[LegacyEventStatus | None] = Field(default=None, exclude=True)
@@ -611,7 +657,6 @@ class Action_model(BaseClassModel):
     points: int
     order: int = 0
     is_hidden: bool = False
-    is_attendable: bool = False
 
 
 class ActionWithUsage_model(BaseClassModel):
@@ -623,7 +668,6 @@ class ActionWithUsage_model(BaseClassModel):
     usage_count: int = 0
     order: int = 0
     is_hidden: bool = False
-    is_attendable: bool = False
 
 
 class CreateAction_model(BaseClassModel):
@@ -631,7 +675,6 @@ class CreateAction_model(BaseClassModel):
     ar_action_name: str
     action_type: Literal["composite", "department", "member", "bonus"]
     points: int
-    is_attendable: bool = False
 
 
 class UpdateAction_model(BaseClassModel):
@@ -640,7 +683,6 @@ class UpdateAction_model(BaseClassModel):
     action_type: Literal["composite", "department", "member", "bonus"] | None = None
     points: int | None = None
     is_hidden: bool | None = None
-    is_attendable: bool | None = None
 
 
 class ReorderActions_model(BaseClassModel):
@@ -787,8 +829,20 @@ class MemberUpdateModel(BaseModel):
     uni_college: str | None = None
 
 
+class AttendanceDay_model(BaseClassModel):
+    """A day a member attended, and how it was recorded. Null where that was not written down."""
+
+    event_day_id: str
+    recorded_at: datetime | None = None
+    method: Literal["qr", "card", "manual", "import"] | None = None
+    # The staff member who recorded it; null for the member's own check-in too.
+    recorded_by: EventPerson_model | None = None
+
+
 class AttendanceRecord_model(BaseClassModel):
     Member: Member_model
+    days: list[AttendanceDay_model]
+    # Deprecated: one time per day attended, for shipped iOS builds (docs/EVENT_DAYS.md).
     dates: list[datetime]
 
 
@@ -797,14 +851,21 @@ class EventAttendanceResponse(BaseClassModel):
     attendance: list[AttendanceRecord_model] | None = None
 
 
+# ``day`` and ``days`` below are how shipped iOS builds name an event's day: the Nth
+# calendar date from its first day (docs/EVENT_DAYS.md). New clients send ids.
+
+
 class ManualAttendanceRequest(BaseModel):
     member_ids: list[int]
+    event_day_ids: list[str] | None = None
     day: int | None = None
     days: list[int] | None = None
 
 
 class ScanAttendanceRequest(BaseModel):
     uuid: str
+    # Neither this nor ``day``: the day it is now.
+    event_day_id: str | None = None
     day: int | None = None
     # The card QR's ``s`` (app/services/card_qr.py). Old cards and old scanners send none.
     sig: str | None = Field(default=None, max_length=64)
@@ -815,11 +876,10 @@ class CheckInResponse(BaseClassModel):
 
     status: Literal["marked"]
     event_id: int
-    # The day of the event it counts for, 1-based. None only when the token
-    # lets a member check in outside the event's dates.
-    day: int | None = None
+    # The day of the event it counts for, 1-based among its days.
+    day: int
     total_days: int
-    # What one day's attendance is worth: the action's points plus the log's bonus or discount.
+    # What one day's attendance is worth: the action's points plus the event's bonus or discount.
     points: int
 
 
@@ -828,16 +888,22 @@ class ScanAttendanceResponse(BaseClassModel):
     member_id: int
     member_name: str
     uni_id: str | None = None
-
-
-class CopyAttendanceRequest(BaseModel):
-    source_day: int
-    target_days: list[int]
+    event_day_id: str
 
 
 class BackfillAttendanceRequest(BaseModel):
     members: list[Member_model]
-    day: int
+    event_day_id: str | None = None
+    day: int | None = None
+
+
+class BackfillFailure_model(BaseClassModel):
+    """A row of the import nobody was marked for."""
+
+    name: str
+    uni_id: str | None = None
+    # email_taken: the row's email belongs to a member with another uni_id.
+    reason: Literal["email_taken", "not_created"]
 
 
 class BackfillAttendanceResponse(BaseClassModel):
@@ -846,9 +912,12 @@ class BackfillAttendanceResponse(BaseClassModel):
     already_attended_count: int
     marked_count: int
     attendance_date: datetime
+    event_day_id: str
+    failed: list[BackfillFailure_model] = []
 
 
 class AttendanceDateEntry(BaseClassModel):
+    event_day_id: str
     date: datetime
     attended: bool
 

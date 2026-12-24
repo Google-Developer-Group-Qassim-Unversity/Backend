@@ -6,12 +6,13 @@ from sqlalchemy import select, func, or_, asc, desc, case, delete, null, update
 from app.DB import push as push_queries
 from app.DB import wallet_passes as wallet_pass_queries
 from app.DB.schema import (
+    Attendances,
+    EventDays,
     AttendanceFeedback,
     EmailLogs,
     EventRecommendations,
     MemberProfiles,
     Members,
-    MembersLogs,
     Submissions,
 )
 from app.exceptions import MemberAlreadyExists, MemberNotFound
@@ -94,12 +95,21 @@ def refuse_second_record(session: Session, phone_number: str | None, clerk_user_
         raise MemberAlreadyExists(existing.id)
 
 
-def get_members(session: Session):
-    last_activity_subq = (
-        select(MembersLogs.member_id, func.max(MembersLogs.date).label("last_activity"))
-        .group_by(MembersLogs.member_id)
+def _last_activity():
+    """Subquery ``(member_id, last_activity)``: each member's latest attendance."""
+    return (
+        select(
+            Attendances.member_id,
+            func.max(func.coalesce(Attendances.recorded_at, EventDays.starts_at)).label("last_activity"),
+        )
+        .join(EventDays, EventDays.id == Attendances.event_day_id)
+        .group_by(Attendances.member_id)
         .subquery()
     )
+
+
+def get_members(session: Session):
+    last_activity_subq = _last_activity()
     statement = (
         select(Members, last_activity_subq.c.last_activity)
         .outerjoin(last_activity_subq, last_activity_subq.c.member_id == Members.id)
@@ -146,11 +156,7 @@ def get_members_paginated(
 ):
     """One page of members, carrying last_activity like get_members(), filtered
     and ordered in the database so the client never loads the whole table."""
-    last_activity_subq = (
-        select(MembersLogs.member_id, func.max(MembersLogs.date).label("last_activity"))
-        .group_by(MembersLogs.member_id)
-        .subquery()
-    )
+    last_activity_subq = _last_activity()
     statement = (
         select(Members, last_activity_subq.c.last_activity)
         .outerjoin(last_activity_subq, last_activity_subq.c.member_id == Members.id)
@@ -326,12 +332,12 @@ def get_blast_eligible_count(session: Session) -> int:
 
 
 def get_blast_recipients_by_activity(session: Session, limit: int, exclude_ids: list[int]):
+    activity = _last_activity()
     stmt = (
         select(Members)
-        .outerjoin(MembersLogs, MembersLogs.member_id == Members.id)
+        .outerjoin(activity, activity.c.member_id == Members.id)
         .where(Members.email.isnot(None), Members.email != "")
-        .group_by(Members.id)
-        .order_by(func.max(MembersLogs.date).desc())
+        .order_by(activity.c.last_activity.desc())
         .limit(limit)
     )
     if exclude_ids:

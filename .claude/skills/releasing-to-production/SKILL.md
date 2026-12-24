@@ -5,8 +5,8 @@ description: Releases GDG's dev branches to main, which deploys production, acro
 
 # Releasing dev to main
 
-A push to `main` deploys production: Backend runs `alembic upgrade head` on the `scores` database, then
-restarts. Admin and Website rebuild their containers. The timing is the team's call, so open release
+A push to `main` deploys production: Backend stops the API when the release has a migration, runs
+`alembic upgrade head` on the `scores` database, then starts the new release. Admin and Website rebuild their containers. The timing is the team's call, so open release
 PRs only when asked, and merge only when told to.
 
 Work from the folder that holds the repos side by side (`gdg-backend`, `gdg-admin-app`,
@@ -35,7 +35,7 @@ For Backend, also list the migrations that will run on production:
 git -C gdg-backend diff --name-only origin/main...origin/dev -- alembic/versions
 ```
 
-If one of them moves data, stop and confirm with Albrrak773 that it was dry-run against a copy of
+Every migration means a short outage of the API: release it at a quiet hour. If one of them moves data, stop and confirm with Albrrak773 that it was dry-run against a copy of
 production (the `writing-alembic-migrations` skill, section 5). Staging is an older copy.
 
 ## 2. Staging must be green for that commit
@@ -70,8 +70,8 @@ gh -R Google-Developer-Group-Qassim-Unversity/Backend run list --workflow deploy
 
 Backend goes first. Wait until its `main` deploy succeeds, then merge Admin and Website, whose new code
 calls the new API. If the Backend deploy fails, don't merge the others; read the run's log
-(`gh run view <id> --log-failed`) and report it. A failed migration stops the deploy before the swap,
-so the old release keeps serving. A failed smoke test happens after the swap, so production is down:
+(`gh run view <id> --log-failed`) and report it. A failed migration stops the deploy before the swap
+and starts the old release again; check that it serves. A failed smoke test happens after the swap, so production is down:
 say so at once.
 
 If an iOS build depends on the new API, tell Azzam to distribute it only after the Backend production

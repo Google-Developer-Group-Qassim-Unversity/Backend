@@ -1,14 +1,14 @@
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, status
 
 from app.DB import (
     events as events_queries,
     forms as form_queries,
     recommendations as rec_queries,
     submissions as submission_queries,
-    logs as log_queries,
+    event_points as points_queries,
 )
 
 from app.routers.models import (
@@ -47,6 +47,7 @@ from app.routers.models import (
 )
 from app.clients import GDrive
 from app.helpers import CurrentMember, MemberOrGuest
+from app.legacy_app import is_app
 from app.services.event_follow_ups import FollowUps, finish
 from app.services import event_points, events as events_service
 from app.services.events import create_full_event
@@ -129,6 +130,7 @@ def get_all_events(session: DB, access: CurrentAccess, semester: Annotated[int |
         if is_staff
         else {}
     )
+    attended = events_queries.get_attendance_counts(session, [event.id for event in events]) if is_staff else {}
     end = perf_counter()
     logger.info(
         f"fetched [{len(events)}] events DB took [{(end - start) * 1000:.2f}]ms to execute (semester={semester})"
@@ -142,6 +144,8 @@ def get_all_events(session: DB, access: CurrentAccess, semester: Annotated[int |
             if pipeline_event.holds(linked):
                 updates["in_pipeline_request_id"] = linked.id
             model = model.model_copy(update=updates)
+        if is_staff:
+            model = model.model_copy(update={"attendance_count": attended.get(event.id, 0)})
         out.append(model)
     return out
 
@@ -216,12 +220,15 @@ def get_event_by_id(event_id: int, session: DB, member: MemberOrGuest, access: C
         is_accepted = submission_queries.is_member_accepted_for_event(session, event.id, member.id)
     model = _serialize_event_with_meeting_policy(event, is_staff=is_staff, is_accepted=is_accepted)
     if is_staff:
+        updates: dict[str, str | int] = {
+            "attendance_count": events_queries.get_attendance_counts(session, [event.id]).get(event.id, 0)
+        }
         linked = pipeline_queries.get_request_for_event(session, event.id)
         if linked is not None:
-            updates: dict[str, str] = {"pipeline_request_id": linked.id}
+            updates["pipeline_request_id"] = linked.id
             if pipeline_event.holds(linked):
                 updates["in_pipeline_request_id"] = linked.id
-            return model.model_copy(update=updates)
+        return model.model_copy(update=updates)
     return model
 
 
@@ -298,7 +305,6 @@ def get_event_details(event_id: int, session: DB):
     # never attached onto the event object, so only a code path that asks for
     # the whole set can ever return it (a serializer reading the event row
     # sees published rows only, or none).
-    attendance_log = log_queries.get_attendable_logs(session, event_id)
     local_now = event_lifecycle.riyadh_now()
     event_lifecycle.attach_event_phase(event, local_now)
     form = session.scalar(select(Forms).where(Forms.event_id == event_id))
@@ -307,7 +313,7 @@ def get_event_details(event_id: int, session: DB):
     return {
         "event": event,
         "form": form,
-        "attendance_points": log_queries.get_log_points(session, attendance_log.id) if attendance_log else None,
+        "attendance_points": points_queries.attendance_points(session, event_id),
         "actions": actions,
         "responsible": _person(event.responsible_member),
         "created_by": _person(event.creator),
@@ -337,9 +343,10 @@ def update_event_points(
     if event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     before = event_points.snapshot(session, event)
-    student, department = event_points.point_logs(session, event)
-    log_queries.set_log_adjustment(session, student, data.student_adjustment)
-    log_queries.set_log_adjustment(session, department, data.department_adjustment)
+    student, department = event_points.rates(session, event)
+    student.adjustment = data.student_adjustment
+    department.adjustment = data.department_adjustment
+    session.flush()
     after = event_points.snapshot(session, event)
     changed = event_history.changes(
         {"student_adjustment": before.student.adjustment, "department_adjustment": before.department.adjustment},
@@ -360,7 +367,7 @@ def _person(member: Members | None) -> dict | None:
     status_code=status.HTTP_201_CREATED,
     response_model=Events_model,
     responses={409: {"model": ConflictResponse, "description": "Event already exists"}},
-    dependencies=[Depends(Require(Perm.EVENTS_CREATE))],
+    dependencies=[Depends(Staff)],
 )
 def create_event(
     event_data: createEvent_model,
@@ -368,12 +375,19 @@ def create_event(
     member: CurrentMember,
     access: CurrentAccess,
     background_tasks: BackgroundTasks,
+    x_app_version: Annotated[str | None, Header()] = None,
 ):
-    access.require(Perm.EVENTS_CREATE, event_data.department_id)
+    """An event made directly, on any day, without a request or the teams.
+
+    Shipped app builds offer it to whoever holds ``events.create``: docs/DIRECT_EVENTS_COMPAT.md.
+    """
+    allowed = Perm.EVENTS_CREATE if is_app(x_app_version) else Perm.EVENTS_CREATE_DIRECT
+    if not access.can(Perm.EVENTS_CREATE_DIRECT, event_data.department_id):
+        access.require(allowed, event_data.department_id)
     events_service.check_official_event(event_data.event.is_official, event_data.event.location_type)
     try:
         logger.info("Member [%s] creating New Event and Associated Form", member.id)
-        new_event, _ = create_full_event(session, event_data, responsible_member_id=member.id, created_by=member.id)
+        new_event = create_full_event(session, event_data, responsible_member_id=member.id, created_by=member.id)
         event_history.record(
             session,
             new_event,

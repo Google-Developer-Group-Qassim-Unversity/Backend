@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.DB.schema import (
+    BookingExceptionStatus,
     BumpOutcome,
     EventRequestAudience,
     EventRequestLocationScope,
@@ -57,6 +58,21 @@ class PipelineMeResponse(BaseModel):
     # A super admin acts for everyone else on their behalf.
     own_department_ids: list[int]
     own_teams: list[PipelineTeam]
+    rules: "PipelineRules"
+
+
+class PipelineRules(BaseModel):
+    """The limits the pipeline enforces, for whoever explains them."""
+
+    lockout_days: int
+    max_booking_days: int
+    hold_hours: int
+    hold_warning_hours: int
+    return_window_days: int
+    fix_hours: int
+
+
+PipelineMeResponse.model_rebuild()
 
 
 class CalendarDayRequest(BaseModel):
@@ -176,6 +192,9 @@ class TaskState(BaseModel):
     status: EventRequestTaskStatus
     opened_at: UtcDateTime | None
     done_at: UtcDateTime | None
+    # Who in the team has it, and the day they expect to finish.
+    taken_by: PersonRef | None = None
+    expected_on: date | None = None
 
 
 class EventRequestSummary(BaseModel):
@@ -192,6 +211,12 @@ class EventRequestSummary(BaseModel):
     # Where each team's part stands (briefs not yet sent included), so a list can
     # say whose turn it is without loading every request.
     task_states: list[TaskState]
+    # Its event, from submit on, and the poster once Design uploaded one.
+    event_id: int | None = None
+    poster_url: str | None = None
+    daily_start_time: time | None = None
+    submitted_at: UtcDateTime | None = None
+    return_due_at: UtcDateTime | None = None
 
 
 class TaskResponse(BaseModel):
@@ -211,6 +236,10 @@ class TaskResponse(BaseModel):
     # Who marked this team's part done, and when.
     done_at: UtcDateTime | None
     done_by: PersonRef | None
+    # Who in the team has it, and the day they expect to finish.
+    taken_by: PersonRef | None = None
+    taken_at: UtcDateTime | None = None
+    expected_on: date | None = None
     # Set when an amendment reopens or notifies this team after submit.
     reopened_at: UtcDateTime | None = None
     last_change: dict | None = None
@@ -384,6 +413,42 @@ class HistoryItem(BaseModel):
     details: dict | None
 
 
+class TakeTaskRequest(BaseModel):
+    expected_on: date | None = None
+
+
+class AskExceptionRequest(BaseModel):
+    """Ask for days the department can't book itself."""
+
+    department_id: int = Field(gt=0)
+    start_date: date
+    end_date: date
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class AnswerExceptionRequest(BaseModel):
+    approve: bool
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class BookingExceptionResponse(BaseModel):
+    id: str
+    department: PipelineDepartment
+    start_date: date
+    end_date: date
+    reason: str
+    status: BookingExceptionStatus
+    requested_by: PersonRef
+    requested_at: UtcDateTime
+    answered_by: PersonRef | None
+    answered_at: UtcDateTime | None
+    answer: str | None
+    # The draft approval booked, until it is deleted.
+    request_id: str | None
+    can_answer: bool
+    can_withdraw: bool
+
+
 class EventRequestDetail(EventRequestSummary):
     # Who did each step, and when. Each task says who marked its part done.
     requested_by: PersonRef
@@ -396,9 +461,7 @@ class EventRequestDetail(EventRequestSummary):
     partners: list[PipelineDepartment]
     # Worked out from the dates and times: Sun-Thu, 08:00-15:00.
     within_official_hours: bool | None
-    submitted_at: UtcDateTime | None
     updated_at: UtcDateTime
-    event_id: int | None
     # Public Website URL for the event once created at submit (Row 3 / GDG-49).
     event_url: str | None = None
     # The event, from submit on (``event_id`` is set then too); null before the first submit.
@@ -410,7 +473,6 @@ class EventRequestDetail(EventRequestSummary):
     returned_at: UtcDateTime | None
     return_count: int
     return_notes: str | None
-    return_due_at: UtcDateTime | None
     # Until when Design can return it: two days after it was submitted.
     return_deadline: UtcDateTime | None
     penalty: PenaltyResponse | None
@@ -464,6 +526,7 @@ class PaginatedNotifications(BaseModel):
 class SweepResponse(BaseModel):
     ran: bool
     expired_holds: int = 0
+    holds_warned: int = 0
     penalties_grown: int = 0
     draft_events_made: int = 0
     notion_synced: int = 0

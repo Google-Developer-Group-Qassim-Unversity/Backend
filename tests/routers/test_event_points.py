@@ -1,10 +1,10 @@
 import pytest
 from datetime import datetime, timedelta
-from sqlalchemy import select
 
-from app.DB import logs as log_queries, points as point_queries
-from app.DB.schema import Events, Modifications, ModificationsType
+from app.DB import points as point_queries
+from app.DB.schema import Events
 from app.services import event_points
+from tests.event_support import attend
 from tests.factories import make_create_event_payload, make_event
 from tests.utils import assert_2xx
 
@@ -32,12 +32,10 @@ def test_both_roles_use_shared_adjustments(admin_client, db_session, seed_refs, 
     event_id = create_event(admin_client, seed_refs, days=3)
     other_id = create_event(admin_client, seed_refs, name="Unchanged event")
     event = db_session.get(Events, event_id)
-    student, department = event_points.point_logs(db_session, event)
+    student, department = event_points.rates(db_session, event)
     other = db_session.get(Events, other_id)
-    log_queries.create_member_log(db_session, seed_refs.ahmed.id, student.id)
-    db_session.add(Modifications(log_id=student.id, type=ModificationsType.BONUS, value=7))
-    db_session.add(Modifications(log_id=student.id, type=ModificationsType.DISCOUNT, value=2))
-    db_session.add(Modifications(log_id=department.id, type=ModificationsType.DISCOUNT, value=1))
+    attend(db_session, event, seed_refs.ahmed.id)
+    student.adjustment, department.adjustment = 5, -1
     db_session.flush()
     defaults = admin_client.get(f"/events/{event_id}/points").json()
     assert defaults["student"]["default_points"] == seed_refs.member_action.points
@@ -50,7 +48,7 @@ def test_both_roles_use_shared_adjustments(admin_client, db_session, seed_refs, 
         response = admin_client.put(f"/events/{event_id}/points", json=payload)
         assert_2xx(response)
         body = response.json()
-        for role, log, base, delta in [
+        for role, row, base, delta in [
             ("student", student, seed_refs.member_action.points, student_delta),
             ("department", department, seed_refs.dept_action.points, department_delta),
         ]:
@@ -61,19 +59,16 @@ def test_both_roles_use_shared_adjustments(admin_client, db_session, seed_refs, 
                 award_count=3,
                 event_total=(base + delta) * 3,
             )
-            rows = list(db_session.scalars(select(Modifications).where(Modifications.log_id == log.id)))
-            assert len(rows) == (1 if delta else 0)
-            if rows:
-                assert rows[0].type == (ModificationsType.BONUS if delta > 0 else ModificationsType.DISCOUNT)
-                assert rows[0].value == abs(delta)
+            db_session.refresh(row)
+            assert (row.base_points, row.adjustment) == (base, delta)
     assert admin_client.get(f"/events/{event_id}/points").json() == body
     assert event_points.snapshot(db_session, other).student.adjustment == 0
     assert event_points.snapshot(db_session, other).department.adjustment == 0
     existing = point_queries.get_member_points_by_id_semester(db_session, event.semester_id, seed_refs.ahmed.id)
     assert existing is not None
     assert existing["total_points"] == seed_refs.member_action.points + student_delta
-    # A check-in added after the change uses the same student log.
-    log_queries.create_member_log(db_session, seed_refs.sara.id, student.id)
+    # A check-in added after the change is worth the same.
+    attend(db_session, event, seed_refs.sara.id)
     future = point_queries.get_member_points_by_id_semester(db_session, event.semester_id, seed_refs.sara.id)
     assert future is not None
     assert future["total_points"] == seed_refs.member_action.points + student_delta

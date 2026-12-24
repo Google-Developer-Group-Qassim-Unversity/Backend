@@ -12,9 +12,10 @@ from fastapi_clerk_auth import HTTPAuthorizationCredentials
 from sqlalchemy import func, select
 
 from app.config import config, reload_settings
-from app.DB import logs as log_queries
+from app.DB import attendances as attendance_queries
 from app.DB import members as member_queries
 from app.DB.schema import (
+    Attendances,
     Actions,
     ActionsActionType,
     EmailLogs,
@@ -25,11 +26,9 @@ from app.DB.schema import (
     EventsStatus,
     Forms,
     FormType,
-    Logs,
     MemberProfiles,
     Members,
     MembersGender,
-    MembersLogs,
     Submissions,
     SubmissionsSubmissionType,
     SuperAdmins,
@@ -37,6 +36,7 @@ from app.DB.schema import (
 from app.exceptions import MemberNotFound
 from app.main import app
 from tests.utils import assert_2xx, assert_conflict, assert_unprocessable, semester_id_on
+from tests.event_support import attend, days, pay
 
 QU_USER = "user_qu_444111222"
 GOOGLE_USER = "user_google_fatima"
@@ -315,18 +315,15 @@ def _onboarded_member_with_history(sign_in, outbound, db_session) -> tuple[Membe
         name="ورشة الذكاء الاصطناعي",
         location_type=EventsLocationType.ON_SITE,
         location="Hall",
-        start_datetime=datetime(2026, 7, 1, 10),
-        end_datetime=datetime(2026, 7, 1, 12),
+        days=days(datetime(2026, 7, 1, 10), datetime(2026, 7, 1, 12)),
         status=EventsStatus.PUBLISHED,
         semester_id=semester_id_on(db_session, "2026-07-01"),
     )
     db_session.add(event)
     db_session.flush()
     action = db_session.scalar(select(Actions).where(Actions.action_type == ActionsActionType.MEMBER))
-    log = Logs(action_id=action.id, event_id=event.id, points=action.points)
-    db_session.add(log)
-    db_session.flush()
-    db_session.add(MembersLogs(member_id=member.id, log_id=log.id, date=datetime(2026, 7, 1, 11)))
+    pay(db_session, event, action)
+    attend(db_session, event, member.id)
     form = Forms(event_id=event.id, form_type=FormType.GOOGLE)
     db_session.add(form)
     db_session.flush()
@@ -417,7 +414,7 @@ def test_deleting_an_account_anonymizes_the_member_and_deletes_the_sign_in(sign_
     assert [(r.member_id, r.recommended_by) for r in remaining_recs] == [(seed_refs.sara.id, seed_refs.ahmed.id)]
     log = db_session.scalar(select(EmailLogs).where(EmailLogs.event_id == event_id))
     assert log is not None and (log.member_id, log.data) == (None, None)
-    points = db_session.scalar(select(func.count()).select_from(MembersLogs).where(MembersLogs.member_id == member_id))
+    points = db_session.scalar(select(func.count()).select_from(Attendances).where(Attendances.member_id == member_id))
     assert points == 1, "attendance stays in the event's counts, under no name"
 
     # Nowhere to be found: leaderboard, history, public card, admin lists and search, attendance lists.
@@ -427,7 +424,9 @@ def test_deleting_an_account_anonymizes_the_member_and_deletes_the_sign_in(sign_
     assert member_id not in {m.id for m in member_queries.get_members(db_session)}
     assert member_queries.count_members(db_session, "Deleted member") == 0
     assert member_queries.get_members_paginated(db_session, 50, 0, "Deleted") == []
-    assert member_id not in {r.Member.id for r in log_queries.get_event_attendance(db_session, event_id)}
+    assert member_id not in {
+        r.Member.id for r in attendance_queries.for_event(db_session, db_session.get(Events, event_id))
+    }
     with pytest.raises(MemberNotFound):
         member_queries.get_member_by_id(db_session, member_id)
     assert client.get("/members/me").status_code == 404

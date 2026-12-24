@@ -5,30 +5,28 @@ from datetime import datetime
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from app.DB.schema import Events, EventsLocationType, EventsStatus, Logs, Members, MembersGender, MembersLogs
+from app.DB.schema import Events, EventsLocationType, EventsStatus, Members, MembersGender
 from app.services.permissions.catalogue import Perm
 from tests.access_doubles import ADMIN, StaffEverywhere
 from tests.conftest import FAKE_ADMIN_CREDENTIALS, _as
 from tests.utils import assert_2xx, assert_forbidden, assert_not_found, assert_unprocessable, semester_id_on
+from tests.event_support import attend, days
 
 
-def _make_event(db_session: Session, seed_refs) -> tuple[Events, Logs]:
+def _make_event(db_session: Session, seed_refs) -> Events:
     sem_id = semester_id_on(db_session, "2026-07-15")
     event = Events(
         name="Feedback Workshop",
         location_type=EventsLocationType.ON_SITE,
         location="Room 101",
-        start_datetime=datetime(2026, 7, 15, 10, 0),
-        end_datetime=datetime(2026, 7, 15, 12, 0),
+        days=days(datetime(2026, 7, 15, 10, 0), datetime(2026, 7, 15, 12, 0)),
         status=EventsStatus.PUBLISHED,
         semester_id=sem_id,
     )
     db_session.add(event)
     db_session.flush()
-    log = Logs(event_id=event.id, action_id=seed_refs.member_action.id, points=10)
-    db_session.add(log)
     db_session.commit()
-    return event, log
+    return event
 
 
 def _clerk_member(db_session: Session) -> Members:
@@ -47,7 +45,7 @@ def _clerk_member(db_session: Session) -> Members:
 
 
 def test_only_attendees_can_submit_and_update_feedback(clerk_client: TestClient, db_session: Session, seed_refs):
-    event, log = _make_event(db_session, seed_refs)
+    event = _make_event(db_session, seed_refs)
     member = _clerk_member(db_session)
 
     # Not attended yet -> 403
@@ -55,7 +53,7 @@ def test_only_attendees_can_submit_and_update_feedback(clerk_client: TestClient,
     assert_not_found(clerk_client.get(f"/attendance/{event.id}/feedback/me"))
 
     # Mark attendance
-    db_session.add(MembersLogs(member_id=member.id, log_id=log.id, date=datetime(2026, 7, 15, 10, 15)))
+    attend(db_session, event, member.id)
     db_session.commit()
 
     # Invalid rating -> 422
@@ -86,15 +84,11 @@ def test_only_attendees_can_submit_and_update_feedback(clerk_client: TestClient,
 
 
 def test_staff_views_feedback_summary_with_permission(clerk_client: TestClient, db_session: Session, seed_refs):
-    event, log = _make_event(db_session, seed_refs)
+    event = _make_event(db_session, seed_refs)
     member = _clerk_member(db_session)
 
-    db_session.add_all(
-        [
-            MembersLogs(member_id=member.id, log_id=log.id, date=datetime(2026, 7, 15, 10, 15)),
-            MembersLogs(member_id=seed_refs.sara.id, log_id=log.id, date=datetime(2026, 7, 15, 10, 20)),
-        ]
-    )
+    attend(db_session, event, member.id)
+    attend(db_session, event, seed_refs.sara.id)
     db_session.commit()
 
     assert_2xx(clerk_client.put(f"/attendance/{event.id}/feedback", json={"rating": 5, "comment": "Loved it"}))
@@ -122,7 +116,7 @@ def test_staff_views_feedback_summary_with_permission(clerk_client: TestClient, 
         assert {item["member_name"] for item in summary["items"]} == {member.name, seed_refs.sara.name}
 
     # Empty event returns count=0 and average_rating=None
-    empty_event, _ = _make_event(db_session, seed_refs)
+    empty_event = _make_event(db_session, seed_refs)
     with _as(ADMIN, FAKE_ADMIN_CREDENTIALS):
         empty = clerk_client.get(f"/attendance/{empty_event.id}/feedback").json()
         assert empty["count"] == 0
@@ -134,7 +128,7 @@ def test_anonymize_member_deletes_their_attendance_feedback(db_session: Session,
     from app.DB.attendance_feedback import list_event_feedback, upsert_member_feedback
     from app.DB.members import anonymize_member
 
-    event, _ = _make_event(db_session, seed_refs)
+    event = _make_event(db_session, seed_refs)
     member = _clerk_member(db_session)
     upsert_member_feedback(db_session, event.id, member.id, 5, "My phone is 0501234567")
     upsert_member_feedback(db_session, event.id, seed_refs.sara.id, 4, "Keep this")

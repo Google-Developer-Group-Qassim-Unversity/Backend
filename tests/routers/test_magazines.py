@@ -119,5 +119,18 @@ def test_magazines_write_requires_permission(clerk_client: TestClient):
     with _as(StaffEverywhere(granted=frozenset({Perm.MAGAZINES_MANAGE})), FAKE_ADMIN_CREDENTIALS):
         resp = clerk_client.post("/magazines", json=payload)
         assert resp.status_code == 201
-        # Arabic-only title auto-generates a valid ASCII slug
-        assert resp.json()["slug"].startswith("magazine-")
+        assert resp.json()["slug"] == "magazine-2026-12"
+
+
+def test_an_address_is_made_from_an_english_title_or_the_month(clerk_client: TestClient):
+    links = {"pdf_url": "https://example.com/a.pdf", "cover_image": "https://example.com/a.png", "pages": 4}
+
+    def slug(title: str) -> str:
+        body = {"title": title, "publish_date": "2026-12-22", **links}
+        return clerk_client.post("/magazines", json=body).json()["slug"]
+
+    with _as(ADMIN, FAKE_ADMIN_CREDENTIALS):
+        assert slug("GDG Magazine - December 2026") == "gdg-magazine-december-2026"
+        assert slug("مجلة قوقل لشهر ديسمبر 2026") == "magazine-2026-12"
+        # A second issue in the same month still gets its own address.
+        assert slug("عدد خاص PDF").startswith("magazine-2026-12-")

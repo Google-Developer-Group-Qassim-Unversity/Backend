@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.DB import email_jobs as jobs
 from app.DB.semesters import get_semester_by_hijri_code
 from app.DB.schema import EmailJobs, EmailJobsStatus, EmailJobsType, EmailLogs, EmailLogsEmailType, Events
-from tests.factories import make_event
+from tests.event_support import days
 
 MIGRATION = Path(__file__).parents[1] / "alembic/versions/2f8c7b6a901d_mail_sends.py"
 
@@ -82,7 +82,14 @@ def test_manual_certificate_job_gets_the_event_its_log_carries(db_session: Sessi
     sender = seed_refs.ahmed.id
     moment = datetime(2026, 10, 13, 14, 9, 8)
     job = _old_job(db_session, sender, EmailJobsType.MANUAL_CERTIFICATE, moment, moment, moment)
-    event = Events(**make_event(semester_id=get_semester_by_hijri_code(db_session, 475).id))
+    event = Events(
+        name="my event",
+        location_type="online",
+        location="space",
+        status="draft",
+        days=days(datetime(2026, 6, 29), datetime(2026, 6, 29)),
+        semester_id=get_semester_by_hijri_code(db_session, 475).id,
+    )
     db_session.add(event)
     db_session.commit()
     log = _old_log(db_session, sender, EmailLogsEmailType.MANUAL_CERTIFICATE, moment, event_id=event.id)

@@ -14,14 +14,12 @@ from sqlalchemy import select
 from app.DB import members as member_queries
 from app.DB import push as push_queries
 from app.DB.schema import (
+    Attendances,
     Events,
     EventsLocationType,
     EventsStatus,
     MemberRankStandings,
     Members,
-    MembersLogs,
-    Modifications,
-    ModificationsType,
     PushKind,
     PushNotifications,
     PushStatus,
@@ -33,7 +31,8 @@ from app.services import pipeline_sweep
 from app.services.pipeline_sweep import run_sweep
 from app.services.push import delivery, links, messages, outbox, rank
 from app.services.push.outbox import Push
-from tests.push_support import add_device, attendance_log, deliver, make_event, make_member, set_prefs
+from tests.event_support import attend
+from tests.push_support import add_device, pays, deliver, make_event, make_member, set_prefs
 from tests.utils import assert_2xx
 
 LRI, PDI = "⁦", "⁩"
@@ -61,15 +60,14 @@ def app_user(session, **switches) -> Members:
     return member
 
 
-def give(session, event: Events, member: Members, points: int) -> MembersLogs:
-    log = attendance_log(session, event, points=points)
-    entry = MembersLogs(member_id=member.id, log_id=log.id, date=datetime(2026, 7, 10, 16, 30))
-    session.add(entry)
-    session.flush()
-    return entry
+def give(session, season: Events, member: Members, points: int) -> Attendances:
+    """The member attends an event of the season worth this many points."""
+    event = make_event(session, start=season.start_datetime)
+    pays(session, event, points=points)
+    return attend(session, event, member.id)
 
 
-def take_back(session, entry: MembersLogs) -> None:
+def take_back(session, entry: Attendances) -> None:
     session.delete(entry)
     session.commit()
 
@@ -664,20 +662,20 @@ def test_an_event_points_edit_put_back_within_10_minutes_sends_nothing(db_sessio
     A catalogue edit (PUT /actions/{id}) no longer moves anyone: past events keep their own points (GDG-25).
     """
     top = leaders(db_session, season, 100, 90, 80, 70, 60)
-    shared = attendance_log(db_session, season, points=5)
+    shared = pays(db_session, season, points=5)
     group = []
     for extra in (5, 4, 3, 2, 1, 1, 1, 1, 1):
         member = app_user(db_session)
-        db_session.add(MembersLogs(member_id=member.id, log_id=shared.id, date=datetime(2026, 7, 10, 16, 30)))
+        attend(db_session, season, member.id)
         give(db_session, season, member, extra)
         group.append(member)
     db_session.commit()
     look(db_session, frozen)
 
-    shared.points = 200  # every attendee is worth 200 now, as a PUT /events/{id}/points adjustment does
+    shared.base_points = 200  # every attendee is worth 200 now, as a PUT /events/{id}/points adjustment does
     db_session.commit()
     assert look(db_session, frozen) == 0
-    shared.points = 5  # put back, 5 minutes later
+    shared.base_points = 5  # put back, 5 minutes later
     db_session.commit()
     assert look(db_session, frozen, minutes=5) == 0
     assert look(db_session, frozen, minutes=5) == 0
@@ -850,7 +848,7 @@ def test_competition_ranks_and_unranked_totals(db_session, season):
             give(db_session, season, member, points)
     discounted = make_member(db_session)
     entry = give(db_session, season, discounted, 5)
-    db_session.add(Modifications(log_id=entry.log_id, type=ModificationsType.DISCOUNT, value=10))  # -5
+    entry.day.event.points[0].adjustment = -10  # -5
     db_session.flush()
     board = rank.Board.of(db_session, season.semester_id)
     assert [board.places.get(m.id) for m in members] == [

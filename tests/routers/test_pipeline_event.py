@@ -5,17 +5,7 @@ from datetime import datetime
 import pytest
 from sqlalchemy import select
 
-from app.DB.schema import (
-    DepartmentsLogs,
-    EventHistory,
-    EventRequests,
-    Events,
-    Forms,
-    FormType,
-    Logs,
-    PipelineHistory,
-    PipelineHistoryAction,
-)
+from app.DB.schema import EventHistory, EventRequests, Events, Forms, FormType, PipelineHistory, PipelineHistoryAction
 from tests.pipeline_support import MEET_LINK, book_complete, finish, submit
 
 
@@ -99,8 +89,7 @@ def test_submitting_makes_the_draft_event_from_the_request(pipeline, world):
     assert body["actions"]["can_edit_event"] is True
 
     # The points are there, and count for nothing until it is published.
-    logs = pipeline.session.scalars(select(Logs).where(Logs.event_id == event.id)).all()
-    assert {log.action_id for log in logs} == set(pipeline.tier.values())
+    assert {row.action_id for row in event.points} == set(pipeline.tier.values())
     history = pipeline.session.scalars(select(EventHistory).where(EventHistory.event_id == event.id)).all()
     assert [h.action.value for h in history] == ["created"]
     assert history[0].details["pipeline_request_id"] == world["request_id"]
@@ -137,10 +126,7 @@ def test_the_event_follows_what_the_teams_hand_over(pipeline, world):
     assert (event.start_datetime, event.end_datetime) == (datetime(2026, 7, 20, 13, 0), datetime(2026, 7, 20, 15, 0))
     assert event.location_type.value == "online"
     assert event.meeting_url == MEET_LINK
-    department_logs = pipeline.session.scalars(
-        select(DepartmentsLogs).join(Logs, Logs.id == DepartmentsLogs.log_id).where(Logs.event_id == event.id)
-    ).all()
-    assert len(department_logs) == 1
+    assert len(event.days) == 1
 
 
 def test_the_department_sets_the_events_own_settings(pipeline, world):
@@ -332,10 +318,7 @@ def test_end_time_before_start_keeps_the_one_day(pipeline, world):
     request.daily_start_time, request.daily_end_time = request.daily_end_time, request.daily_start_time
     pipeline_event.sync(pipeline.session, request)
     event = event_of(pipeline, world)
-    department_logs = pipeline.session.scalars(
-        select(DepartmentsLogs).join(Logs, Logs.id == DepartmentsLogs.log_id).where(Logs.event_id == event.id)
-    ).all()
-    assert len(department_logs) == 1
+    assert len(event.days) == 1
 
 
 def test_events_list_exposes_department_and_staff_pipeline_link(pipeline, world):

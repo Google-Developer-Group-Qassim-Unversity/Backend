@@ -62,6 +62,7 @@ LOCK_NAME = "sweep"
 @dataclass
 class SweepResult:
     expired_holds: int = 0
+    holds_warned: int = 0
     penalties_grown: int = 0
     # Submitted requests that had no draft event yet (from before events were made at submit).
     draft_events_made: int = 0
@@ -86,6 +87,7 @@ class SweepResult:
     def counts(self) -> dict[str, int]:
         return {
             "expired_holds": self.expired_holds,
+            "holds_warned": self.holds_warned,
             "penalties_grown": self.penalties_grown,
             "draft_events_made": self.draft_events_made,
             "notion_synced": self.notion_synced,
@@ -124,12 +126,42 @@ def expire_holds(session: Session, now: datetime, result: SweepResult) -> None:
         pipeline_calendar.mark(session, request)
         # Sent on behalf of whoever booked it, though nobody clicked anything.
         email = notifications.department_email(
-            session, request.department_id, request, PipelineNotificationKind.HOLD_EXPIRED, request.requester
+            session,
+            request.department_id,
+            request,
+            PipelineNotificationKind.HOLD_EXPIRED,
+            request.requester,
+            changes=[{"field": field, "from": day, "to": None} for field, day in lost.items()],
         )
         if email:
             email.clicked = False
             result.emails.append(email)
         result.expired_holds += 1
+    session.flush()
+
+
+def warn_ending_holds(session: Session, now: datetime, result: SweepResult) -> None:
+    """A draft whose hold ends within ``HOLD_WARNING``: its department is emailed once per hold."""
+    rows = session.scalars(
+        select(EventRequests)
+        .where(
+            EventRequests.stage == EventRequestStage.DRAFT,
+            EventRequests.hold_expires_at > now,
+            EventRequests.hold_expires_at <= now + event_pipeline.HOLD_WARNING,
+            EventRequests.hold_warned_at.is_(None),
+        )
+        .options(selectinload(EventRequests.requester), selectinload(EventRequests.department))
+        .with_for_update()
+    ).all()
+    for request in rows:
+        request.hold_warned_at = now
+        email = notifications.department_email(
+            session, request.department_id, request, PipelineNotificationKind.HOLD_ENDING, request.requester
+        )
+        if email:
+            email.clicked = False
+            result.emails.append(email)
+        result.holds_warned += 1
     session.flush()
 
 
@@ -177,6 +209,7 @@ def collect_calendar_entries(session: Session, now: datetime, result: SweepResul
 
 RULES = [
     expire_holds,
+    warn_ending_holds,
     grow_penalties,
     make_draft_events,
     collect_notion_cards,

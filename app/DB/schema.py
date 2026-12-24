@@ -21,9 +21,12 @@ from sqlalchemy import (
     UniqueConstraint,
     Table,
     Text,
+    func,
+    select,
     text,
 )
 from sqlalchemy.dialects.mysql import BIGINT, CHAR, DATETIME, INTEGER, LONGTEXT, SMALLINT, TEXT, TINYINT, VARCHAR
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from app.DB.ids import new_id
@@ -42,15 +45,14 @@ class Base(DeclarativeBase):
 this DB has 2 main functions
 1. Track points for departments and members
 2. allow members to sign up for events and allow department admins to recive submissions and manage acceptance for their events
-# How points work:
-    pretty simple actually, the main table is members_logs/departments_logs which link members/departments to a 'log'
-    a 'log' represents an 'action' taken on an events actions have a point value
-    the log keeps its own copy of the action's points (logs.points), taken when the log is created,
+# How attendance and points work:
+    an event has days (event_days), a member attends a day (attendances), and the event says what one day pays (event_points)
+    a member's points for an event = the days they attended x what a day pays an attendee
+    a department's points for an event = the event's days x what a day pays the department (events.department_id)
+    nothing stores those totals: change the days, the attendance or the price and the points follow
+    event_points keeps its own copy of the action's points, taken when it is set (GDG-25),
     so changing an action's points later only affects new events, never past ones
-    for example: if we have an action for 'attended course' worth 6 points, the way we give a member points for this action is by creating a member_log connecting the member_id and a log
-    this log is linked to the 'attended course' action and to the event 'course 1'
-    this way many member can get points for the same action and event.
-    a similar process happens for departments 
+    points that are not about attendance are bonuses (bonuses, bonus_grants, bonus_grant_recipients)
 # How events and submissions work:
     we have an events table that has all the details about the event.
     the main way members can sign up for an event is using a form
@@ -126,11 +128,6 @@ class FormRegistrationStatus(str, enum.Enum):
 class MembersGender(str, enum.Enum):
     MALE = "Male"
     FEMALE = "Female"
-
-
-class ModificationsType(str, enum.Enum):
-    BONUS = "bonus"
-    DISCOUNT = "discount"
 
 
 class MemberProfilesNameLanguage(str, enum.Enum):
@@ -253,9 +250,6 @@ class Actions(Base):
     )
     order: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("'99'"))
     is_hidden: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
-    is_attendable: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
-
-    logs: Mapped[list["Logs"]] = relationship("Logs", back_populates="action", passive_deletes=True)
 
 
 class EventRecommendations(Base):
@@ -334,10 +328,6 @@ class Departments(Base):
     )
     updated_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
-    )
-
-    departments_logs: Mapped[list["DepartmentsLogs"]] = relationship(
-        "DepartmentsLogs", back_populates="department", passive_deletes=True
     )
 
 
@@ -489,7 +479,9 @@ class Events(Base):
         ForeignKeyConstraint(["created_by"], ["members.id"], ondelete="SET NULL", name="fk_events_created_by"),
         Index("event_name", "name"),
         Index("events_id_IDX", "id", "name"),
-        Index("ix_events_semester_start", "semester_id", "start_datetime"),
+        ForeignKeyConstraint(["department_id"], ["departments.id"], ondelete="RESTRICT", name="fk_events_department"),
+        Index("ix_events_semester", "semester_id"),
+        Index("fk_events_department", "department_id"),
         Index("fk_events_responsible_member", "responsible_member_id"),
         Index("fk_events_created_by", "created_by"),
     )
@@ -501,12 +493,6 @@ class Events(Base):
     )
     location: Mapped[str] = mapped_column(
         VARCHAR(100, charset="utf8mb4", collation="utf8mb4_0900_ai_ci"), nullable=False
-    )
-    start_datetime: Mapped[datetime.datetime] = mapped_column(
-        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
-    )
-    end_datetime: Mapped[datetime.datetime] = mapped_column(
-        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
     )
     status: Mapped[EventsStatus] = mapped_column(
         Enum(EventsStatus, values_callable=lambda cls: [member.value for member in cls]), nullable=False
@@ -536,6 +522,9 @@ class Events(Base):
     )
     published_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     cancelled_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # The department that runs the event and earns its department points. Null on
+    # events from before departments were recorded.
+    department_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
     # Who answers for the event: the member who requested it in the pipeline, or
     # whoever created it directly. Null on events made before this was recorded.
     responsible_member_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
@@ -547,9 +536,53 @@ class Events(Base):
     responsible_member: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[responsible_member_id])
     creator: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[created_by])
     forms: Mapped[list["Forms"]] = relationship("Forms", back_populates="event", passive_deletes=True)
-    logs: Mapped[list["Logs"]] = relationship("Logs", back_populates="event", passive_deletes=True)
+    department: Mapped[Optional["Departments"]] = relationship("Departments")
+    # When the event is: always at least one, in order. Change them through
+    # app/DB/event_days.py. Loaded with every event (one query per batch),
+    # because its start and end come from them.
+    days: Mapped[list["EventDays"]] = relationship(
+        "EventDays",
+        back_populates="event",
+        order_by="EventDays.starts_at",
+        lazy="selectin",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    points: Mapped[list["EventPoints"]] = relationship(
+        "EventPoints", back_populates="event", cascade="all, delete-orphan", passive_deletes=True
+    )
     bonuses: Mapped[list["Bonuses"]] = relationship("Bonuses", back_populates="event", passive_deletes=True)
     email_logs: Mapped[list["EmailLogs"]] = relationship("EmailLogs", back_populates="event", passive_deletes=True)
+
+    @hybrid_property
+    def start_datetime(self) -> datetime.datetime:
+        """The first day's start. Calculated: the days say when an event is."""
+        return min(day.starts_at for day in self.days)
+
+    @start_datetime.inplace.expression
+    @classmethod
+    def _start_datetime_sql(cls):
+        return (
+            select(func.min(EventDays.starts_at))
+            .where(EventDays.event_id == cls.id)
+            .correlate_except(EventDays)
+            .scalar_subquery()
+        )
+
+    @hybrid_property
+    def end_datetime(self) -> datetime.datetime:
+        """The last day's end. Calculated, as ``start_datetime``."""
+        return max(day.ends_at for day in self.days)
+
+    @end_datetime.inplace.expression
+    @classmethod
+    def _end_datetime_sql(cls):
+        return (
+            select(func.max(EventDays.ends_at))
+            .where(EventDays.event_id == cls.id)
+            .correlate_except(EventDays)
+            .scalar_subquery()
+        )
 
     if TYPE_CHECKING:
         # Transient: set in app/DB/events.py (one grouped query per response) right
@@ -563,10 +596,117 @@ class Events(Base):
         effective_registration_status: str
         is_registration_open: bool
         google_responders_url: Optional[str]
-        department_id: Optional[int]
         department_name: Optional[str]
         department_ar_name: Optional[str]
         attendance_count: int
+
+
+class EventDays(Base):
+    """One day of an event: when it starts and ends (Riyadh wall clock). Attendance points here.
+
+    ``date`` is the day's name: the date it starts, also when it runs past
+    midnight. An event has at most one day on a date, and its days need not be
+    one after another (Sunday and Wednesday).
+    """
+
+    __tablename__ = "event_days"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_event_days_event", ondelete="CASCADE"),
+        UniqueConstraint("event_id", "date", name="uq_event_days_event_date"),
+        CheckConstraint("ends_at >= starts_at", name="ck_event_days_ends_after_start"),
+        Index("ix_event_days_starts_at", "starts_at"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    event_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    starts_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    ends_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    date: Mapped[datetime.date] = mapped_column(
+        Date, Computed("CAST(starts_at AS DATE)", persisted=True), nullable=False
+    )
+
+    event: Mapped["Events"] = relationship("Events", back_populates="days")
+
+
+class EventPointsRecipient(str, enum.Enum):
+    ATTENDEE = "attendee"
+    DEPARTMENT = "department"
+
+
+class EventPoints(Base):
+    """What one day of an event pays: each attendee, and the department that runs it.
+
+    A price, never a payment: points are calculated from it (app/DB/points.py).
+    ``base_points`` is the action's points when the action was chosen (GDG-25),
+    so editing an action never changes what past events were worth.
+    ``adjustment`` is the event's own bonus (positive) or discount (negative).
+    """
+
+    __tablename__ = "event_points"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_event_points_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(["action_id"], ["actions.id"], name="fk_event_points_action", ondelete="RESTRICT"),
+        Index("fk_event_points_action", "action_id"),
+    )
+
+    event_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True, autoincrement=False)
+    recipient: Mapped[EventPointsRecipient] = mapped_column(
+        Enum(EventPointsRecipient, values_callable=lambda cls: [member.value for member in cls]), primary_key=True
+    )
+    action_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    base_points: Mapped[int] = mapped_column(INTEGER, nullable=False)
+    adjustment: Mapped[int] = mapped_column(INTEGER, nullable=False, server_default=text("'0'"))
+
+    event: Mapped["Events"] = relationship("Events", back_populates="points")
+    action: Mapped["Actions"] = relationship("Actions")
+
+    @hybrid_property
+    def total(self) -> int:
+        """What one day pays."""
+        return self.base_points + self.adjustment
+
+
+class AttendanceMethod(str, enum.Enum):
+    QR = "qr"
+    CARD = "card"
+    MANUAL = "manual"
+    IMPORT = "import"
+
+
+class Attendances(Base):
+    """A member attended a day of an event. Once per member per day.
+
+    A day with attendance cannot be deleted (RESTRICT): deleting the whole event
+    removes its attendance first (app/DB/events.py). Who removed attendance, and
+    when, is in ``event_history``.
+    """
+
+    __tablename__ = "attendances"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_day_id"], ["event_days.id"], name="fk_attendances_event_day", ondelete="RESTRICT"),
+        ForeignKeyConstraint(["member_id"], ["members.id"], name="fk_attendances_member"),
+        ForeignKeyConstraint(["recorded_by"], ["members.id"], name="fk_attendances_recorded_by", ondelete="SET NULL"),
+        UniqueConstraint("event_day_id", "member_id", name="uq_attendances_day_member"),
+        Index("fk_attendances_member", "member_id"),
+        Index("fk_attendances_recorded_by", "recorded_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    event_day_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    member_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    # Null on attendance from before this was recorded: nobody knows.
+    method: Mapped[Optional[AttendanceMethod]] = mapped_column(
+        Enum(AttendanceMethod, values_callable=lambda cls: [member.value for member in cls])
+    )
+    # When it was written down (the process clock), which can be long after the
+    # day itself. Null when only the day is known.
+    recorded_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # The staff member who recorded it. Null for a member's own QR check-in.
+    recorded_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+
+    day: Mapped["EventDays"] = relationship("EventDays")
+    member: Mapped["Members"] = relationship("Members", foreign_keys=[member_id])
+    recorder: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[recorded_by])
 
 
 class Members(Base):
@@ -608,7 +748,6 @@ class Members(Base):
     profile: Mapped[Optional["MemberProfiles"]] = relationship(
         "MemberProfiles", back_populates="member", uselist=False, passive_deletes=True
     )
-    members_logs: Mapped[list["MembersLogs"]] = relationship("MembersLogs", back_populates="member")
     submissions: Mapped[list["Submissions"]] = relationship(
         "Submissions", back_populates="member", passive_deletes=True
     )
@@ -683,35 +822,6 @@ class FormAccessGrants(Base):
     )
 
     form: Mapped["Forms"] = relationship("Forms", back_populates="access_grants")
-
-
-class Logs(Base):
-    __tablename__ = "logs"
-    __table_args__ = (
-        ForeignKeyConstraint(["action_id"], ["actions.id"], ondelete="CASCADE", onupdate="CASCADE", name="logs_ibfk_1"),
-        ForeignKeyConstraint(["event_id"], ["events.id"], ondelete="CASCADE", name="fk_events"),
-        Index("action_id", "action_id"),
-        Index("fk_events", "event_id"),
-    )
-
-    id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True)
-    action_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-    event_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
-    # The action's points when this log was created or its action last changed
-    # (GDG-25). Points are always read from here, never from actions.points, so
-    # editing an action's points never changes what past events were worth.
-    # Signed, so adding a discount larger than the base never overflows in MySQL.
-    points: Mapped[int] = mapped_column(INTEGER, nullable=False)
-
-    action: Mapped["Actions"] = relationship("Actions", back_populates="logs")
-    event: Mapped[Optional["Events"]] = relationship("Events", back_populates="logs")
-    departments_logs: Mapped[list["DepartmentsLogs"]] = relationship(
-        "DepartmentsLogs", back_populates="log", passive_deletes=True
-    )
-    members_logs: Mapped[list["MembersLogs"]] = relationship("MembersLogs", back_populates="log", passive_deletes=True)
-    modifications: Mapped[list["Modifications"]] = relationship(
-        "Modifications", back_populates="log", passive_deletes=True
-    )
 
 
 class MemberProfiles(Base):
@@ -800,52 +910,6 @@ class WalletPassRegistrations(Base):
     )
     push_due_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     push_attempts: Mapped[int] = mapped_column(SMALLINT(unsigned=True), nullable=False, server_default=text("'0'"))
-
-
-class DepartmentsLogs(Base):
-    __tablename__ = "departments_logs"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["department_id"],
-            ["departments.id"],
-            ondelete="CASCADE",
-            onupdate="CASCADE",
-            name="departments_logs_departments_FK",
-        ),
-        ForeignKeyConstraint(
-            ["log_id"], ["logs.id"], ondelete="CASCADE", onupdate="CASCADE", name="departments_logs_logs_FK"
-        ),
-        Index("departments_logs_departments_FK", "department_id"),
-        Index("departments_logs_idx", "log_id", "department_id"),
-    )
-
-    id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True)
-    department_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-    log_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-
-    department: Mapped["Departments"] = relationship("Departments", back_populates="departments_logs")
-    log: Mapped["Logs"] = relationship("Logs", back_populates="departments_logs")
-
-
-class MembersLogs(Base):
-    __tablename__ = "members_logs"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["log_id"], ["logs.id"], ondelete="CASCADE", onupdate="CASCADE", name="members_logs_logs_FK"
-        ),
-        ForeignKeyConstraint(["member_id"], ["members.id"], name="fk_members_id"),
-        Index("fk_members_id", "member_id"),
-        Index("idx_members_logs_log_id", "log_id"),
-        Index("unique_member_log_day", "member_id", "log_id", "date", unique=True),
-    )
-
-    id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True)
-    member_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-    log_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-    date: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP"))
-
-    log: Mapped["Logs"] = relationship("Logs", back_populates="members_logs")
-    member: Mapped["Members"] = relationship("Members", back_populates="members_logs")
 
 
 class Bonuses(Base):
@@ -978,25 +1042,6 @@ class BonusGrantRecipients(Base):
     grant: Mapped["BonusGrants"] = relationship("BonusGrants", back_populates="recipients")
     member: Mapped[Optional["Members"]] = relationship("Members")
     department: Mapped[Optional["Departments"]] = relationship("Departments")
-
-
-class Modifications(Base):
-    __tablename__ = "modifications"
-    __table_args__ = (
-        ForeignKeyConstraint(
-            ["log_id"], ["logs.id"], ondelete="CASCADE", onupdate="CASCADE", name="modifications_ibfk_1"
-        ),
-        Index("log_id", "log_id"),
-    )
-
-    id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True)
-    log_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-    type: Mapped[ModificationsType] = mapped_column(
-        Enum(ModificationsType, values_callable=lambda cls: [member.value for member in cls]), nullable=False
-    )
-    value: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-
-    log: Mapped["Logs"] = relationship("Logs", back_populates="modifications")
 
 
 class Submissions(Base):
@@ -1545,6 +1590,8 @@ class EventRequests(Base):
     start_date: Mapped[Optional[datetime.date]] = mapped_column(Date)
     end_date: Mapped[Optional[datetime.date]] = mapped_column(Date)
     hold_expires_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # When the department was told its hold is about to end. Cleared by every new hold.
+    hold_warned_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     undated_reason: Mapped[Optional[EventRequestUndatedReason]] = mapped_column(_enum(EventRequestUndatedReason))
 
     title: Mapped[Optional[str]] = mapped_column(VARCHAR(150, charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
@@ -1648,7 +1695,9 @@ class EventRequestTasks(Base):
             ["request_id"], ["event_requests.id"], name="fk_event_request_tasks_request", ondelete="CASCADE"
         ),
         ForeignKeyConstraint(["done_by"], ["members.id"], name="fk_event_request_tasks_done_by", ondelete="RESTRICT"),
+        ForeignKeyConstraint(["taken_by"], ["members.id"], name="fk_event_request_tasks_taken_by", ondelete="SET NULL"),
         Index("fk_event_request_tasks_done_by", "done_by"),
+        Index("fk_event_request_tasks_taken_by", "taken_by"),
         Index("uq_event_request_tasks_team", "request_id", "team", unique=True),
         Index("ix_event_request_tasks_team_status", "team", "status"),
     )
@@ -1664,6 +1713,10 @@ class EventRequestTasks(Base):
     deliverable: Mapped[Optional[dict]] = mapped_column(JSON)
     deliverable_version: Mapped[Optional[int]] = mapped_column(SMALLINT(unsigned=True))
     opened_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # Who in the team is working on it, since when, and the day they expect to finish.
+    taken_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    taken_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    expected_on: Mapped[Optional[datetime.date]] = mapped_column(Date)
     # Who marked this team's part done, and when.
     done_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     done_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
@@ -1682,7 +1735,65 @@ class EventRequestTasks(Base):
     # whether it first finished on time, and the bonus grant holding its points.
     kpi: Mapped[Optional[dict]] = mapped_column(JSON)
 
-    done_by_member: Mapped[Optional["Members"]] = relationship("Members")
+    done_by_member: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[done_by])
+    # Every list row names the holder.
+    taken_by_member: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[taken_by], lazy="selectin")
+
+
+class BookingExceptionStatus(str, enum.Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    DECLINED = "declined"
+    WITHDRAWN = "withdrawn"
+
+
+class BookingExceptions(Base):
+    """A department asking for days it can't book itself: too soon, or closed.
+
+    Whoever holds ``pipeline.answer_exceptions`` answers. Approving books the days for the
+    department as an ordinary draft (``request_id``), with the usual 24-hour hold.
+    """
+
+    __tablename__ = "booking_exceptions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["department_id"], ["departments.id"], name="fk_booking_exceptions_department", ondelete="CASCADE"
+        ),
+        ForeignKeyConstraint(
+            ["requested_by"], ["members.id"], name="fk_booking_exceptions_requested_by", ondelete="RESTRICT"
+        ),
+        ForeignKeyConstraint(
+            ["answered_by"], ["members.id"], name="fk_booking_exceptions_answered_by", ondelete="SET NULL"
+        ),
+        ForeignKeyConstraint(
+            ["request_id"], ["event_requests.id"], name="fk_booking_exceptions_request", ondelete="SET NULL"
+        ),
+        CheckConstraint("end_date >= start_date", name="ck_booking_exceptions_dates"),
+        Index("ix_booking_exceptions_status", "status", "requested_at"),
+        Index("ix_booking_exceptions_department", "department_id", "requested_at"),
+        Index("fk_booking_exceptions_requested_by", "requested_by"),
+        Index("fk_booking_exceptions_answered_by", "answered_by"),
+        Index("fk_booking_exceptions_request", "request_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    department_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    start_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    end_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str] = mapped_column(TEXT(charset="utf8mb4", collation="utf8mb4_0900_ai_ci"), nullable=False)
+    status: Mapped[BookingExceptionStatus] = mapped_column(
+        _enum(BookingExceptionStatus), nullable=False, server_default=text("'pending'")
+    )
+    requested_by: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    requested_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    answered_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    answered_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    answer: Mapped[Optional[str]] = mapped_column(TEXT(charset="utf8mb4", collation="utf8mb4_0900_ai_ci"))
+    request_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
+
+    department: Mapped["Departments"] = relationship("Departments")
+    requester: Mapped["Members"] = relationship("Members", foreign_keys=[requested_by])
+    answerer: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[answered_by])
 
 
 class PipelineNotificationKind(str, enum.Enum):
@@ -1702,6 +1813,8 @@ class PipelineNotificationKind(str, enum.Enum):
     REQUEST_AMENDED = "request_amended"
     # An editor reopened this team's finished task after a change.
     TASK_REOPENED = "task_reopened"
+    # The draft's 24-hour hold is about to run out. Emailed only: shipped app builds don't know the kind.
+    HOLD_ENDING = "hold_ending"
 
 
 class PipelineNotifications(Base):
@@ -1844,7 +1957,7 @@ class EventHistory(Base):
     """Who did what to an event from /events, and when: one row per change, never updated after.
 
     Members registering or attending on their own leave their own rows
-    (submissions, logs); this is for what admins do. ``event_id`` has no
+    (submissions, attendances); this is for what admins do. ``event_id`` has no
     foreign key on purpose, so the history outlives a deleted event, with its
     name copied in. A pipeline event's earlier steps are in ``pipeline_history``.
     """
@@ -2342,15 +2455,67 @@ class MonthlyTargets(Base):
     setter: Mapped[Optional["Members"]] = relationship("Members")
 
 
+class MagazineFileStatus(str, enum.Enum):
+    PROCESSING = "processing"
+    READY = "ready"
+    FAILED = "failed"
+
+
+class MagazineDirection(str, enum.Enum):
+    """Which way the pages turn. ``rtl`` puts page 3 to the left of page 2, as in an Arabic book."""
+
+    RTL = "rtl"
+    LTR = "ltr"
+
+
+class MagazineFiles(Base):
+    """A magazine PDF in our storage and the page images made from it.
+
+    Everything lives under ``base_url``: ``magazine.pdf``, ``page-001.webp`` and
+    ``thumb-001.webp`` onwards. The storage copies outlive a deleted magazine.
+    """
+
+    __tablename__ = "magazine_files"
+    __table_args__ = (
+        ForeignKeyConstraint(["created_by"], ["members.id"], name="fk_magazine_files_created_by", ondelete="SET NULL"),
+        Index("fk_magazine_files_created_by", "created_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    base_url: Mapped[str] = mapped_column(String(300), nullable=False)
+    status: Mapped[MagazineFileStatus] = mapped_column(
+        Enum(MagazineFileStatus, values_callable=lambda cls: [member.value for member in cls]), nullable=False
+    )
+    page_count: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    pages_ready: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False, server_default=text("'0'"))
+    page_width: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    page_height: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    direction: Mapped[MagazineDirection] = mapped_column(
+        Enum(MagazineDirection, values_callable=lambda cls: [member.value for member in cls]),
+        nullable=False,
+        server_default=text("'rtl'"),
+    )
+    created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
+    )
+
+
 class Magazines(Base):
     """Club magazines shown on the public site and managed from Admin (GDG-23)."""
 
     __tablename__ = "magazines"
     __table_args__ = (
         ForeignKeyConstraint(["created_by"], ["members.id"], name="fk_magazines_created_by", ondelete="SET NULL"),
+        ForeignKeyConstraint(["file_id"], ["magazine_files.id"], name="fk_magazines_file"),
         Index("uq_magazines_slug", "slug", unique=True),
         Index("ix_magazines_visibility_date", "is_hidden", "publish_date"),
         Index("fk_magazines_created_by", "created_by"),
+        Index("fk_magazines_file", "file_id"),
     )
 
     id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
@@ -2363,6 +2528,9 @@ class Magazines(Base):
     publish_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
     pages: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
     is_hidden: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
+    # Set when the magazine is a PDF uploaded to us. `pdf_url`, `cover_image` and `pages` are then copied from the file.
+    file_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
+    cover_page: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
     created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
     created_at: Mapped[datetime.datetime] = mapped_column(
         DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
@@ -2372,6 +2540,7 @@ class Magazines(Base):
     )
 
     creator: Mapped[Optional["Members"]] = relationship("Members", foreign_keys=[created_by])
+    file: Mapped[Optional["MagazineFiles"]] = relationship("MagazineFiles", lazy="joined")
 
 
 class AttendanceFeedback(Base):

@@ -10,14 +10,12 @@ from app.DB.schema import (
     BonusGrantRecipients,
     BonusGrants,
     BonusRecipientType,
-    DepartmentsLogs,
     Events,
     EventsLocationType,
     EventsStatus,
-    Logs,
-    MembersLogs,
 )
 from tests.utils import assert_2xx, semester_id_on
+from tests.event_support import attend, days, pay, pay_department
 
 
 def _seed_monthly_points(db_session: Session, seed_refs) -> None:
@@ -27,8 +25,7 @@ def _seed_monthly_points(db_session: Session, seed_refs) -> None:
         name="June Workshop",
         location_type=EventsLocationType.ON_SITE,
         location="Hall 1",
-        start_datetime=datetime(2026, 6, 29, 10, 0),
-        end_datetime=datetime(2026, 6, 29, 12, 0),
+        days=days(datetime(2026, 6, 29, 10, 0), datetime(2026, 6, 29, 12, 0)),
         status=EventsStatus.PUBLISHED,
         semester_id=sem_id,
     )
@@ -36,8 +33,7 @@ def _seed_monthly_points(db_session: Session, seed_refs) -> None:
         name="July Bootcamp",
         location_type=EventsLocationType.ONLINE,
         location="Meet",
-        start_datetime=datetime(2026, 7, 10, 10, 0),
-        end_datetime=datetime(2026, 7, 10, 12, 0),
+        days=days(datetime(2026, 7, 10, 10, 0), datetime(2026, 7, 10, 12, 0)),
         status=EventsStatus.PUBLISHED,
         semester_id=sem_id,
     )
@@ -45,8 +41,7 @@ def _seed_monthly_points(db_session: Session, seed_refs) -> None:
         name="Draft July Event",
         location_type=EventsLocationType.ONLINE,
         location="Meet",
-        start_datetime=datetime(2026, 7, 12, 10, 0),
-        end_datetime=datetime(2026, 7, 12, 12, 0),
+        days=days(datetime(2026, 7, 12, 10, 0), datetime(2026, 7, 12, 12, 0)),
         status=EventsStatus.DRAFT,
         semester_id=sem_id,
     )
@@ -54,24 +49,15 @@ def _seed_monthly_points(db_session: Session, seed_refs) -> None:
     db_session.flush()
 
     # June: Ahmed gets 10 (event), Business gets 15 (event)
-    june_mem_log = Logs(event_id=june_event.id, action_id=seed_refs.member_action.id, points=10)
-    june_dept_log = Logs(event_id=june_event.id, action_id=seed_refs.dept_action.id, points=15)
+    pay(db_session, june_event, seed_refs.member_action, points=10)
+    pay_department(db_session, june_event, seed_refs.dept_action, seed_refs.dept_business.id).base_points = 15
+    attend(db_session, june_event, seed_refs.ahmed.id)
     # July: Sara gets 20 (event), Design gets 25 (event); draft should be excluded
-    july_mem_log = Logs(event_id=july_event.id, action_id=seed_refs.member_action.id, points=20)
-    july_dept_log = Logs(event_id=july_event.id, action_id=seed_refs.dept_action.id, points=25)
-    draft_mem_log = Logs(event_id=draft_july.id, action_id=seed_refs.member_action.id, points=99)
-    db_session.add_all([june_mem_log, june_dept_log, july_mem_log, july_dept_log, draft_mem_log])
-    db_session.flush()
-
-    db_session.add_all(
-        [
-            MembersLogs(member_id=seed_refs.ahmed.id, log_id=june_mem_log.id, date=datetime(2026, 6, 29, 10, 30)),
-            DepartmentsLogs(department_id=seed_refs.dept_business.id, log_id=june_dept_log.id),
-            MembersLogs(member_id=seed_refs.sara.id, log_id=july_mem_log.id, date=datetime(2026, 7, 10, 10, 30)),
-            DepartmentsLogs(department_id=seed_refs.dept_design.id, log_id=july_dept_log.id),
-            MembersLogs(member_id=seed_refs.ahmed.id, log_id=draft_mem_log.id, date=datetime(2026, 7, 12, 10, 30)),
-        ]
-    )
+    pay(db_session, july_event, seed_refs.member_action, points=20)
+    pay_department(db_session, july_event, seed_refs.dept_action, seed_refs.dept_design.id).base_points = 25
+    attend(db_session, july_event, seed_refs.sara.id)
+    pay(db_session, draft_july, seed_refs.member_action, points=99)
+    attend(db_session, draft_july, seed_refs.ahmed.id)
 
     # Standalone bonus in July for Ahmed (+7) and Business (+12)
     bonus = Bonuses(

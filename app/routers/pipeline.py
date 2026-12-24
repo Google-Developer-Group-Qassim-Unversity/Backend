@@ -7,11 +7,11 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 
 from app.DB import pipeline_teams as team_queries
-from app.DB.schema import PipelineTeam
+from app.DB.schema import BookingExceptions, BookingExceptionStatus, PipelineTeam
 from app.dependencies import DB
 from app.exceptions import DepartmentForbidden
 
-from app.routers.pipeline_requests import summary
+from app.routers.pipeline_requests import person, summary
 from app.routers.pipeline_models import (
     ActingDepartment,
     BanDaysRequest,
@@ -32,13 +32,19 @@ from app.routers.pipeline_models import (
     UnbanDaysRequest,
     PipelineDepartment,
     PipelineMeResponse,
+    PipelineRules,
+    AnswerExceptionRequest,
+    AskExceptionRequest,
+    BookingExceptionResponse,
     PipelineTeamEntry,
     SweepResponse,
 )
 from app.services import event_pipeline as pipeline_service
 from app.services import event_pipeline_clock as clock
 from app.services import pipeline_notifications as notifications
+from app.services import booking_exceptions
 from app.services import pipeline_calendar
+from app.services.event_follow_ups import finish
 from app.services import pipeline_sweep
 from app.services import pipeline_notion as notion
 from app.services.permissions.catalogue import OFFICER_ROLES
@@ -92,6 +98,14 @@ def get_pipeline_me(session: DB, caller: CurrentCaller):
         teams=teams,
         own_department_ids=sorted(pipeline_service.own_department_ids(caller)),
         own_teams=pipeline_service.own_teams(caller),
+        rules=PipelineRules(
+            lockout_days=pipeline_service.LOCKOUT_DAYS,
+            max_booking_days=pipeline_service.MAX_BOOKING_DAYS,
+            hold_hours=int(pipeline_service.HOLD.total_seconds() // 3600),
+            hold_warning_hours=int(pipeline_service.HOLD_WARNING.total_seconds() // 3600),
+            return_window_days=pipeline_service.RETURN_WINDOW.days,
+            fix_hours=int(pipeline_service.FIX_WINDOW.total_seconds() // 3600),
+        ),
     )
 
 
@@ -218,6 +232,77 @@ def remove_pipeline_block(block_id: str, session: DB, caller: CurrentCaller):
     removed = pipeline_service.remove_block(session, caller, block)
     session.commit()
     return BlockResult(block_id=block_id, count=removed)
+
+
+def _exception(caller: Caller, item: BookingExceptions) -> BookingExceptionResponse:
+    pending = item.status == BookingExceptionStatus.PENDING
+    return BookingExceptionResponse(
+        id=item.id,
+        department=PipelineDepartment.model_validate(item.department),
+        start_date=item.start_date,
+        end_date=item.end_date,
+        reason=item.reason,
+        status=item.status,
+        requested_by=PersonRef(member_id=item.requester.id, name=item.requester.name),
+        requested_at=item.requested_at,
+        answered_by=person(item.answerer),
+        answered_at=item.answered_at,
+        answer=item.answer,
+        request_id=item.request_id,
+        can_answer=pending and caller.access.can(Perm.PIPELINE_ANSWER_EXCEPTIONS),
+        can_withdraw=pending and pipeline_service.can_request_for(caller, item.department_id),
+    )
+
+
+@router.get("/exceptions", status_code=status.HTTP_200_OK, response_model=list[BookingExceptionResponse])
+def list_booking_exceptions(session: DB, caller: CurrentCaller, pending: Annotated[bool, Query()] = False):
+    """Requests for late or closed days, newest first: all of them for whoever answers, else the caller's departments'."""
+    return [_exception(caller, item) for item in booking_exceptions.list_for(session, caller, pending)]
+
+
+@router.post("/exceptions", status_code=status.HTTP_201_CREATED, response_model=BookingExceptionResponse)
+def ask_booking_exception(
+    body: AskExceptionRequest, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks
+):
+    """Ask for days the department can't book itself, with the reason."""
+    with pipeline_service.booking_lock(session):
+        item, follow_ups = booking_exceptions.ask(
+            session, caller, body.department_id, body.start_date, body.end_date, body.reason
+        )
+        session.commit()
+    finish(session, background_tasks, follow_ups, commit=False)
+    return _exception(caller, item)
+
+
+@router.post(
+    "/exceptions/{exception_id}/answer",
+    status_code=status.HTTP_200_OK,
+    response_model=BookingExceptionResponse,
+    dependencies=[Depends(Require(Perm.PIPELINE_ANSWER_EXCEPTIONS))],
+)
+def answer_booking_exception(
+    exception_id: str,
+    body: AnswerExceptionRequest,
+    session: DB,
+    caller: CurrentCaller,
+    background_tasks: BackgroundTasks,
+):
+    """Approve, which holds the days for the department, or decline."""
+    with pipeline_service.booking_lock(session):
+        item, follow_ups = booking_exceptions.answer(session, caller, exception_id, body.approve, body.note)
+        session.commit()
+    finish(session, background_tasks, follow_ups, commit=False)
+    return _exception(caller, item)
+
+
+@router.post(
+    "/exceptions/{exception_id}/withdraw", status_code=status.HTTP_200_OK, response_model=BookingExceptionResponse
+)
+def withdraw_booking_exception(exception_id: str, session: DB, caller: CurrentCaller):
+    """The department no longer needs the days."""
+    item = booking_exceptions.withdraw(session, caller, exception_id)
+    session.commit()
+    return _exception(caller, item)
 
 
 NotificationScope = Literal["mine", "club"]

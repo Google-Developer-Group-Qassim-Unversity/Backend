@@ -25,16 +25,18 @@ See docs/EVENTS_PIPELINE.md.
 """
 
 import logging
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.DB import event_days
 from app.DB import event_pipeline as queries
+from app.DB import event_points as points_queries
 from app.DB import events as events_queries
-from app.DB import logs as log_queries
 from app.DB.schema import (
     EventHistoryAction,
+    EventPointsRecipient,
     EventRequests,
     EventRequestStage,
     EventRequestTaskStatus,
@@ -50,7 +52,7 @@ from app.DB.schema import (
     PipelineTeam,
 )
 from app.exceptions import PipelineConflict
-from app.routers.models import Events_model, createEvent_model
+from app.routers.models import EventDayInput, Events_model, createEvent_model
 from app.semesters import semester_for_event
 from app.services import event_deliverables, event_history, event_lifecycle
 from app.services.events import create_full_event
@@ -111,14 +113,20 @@ def event_for(request: EventRequests, status: str = "draft") -> createEvent_mode
     start_date = request.start_date or confirmed.start_date
     end_date = request.end_date or confirmed.end_date
     registration = request.registration.value if request.registration else "none"
+    # Every date of the range is a day, at the daily times (an end that is not later is past midnight).
+    days = event_days.on_dates(
+        [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)],  # type: ignore[operator]
+        datetime.combine(start_date, confirmed.daily_start_time or time(0, 0)),  # type: ignore[arg-type]
+        datetime.combine(start_date, confirmed.daily_end_time or time(23, 59)),  # type: ignore[arg-type]
+    )
     return createEvent_model(
         event=Events_model(
             name=request.title or f"Event request {request.id}",
             description=confirmed.description or request.description,
             location_type=EventsLocationType.ON_SITE if on_site else EventsLocationType.ONLINE,
             location=(place or "-")[:100] if on_site else "Online",
-            start_datetime=datetime.combine(start_date, confirmed.daily_start_time or time(0, 0)),  # type: ignore[arg-type]
-            end_datetime=datetime.combine(end_date, confirmed.daily_end_time or time(23, 59)),  # type: ignore[arg-type]
+            start_datetime=days[0].starts_at,
+            end_datetime=days[-1].ends_at,
             status=status,  # type: ignore[arg-type]
             image_url=poster,
             meeting_url=confirmed.meet_link if "online" in modes else None,
@@ -130,6 +138,7 @@ def event_for(request: EventRequests, status: str = "draft") -> createEvent_mode
         department_action_id=request.department_action_id,  # type: ignore[arg-type]
         member_action_id=request.member_action_id,  # type: ignore[arg-type]
         department_id=request.department_id,
+        days=[EventDayInput(starts_at=day.starts_at, ends_at=day.ends_at) for day in days],
     )
 
 
@@ -165,7 +174,7 @@ def ensure(session: Session, request: EventRequests, actor: Members | None) -> E
     if not can_build(request):
         raise PipelineConflict("no_event_yet", "The request needs its dates and points tier before it has an event")
     created_by = actor.id if actor else (request.submitted_by or request.requested_by)
-    event, _department_log = create_full_event(
+    event = create_full_event(
         session, event_for(request), responsible_member_id=request.requested_by, created_by=created_by
     )
     request.event_id = event.id
@@ -222,9 +231,14 @@ def _apply_projected_fields(
 
     fields = data.event
     bonus_updates: dict[str, object] = {}
-    if "when" in parts:
-        if fields.end_datetime.date() != event.end_datetime.date():
-            new_sem_id = semester_for_event(session, fields.end_datetime, None).id
+    days = event_days.spans(event)
+    if "when" in parts and data.days:
+        first, last = data.days[0], data.days[-1]
+        days = event_days.planned_on_dates(
+            event, first.starts_at.date(), last.starts_at.date(), first.starts_at, first.ends_at
+        )
+        if days[-1].ends_at.date() != event.end_datetime.date():
+            new_sem_id = semester_for_event(session, days[-1].ends_at, None).id
             if new_sem_id != event.semester_id:
                 event.semester_id = new_sem_id
                 bonus_updates["semester_id"] = new_sem_id
@@ -236,7 +250,7 @@ def _apply_projected_fields(
         event.name,
         fields.name if "name" in parts else event.name,
         event.start_datetime,
-        fields.start_datetime if "when" in parts else event.start_datetime,
+        days[0].starts_at,
     )
     if "name" in parts:
         event.name = fields.name
@@ -246,16 +260,16 @@ def _apply_projected_fields(
         event.location_type = EventsLocationType(fields.location_type)
         event.location = fields.location
     if "when" in parts:
-        event.start_datetime = fields.start_datetime
-        event.end_datetime = fields.end_datetime
+        event_days.replace(session, event, days)
     if "image" in parts:
         event.image_url = fields.image_url
     if "meeting_url" in parts:
         event.meeting_url = fields.meeting_url
     if "is_official" in parts:
         event.is_official = fields.is_official
-    if "points" in parts or "when" in parts:
-        _sync_points(session, event, data, tier="points" in parts)
+    if "points" in parts:
+        points_queries.set_action(session, event.id, EventPointsRecipient.DEPARTMENT, data.department_action_id)
+        points_queries.set_action(session, event.id, EventPointsRecipient.ATTENDEE, data.member_action_id)
     if "form" in parts:
         _sync_form(session, event, FormType(data.form_type))
 
@@ -319,32 +333,6 @@ def sync_poster_to_published(session: Session, request: EventRequests, actor: Me
     event.image_url = url
     event_history.record(session, event, EventHistoryAction.EDITED, actor, {"image_url": [old, url]})
     session.flush()
-
-
-def _sync_points(session: Session, event: Events, data: createEvent_model, tier: bool = True) -> None:
-    """The points tier on the two logs (unless ``tier`` is false), and a department log row per day,
-    as ``PUT /events/{id}`` keeps them."""
-    department_log = member_log = None
-    for log in log_queries.get_logs_by_event_id(session, event.id):
-        if log_queries.get_department_id_from_log(session, log.id) is not None:
-            department_log = log
-        else:
-            member_log = log
-    if department_log is None or member_log is None:
-        logger.warning("Draft event %s is missing its logs; its points tier was not updated", event.id)
-        return
-    if tier and department_log.action_id != data.department_action_id:
-        log_queries.update_log_action_id(session, department_log.id, data.department_action_id)
-    if tier and member_log.action_id != data.member_action_id:
-        log_queries.update_log_action_id(session, member_log.id, data.member_action_id)
-    # Counted by date, never below one: an end time before the start time must not drop the only day.
-    days = max((event.end_datetime.date() - event.start_datetime.date()).days + 1, 1)
-    have = log_queries.get_department_logs_count(session, department_log.id)
-    if days > have:
-        for _ in range(days - have):
-            log_queries.create_department_log(session, data.department_id, department_log.id)
-    elif days < have:
-        log_queries.delete_n_department_logs(session, department_log.id, have - days)
 
 
 def _form(session: Session, event: Events) -> Forms | None:

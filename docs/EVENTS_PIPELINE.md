@@ -237,3 +237,23 @@ or the Events page flow through the same sync path.
 ## Not built yet
 
 - Brief attachments are links, not uploads.
+
+## Asking for a late or closed day
+
+A department that needs a day inside the lockout, or one Logistics closed, asks for it with a reason
+(`POST /pipeline/exceptions`, `app/services/booking_exceptions.py`): one open question per department,
+never for a day another event holds. Whoever holds `pipeline.answer_exceptions` approves or declines.
+Approving books the days as an ordinary draft in the asker's name, with the usual 24-hour hold. Both
+steps email the other side.
+
+## Who has a team's task
+
+`PUT /pipeline/requests/{id}/tasks/{team}/taken` puts the caller's name and an optional expected day on
+an open task; anyone who works that team can take it over or drop it (`DELETE`). It is on every
+request in a list (`task_states[].taken_by`), so the requesting department sees a name. It isn't in the
+history, whose actions shipped app builds know by name.
+
+## The warning before a hold ends
+
+The sweep emails a draft's department once, 4 hours before its 24-hour hold ends (`warn_ending_holds`,
+`HOLD_WARNING`). `GET /pipeline/me` returns these limits as `rules`, so Admin explains the real ones.

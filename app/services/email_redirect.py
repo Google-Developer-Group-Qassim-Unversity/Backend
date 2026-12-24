@@ -45,7 +45,7 @@ class Redirect:
         if hidden:
             items += f"<li>and {hidden} more</li>"
         return (
-            '<div style="border:2px dashed #b45309;padding:12px;margin-bottom:16px;font-family:sans-serif">'
+            '<div style="background:#FEF4D6;color:#101114;border-radius:12px;padding:14px 18px;margin:12px;font:14px/1.6 sans-serif" dir="ltr">'
             f"<strong>{html.escape(config.ENV.capitalize())} copy.</strong> "
             "In production this email goes to:"
             f"<ul>{items}</ul></div>"

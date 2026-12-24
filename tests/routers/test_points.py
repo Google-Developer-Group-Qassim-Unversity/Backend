@@ -4,7 +4,7 @@ Everything here is reachable without a token - the leaderboard app reads it -
 so the interesting behaviour is which semester an anonymous caller is shown.
 """
 
-from datetime import date
+from datetime import date, datetime
 
 from fastapi.testclient import TestClient
 
@@ -15,17 +15,15 @@ from app.DB.schema import (
     BonusGrantRecipients,
     BonusGrants,
     BonusRecipientType,
-    DepartmentsLogs,
     Events,
     EventsLocationType,
     EventsStatus,
-    Logs,
-    MembersLogs,
     SemesterDepartments,
 )
 from app.DB.semesters import get_semester_by_hijri_code
 
 from tests.utils import assert_2xx, assert_not_found, semester_id_on
+from tests.event_support import attend, days, pay, pay_department
 
 PUBLIC_ENDPOINTS = ["/points/members/total", "/points/departments/total"]
 
@@ -180,18 +178,13 @@ def _award_department_points(db_session, seed_refs, department_id: int, day: str
         name="Ranked workshop",
         location_type=EventsLocationType.ON_SITE,
         location="Hall",
-        start_datetime=f"{day} 10:00:00",
-        end_datetime=f"{day} 12:00:00",
+        days=days(datetime.fromisoformat(f"{day} 10:00:00"), datetime.fromisoformat(f"{day} 12:00:00")),
         status=EventsStatus.PUBLISHED,
         semester_id=semester_id_on(db_session, day),
     )
     db_session.add(event)
     db_session.flush()
-    log = Logs(action_id=seed_refs.dept_action.id, event_id=event.id, points=seed_refs.dept_action.points)
-    db_session.add(log)
-    db_session.flush()
-    db_session.add(DepartmentsLogs(department_id=department_id, log_id=log.id))
-    db_session.flush()
+    pay_department(db_session, event, seed_refs.dept_action, department_id)
 
 
 def test_ranking_lists_the_semesters_departments_and_any_with_points(client, db_session, seed_refs):
@@ -240,8 +233,7 @@ def _add_history_event(db_session, name: str, location_type: EventsLocationType)
         name=name,
         location_type=location_type,
         location="Hall",
-        start_datetime="2026-07-01 10:00:00",
-        end_datetime="2026-07-01 12:00:00",
+        days=days(datetime(2026, 7, 1, 10), datetime(2026, 7, 1, 12)),
         status=EventsStatus.PUBLISHED,
         semester_id=semester_id_on(db_session, "2026-07-01"),
     )
@@ -251,16 +243,11 @@ def _add_history_event(db_session, name: str, location_type: EventsLocationType)
 
 
 def _add_log(db_session, seed_refs, event: Events, action: Actions, department_id: int | None, member_id: int | None):
-    log = Logs(action_id=action.id, event_id=event.id, points=action.points)
-    db_session.add(log)
-    db_session.flush()
     if department_id is not None:
-        db_session.add(DepartmentsLogs(department_id=department_id, log_id=log.id))
-        db_session.flush()
+        pay_department(db_session, event, action, department_id)
     if member_id is not None:
-        db_session.add(MembersLogs(member_id=member_id, log_id=log.id))
-        db_session.flush()
-    return log
+        pay(db_session, event, action)
+        attend(db_session, event, member_id)
 
 
 def _add_bonus(
