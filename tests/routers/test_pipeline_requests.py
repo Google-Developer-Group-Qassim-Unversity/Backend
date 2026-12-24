@@ -264,13 +264,6 @@ def test_another_department_cannot_cancel_or_delete(pipeline, world):
     assert pipeline.client.delete(f"/pipeline/requests/{request_id}").status_code == 403
 
 
-def test_a_super_admin_can_book_a_banned_day(pipeline, world):
-    pipeline.sign_in(world["logistics_leader"])
-    pipeline.client.put("/pipeline/calendar/bans", json={"dates": ["2026-07-21"], "reason": "Exams"})
-    pipeline.sign_in(pipeline.person("Admin"), super_admin=True)
-    assert book(pipeline, world["ai"]).status_code == 201
-
-
 def test_the_length_binds_a_super_admin_and_lockout_binds_without_override(pipeline, world):
     # A leader without pipeline.override_lockout is still blocked by the lockout window.
     pipeline.sign_in(world["ai_leader"])

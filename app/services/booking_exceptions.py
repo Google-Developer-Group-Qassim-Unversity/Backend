@@ -1,8 +1,9 @@
 """Asking for days a department can't book itself: inside the lockout, or closed.
 
 Whoever holds ``pipeline.answer_exceptions`` (Logistics' leaders and VPs, by default)
-answers. Approving books the days as an ordinary draft in the asker's name, so
-everything after it is the usual pipeline. Days another event holds can't be asked for.
+answers. Approving a closed day reopens it first, which takes ``pipeline.bans``.
+Approving books the days as an ordinary draft in the asker's name, so everything
+after it is the usual pipeline. Days another event holds can't be asked for.
 """
 
 import logging
@@ -115,6 +116,9 @@ def answer(
     calendar: list[str] = []
     if approve:
         _check_free(session, item.department_id, item.start_date, item.end_date)
+        closed = pipeline.closed_days(session, item.start_date, item.end_date)
+        if closed:
+            pipeline.unban(session, caller, closed)
         request = pipeline.hold(
             session, caller.member, item.department_id, item.start_date, item.end_date, requested_by=item.requested_by
         )

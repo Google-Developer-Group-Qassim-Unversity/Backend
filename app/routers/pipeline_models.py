@@ -217,6 +217,9 @@ class EventRequestSummary(BaseModel):
     daily_start_time: time | None = None
     submitted_at: UtcDateTime | None = None
     return_due_at: UtcDateTime | None = None
+    # While the department writes it (draft, returned): the forms it hasn't finished, of
+    # "event", "design" and "logistics". Empty: everything is filled in and it can be sent.
+    forms_left: list[Literal["event", "design", "logistics"]] = []
 
 
 class TaskResponse(BaseModel):

@@ -102,6 +102,10 @@ def _is_email(value: str) -> bool:
     return True
 
 
+# Each form the department fills in, with what its fields start with in ``missing_fields``.
+FORMS = (("event", "details"), ("design", "design"), ("logistics", "logistics"))
+
+
 def details_missing(request: EventRequests) -> list[str]:
     missing = []
     for field in ("title", "description", "event_type", "presenter_name", "location_scope", "audience", "registration"):
@@ -168,6 +172,21 @@ def missing_fields(request: EventRequests) -> list[str]:
     for team in (PipelineTeam.DESIGN, PipelineTeam.LOGISTICS):
         missing += brief_missing(request, team, briefs.get(team))
     return missing
+
+
+def forms_left(request: EventRequests) -> list[str]:
+    """The forms the department still has to finish before it can send: ``event``, ``design``, ``logistics``.
+
+    Without days, the event's form isn't done; without each day's mode, neither is
+    Logistics', whose questions depend on it.
+    """
+    missing = missing_fields(request)
+    left = {field.split(".")[0] for field in missing}
+    if "dates" in missing:
+        left.add("details")
+    if "dates" in missing or "details.day_modes" in missing:
+        left.add("logistics")
+    return [form for form, prefix in FORMS if prefix in left]
 
 
 def clean_brief(team: PipelineTeam, brief: dict) -> dict:

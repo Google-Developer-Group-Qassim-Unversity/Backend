@@ -11,7 +11,7 @@ counts as free here, even before anything has marked it.
 
 import logging
 from contextlib import contextmanager
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from enum import Enum
@@ -404,6 +404,23 @@ def overlapping(
     ]
 
 
+def closed_days(session: Session, start: date, end: date) -> list[date]:
+    """The days in ``start``..``end`` Logistics closed that haven't passed. Nothing may be put on them."""
+    first = max(start, clock.today())
+    return [ban.date for ban in queries.get_bans(session, first, end, lock=True)] if first <= end else []
+
+
+def refuse_closed(session: Session, days: Iterable[date], already_on: Iterable[date] = ()) -> None:
+    """A closed day is closed for everyone, whatever they hold: it is reopened first (``pipeline.bans``).
+
+    ``already_on`` are the days the event sits on now. Closing a day leaves a
+    published event where it is, so staying on one is not booking it.
+    """
+    new = set(days) - set(already_on)
+    if new and new & set(closed_days(session, min(new), max(new))):
+        raise PipelineConflict("day_banned", "One of these days is closed. Reopen it first.")
+
+
 def check_bookable(
     session: Session,
     caller: Caller,
@@ -417,13 +434,15 @@ def check_bookable(
     """Whether ``start``..``end`` can be booked; returns the requests to bump off them.
 
     ``booking_rules=False`` (an edit on the Events page) checks only that no
-    other request holds those days: the length, the lockout and the bans are
-    rules for booking a request, not for moving an event that already exists.
+    other request holds those days: the length and the lockout are rules for
+    booking a request, not for moving an event that already exists. Its caller
+    checks closed days itself.
 
     The length binds everyone. ``pipeline.override_lockout`` bypasses the 4-day
-    lockout. ``pipeline.override_bookings`` lets the caller book a banned day or
-    book over other requests when ``bumps`` says what happens to each one of
-    them (``None``: this change cannot bump, so a taken day is refused).
+    lockout. Nothing bypasses a closed day (``refuse_closed``).
+    ``pipeline.override_bookings`` lets the caller book over other requests when
+    ``bumps`` says what happens to each one of them (``None``: this change
+    cannot bump, so a taken day is refused).
     ``keep`` leaves an existing request untouched, allowing both bookings to
     coexist. A published event may only be kept.
     """
@@ -433,9 +452,15 @@ def check_bookable(
         raise PipelineConflict(
             "day_locked", f"The first day you can book is {first_bookable_day().isoformat()}", status_code=409
         )
+    if booking_rules:
+        moving = session.get(EventRequests, ignore_id) if ignore_id else None
+        held = (
+            days_between(moving.start_date, moving.end_date)  # type: ignore[arg-type]
+            if moving is not None and takes_its_days(moving, clock.now())
+            else []
+        )
+        refuse_closed(session, days_between(start, end), held)
     can_override = caller.access.can(Perm.PIPELINE_OVERRIDE_BOOKINGS)
-    if booking_rules and not can_override and queries.get_bans(session, start, end, lock=True):
-        raise PipelineConflict("day_banned", "Logistics closed one of these days")
     taking = overlapping(session, start, end, ignore_id, lock=True)
     if not taking:
         return []

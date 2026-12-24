@@ -162,7 +162,7 @@ CATALOGUE: dict[Perm, PermInfo] = {
         "club", "Book or move within the lockout window", "الحجز أو النقل ضمن فترة القفل"
     ),
     Perm.PIPELINE_OVERRIDE_BOOKINGS: PermInfo(
-        "club", "Book over banned or taken days", "الحجز فوق الأيام المغلقة أو المحجوزة"
+        "club", "Book over days another event holds", "الحجز فوق أيام محجوزة لفعالية ثانية"
     ),
     Perm.PIPELINE_EDIT_CONFIRMATION: PermInfo(
         "club", "Edit Logistics' confirmation after it is done", "تعديل تأكيد اللوجستيات بعد إنهائه"
