@@ -130,6 +130,7 @@ def get_all_events(session: DB, access: CurrentAccess, semester: Annotated[int |
         if is_staff
         else {}
     )
+    attended = events_queries.get_attendance_counts(session, [event.id for event in events]) if is_staff else {}
     end = perf_counter()
     logger.info(
         f"fetched [{len(events)}] events DB took [{(end - start) * 1000:.2f}]ms to execute (semester={semester})"
@@ -143,6 +144,8 @@ def get_all_events(session: DB, access: CurrentAccess, semester: Annotated[int |
             if pipeline_event.holds(linked):
                 updates["in_pipeline_request_id"] = linked.id
             model = model.model_copy(update=updates)
+        if is_staff:
+            model = model.model_copy(update={"attendance_count": attended.get(event.id, 0)})
         out.append(model)
     return out
 
@@ -217,12 +220,15 @@ def get_event_by_id(event_id: int, session: DB, member: MemberOrGuest, access: C
         is_accepted = submission_queries.is_member_accepted_for_event(session, event.id, member.id)
     model = _serialize_event_with_meeting_policy(event, is_staff=is_staff, is_accepted=is_accepted)
     if is_staff:
+        updates: dict[str, str | int] = {
+            "attendance_count": events_queries.get_attendance_counts(session, [event.id]).get(event.id, 0)
+        }
         linked = pipeline_queries.get_request_for_event(session, event.id)
         if linked is not None:
-            updates: dict[str, str] = {"pipeline_request_id": linked.id}
+            updates["pipeline_request_id"] = linked.id
             if pipeline_event.holds(linked):
                 updates["in_pipeline_request_id"] = linked.id
-            return model.model_copy(update=updates)
+        return model.model_copy(update=updates)
     return model
 
 
