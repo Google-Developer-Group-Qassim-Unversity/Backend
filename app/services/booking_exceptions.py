@@ -153,8 +153,9 @@ def _email(session: Session, item: BookingExceptions, department_id: int, by: Me
     dates = pipeline_email.date_range(item.start_date, item.end_date)
     link = f"{config.ADMIN_APP_URL}/pipeline"
     if item.status == BookingExceptionStatus.PENDING:
-        art, heading, ask_line = "new", f"{asking} يطلب استثناء", "وافقوا أو اعتذروا من صفحة الحجز."
+        art, heading, ask_line = "new", f"{asking} يطلب استثناء", "وافقوا أو اعتذروا من صفحة أيام الحجز."
         button, english = "شوف الطلب", "A department is asking for a late or closed day. Approve or decline it."
+        link = f"{link}/days"
         said = item.reason
     elif item.status == BookingExceptionStatus.APPROVED:
         art, heading, ask_line = "ready", "انقبل طلب الاستثناء", "التواريخ محجوزة لكم 24 ساعة. كمّلوا الطلب وأرسلوه."
