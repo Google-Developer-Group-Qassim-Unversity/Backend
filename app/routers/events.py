@@ -1,7 +1,7 @@
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, status
 
 from app.DB import (
     events as events_queries,
@@ -47,6 +47,7 @@ from app.routers.models import (
 )
 from app.clients import GDrive
 from app.helpers import CurrentMember, MemberOrGuest
+from app.legacy_app import is_app
 from app.services.event_follow_ups import FollowUps, finish
 from app.services import event_points, events as events_service
 from app.services.events import create_full_event
@@ -360,7 +361,7 @@ def _person(member: Members | None) -> dict | None:
     status_code=status.HTTP_201_CREATED,
     response_model=Events_model,
     responses={409: {"model": ConflictResponse, "description": "Event already exists"}},
-    dependencies=[Depends(Require(Perm.EVENTS_CREATE))],
+    dependencies=[Depends(Staff)],
 )
 def create_event(
     event_data: createEvent_model,
@@ -368,8 +369,15 @@ def create_event(
     member: CurrentMember,
     access: CurrentAccess,
     background_tasks: BackgroundTasks,
+    x_app_version: Annotated[str | None, Header()] = None,
 ):
-    access.require(Perm.EVENTS_CREATE, event_data.department_id)
+    """An event made directly, on any day, without a request or the teams.
+
+    Shipped app builds offer it to whoever holds ``events.create``: docs/DIRECT_EVENTS_COMPAT.md.
+    """
+    allowed = Perm.EVENTS_CREATE if is_app(x_app_version) else Perm.EVENTS_CREATE_DIRECT
+    if not access.can(Perm.EVENTS_CREATE_DIRECT, event_data.department_id):
+        access.require(allowed, event_data.department_id)
     events_service.check_official_event(event_data.event.is_official, event_data.event.location_type)
     try:
         logger.info("Member [%s] creating New Event and Associated Form", member.id)

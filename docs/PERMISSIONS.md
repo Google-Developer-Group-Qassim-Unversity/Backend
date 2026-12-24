@@ -87,6 +87,11 @@ leaders and VPs hold `emails.direct`, `emails.blast`, `emails.logs` and
 `POST /notifications/broadcast`) that way; anyone else gets
 `notifications.broadcast` through the usual grant screens.
 
+**Rules a person can be let past.** Making an event with no request and no teams is
+`events.create_direct`; nobody but super admins has it until it is given. Answering a department that
+asks for a late or closed day (`POST /pipeline/exceptions/{id}/answer`) is `pipeline.answer_exceptions`;
+Logistics' leaders and VPs hold it through `TEAM_PERMISSIONS`.
+
 **Make someone a super admin on a fresh database.**
 `uv run python scripts/add_super_admin.py --uni-id <id> --apply`. After that,
 super admins add each other on `/permissions`.

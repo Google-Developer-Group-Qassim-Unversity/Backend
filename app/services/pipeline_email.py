@@ -81,6 +81,13 @@ COPY: dict[Kind, Copy] = {
         "This event request was cancelled. You can stop working on it.",
         button="شوف الطلب الملغي",
     ),
+    Kind.HOLD_ENDING: Copy(
+        "dates",
+        "حجز تواريخكم قرب ينتهي",
+        "كمّلوا الطلب وأرسلوه عشان ما تروح عليكم التواريخ.",
+        "The hold on your dates ends soon. Finish the request and send it to keep them.",
+        button="كمّل الطلب",
+    ),
     Kind.HOLD_EXPIRED: Copy(
         "expired",
         "انتهى حجز تواريخكم",

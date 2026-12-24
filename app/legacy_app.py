@@ -72,6 +72,11 @@ def is_legacy_app(app_version: str | None) -> bool:
     return version < FIRST_LIFECYCLE_APP_VERSION
 
 
+def is_app(app_version: str | None) -> bool:
+    """Whether the iOS app is asking, whatever its version."""
+    return app_version is not None
+
+
 def legacy_event_status(
     *,
     status: str,

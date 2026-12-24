@@ -134,7 +134,8 @@ def department_email(
     department_name = (department.ar_name or department.name) if department else str(department_id)
     members = [m for m in department_members(session, department_id) if m.email]
     # The sweep sends hold expiries on the booker's behalf, but nobody did anything.
-    by = None if kind == PipelineNotificationKind.HOLD_EXPIRED else triggered_by.name
+    unprompted = (PipelineNotificationKind.HOLD_EXPIRED, PipelineNotificationKind.HOLD_ENDING)
+    by = None if kind in unprompted else triggered_by.name
     team = next((t for t, d in team_queries.get_teams(session).items() if d.id == department_id), None)
     content = _content(request, kind, department_name, note, changes, reason, by, team)
     subject = pipeline_email.subject(content)

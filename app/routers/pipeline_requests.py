@@ -49,6 +49,7 @@ from app.routers.pipeline_models import (
     SaveDeliverableRequest,
     TaskResponse,
     TaskState,
+    TakeTaskRequest,
     UpdateDetailsRequest,
 )
 from app.routers.responses import DetailResponse
@@ -86,10 +87,27 @@ def summary(request: EventRequests) -> EventRequestSummary:
         requested_at=request.requested_at,
         published_at=request.published_at,
         task_states=[
-            TaskState(team=task.team, status=task.status, opened_at=task.opened_at, done_at=task.done_at)
+            TaskState(
+                team=task.team,
+                status=task.status,
+                opened_at=task.opened_at,
+                done_at=task.done_at,
+                taken_by=person(task.taken_by_member),
+                expected_on=task.expected_on,
+            )
             for task in sorted(request.tasks, key=lambda task: service.ALL_TEAMS.index(task.team))
         ],
+        event_id=request.event_id,
+        poster_url=_poster_url(request),
+        daily_start_time=request.daily_start_time,
+        submitted_at=request.submitted_at,
+        return_due_at=request.return_due_at,
     )
+
+
+def _poster_url(request: EventRequests) -> str | None:
+    design = service.get_task(request, PipelineTeam.DESIGN)
+    return (design.deliverable or {}).get("poster_url") if design else None
 
 
 def _penalty(session, request: EventRequests) -> PenaltyResponse | None:
@@ -222,6 +240,9 @@ def task_response(request: EventRequests, task: EventRequestTasks, caller: Calle
         opened_at=task.opened_at,
         done_at=task.done_at,
         done_by=person(task.done_by_member),
+        taken_by=person(task.taken_by_member),
+        taken_at=task.taken_at,
+        expected_on=task.expected_on,
         reopened_at=task.reopened_at,
         last_change=task.last_change,
         notion_url=task.notion_page_url,
@@ -261,9 +282,7 @@ def detail(session, caller: Caller, request: EventRequests) -> EventRequestDetai
         ),
         partners=[PipelineDepartment.model_validate(p.department) for p in request.partners],
         within_official_hours=service.within_official_hours(request),
-        submitted_at=request.submitted_at,
         updated_at=request.updated_at,
-        event_id=request.event_id,
         event_url=event_qr.event_public_url(request.event_id) if request.event_id is not None else None,
         event=request_event(session, request),
         can_edit=service.can_edit(caller, request),
@@ -274,7 +293,6 @@ def detail(session, caller: Caller, request: EventRequests) -> EventRequestDetai
         returned_at=request.returned_at,
         return_count=request.return_count,
         return_notes=request.return_notes,
-        return_due_at=request.return_due_at,
         return_deadline=service.return_deadline(request),
         penalty=_penalty(session, request),
         actions=_actions(session, caller, request),
@@ -630,6 +648,33 @@ def resubmit_event_request(request_id: str, session: DB, caller: CurrentCaller, 
     """The team sends its fixed request back to Design. Late costs points, applied at publish."""
     request = service.get_request_for(session, caller, request_id, lock=True)
     follow_ups = service.resubmit(session, caller, request)
+    finish(session, background_tasks, follow_ups)
+    return detail(session, caller, request)
+
+
+@router.put("/{request_id}/tasks/{team}/taken", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
+def take_event_request_task(
+    request_id: str,
+    team: PipelineTeam,
+    body: TakeTaskRequest,
+    session: DB,
+    caller: CurrentCaller,
+    background_tasks: BackgroundTasks,
+):
+    """The caller has the team's open part, and expects to finish it on ``expected_on``."""
+    request = service.get_request_for(session, caller, request_id, lock=True)
+    follow_ups = service.take(session, caller, request, team, body.expected_on)
+    finish(session, background_tasks, follow_ups)
+    return detail(session, caller, request)
+
+
+@router.delete("/{request_id}/tasks/{team}/taken", status_code=status.HTTP_200_OK, response_model=EventRequestDetail)
+def leave_event_request_task(
+    request_id: str, team: PipelineTeam, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks
+):
+    """The team's open part goes back to nobody in particular."""
+    request = service.get_request_for(session, caller, request_id, lock=True)
+    follow_ups = service.leave(session, caller, request, team)
     finish(session, background_tasks, follow_ups)
     return detail(session, caller, request)
 

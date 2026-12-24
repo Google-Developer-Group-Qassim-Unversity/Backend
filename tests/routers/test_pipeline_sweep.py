@@ -84,3 +84,15 @@ def test_its_emails_are_not_attributed_to_a_click(pipeline, world):
 
     assert result.emails
     assert all(email.clicked is False for email in result.emails)
+
+
+def test_the_department_is_warned_once_before_its_hold_ends(pipeline, world):
+    request_id = book_complete(pipeline, world["ai"])
+    ends = pipeline.now + timedelta(hours=24)
+
+    assert sweep(pipeline, ends - timedelta(hours=4, minutes=1)).holds_warned == 0
+    warned = sweep(pipeline, ends - timedelta(hours=3))
+    assert warned.holds_warned == 1
+    assert [e.emails for e in warned.emails] == [[world["leader"].email]]
+    assert sweep(pipeline, ends - timedelta(hours=2)).holds_warned == 0
+    assert request_row(pipeline, request_id).start_date is not None
