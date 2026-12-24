@@ -1,7 +1,7 @@
 # Creating an event directly: compatibility with shipped iOS builds
 
-Events go through booking and the teams. Creating one without them (`POST /events/`, on any day, past,
-closed or taken) needs `events.create_direct`. Super admins hold it; a super admin can give it to
+Events go through booking and the teams. Creating one without them (`POST /events/`, on any day, past
+or taken, but not on a closed day still to come) needs `events.create_direct`. Super admins hold it; a super admin can give it to
 anyone else on `/permissions`.
 
 Shipped app builds show their "new event" button to whoever holds `events.create`, which leaders and

@@ -377,7 +377,7 @@ def create_event(
     background_tasks: BackgroundTasks,
     x_app_version: Annotated[str | None, Header()] = None,
 ):
-    """An event made directly, on any day, without a request or the teams.
+    """An event made directly, on any day but a closed one still to come, without a request or the teams.
 
     Shipped app builds offer it to whoever holds ``events.create``: docs/DIRECT_EVENTS_COMPAT.md.
     """
@@ -387,7 +387,9 @@ def create_event(
     events_service.check_official_event(event_data.event.is_official, event_data.event.location_type)
     try:
         logger.info("Member [%s] creating New Event and Associated Form", member.id)
-        new_event = create_full_event(session, event_data, responsible_member_id=member.id, created_by=member.id)
+        new_event = create_full_event(
+            session, event_data, responsible_member_id=member.id, created_by=member.id, refuse_closed_days=True
+        )
         event_history.record(
             session,
             new_event,

@@ -50,8 +50,11 @@ recipients. The booking then says what happens to each request in `bumps`:
 - `cancel` cancels it.
 
 Rescheduled or cancelled requests get an override notification and email.
-Holders of `pipeline.override_bookings` can book over banned days as well as
-existing requests; `pipeline.override_lockout`, `pipeline.edit_submitted` /
+Holders of `pipeline.override_bookings` can book over existing requests, never
+over a closed day: a closed day is closed for everyone, including super admins,
+direct events and moved events, until someone with `pipeline.bans` reopens it
+(approving an exception for a closed day reopens it). Closing a day leaves
+published events on it where they are. `pipeline.override_lockout`, `pipeline.edit_submitted` /
 `pipeline.edit_any_request`, and `pipeline.publish_early` lift the lockout,
 post-submit freeze, and all-teams-done gate (super admins hold all of these
 automatically). The 4-day limit, one live hold per department, the 24-hour hold

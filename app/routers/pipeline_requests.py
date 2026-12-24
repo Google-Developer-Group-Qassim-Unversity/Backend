@@ -102,6 +102,9 @@ def summary(request: EventRequests) -> EventRequestSummary:
         daily_start_time=request.daily_start_time,
         submitted_at=request.submitted_at,
         return_due_at=request.return_due_at,
+        forms_left=event_briefs.forms_left(request)
+        if request.stage in (EventRequestStage.DRAFT, EventRequestStage.RETURNED)
+        else [],
     )
 
 
