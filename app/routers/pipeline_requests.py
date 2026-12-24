@@ -1,6 +1,7 @@
 """Event requests: book dates, fill in the event, and move it along the pipeline."""
 
 import logging
+from datetime import date
 from typing import Annotated, Literal
 
 import uuid
@@ -8,6 +9,7 @@ import uuid
 from sqlalchemy.orm import object_session
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile, status
 
+from app import booking_days
 from app.DB import event_pipeline as queries
 from app.DB.schema import (
     EventRequests,
@@ -21,10 +23,12 @@ from app.clients import R2Client
 from app.config import config
 from app.dependencies import DB
 from app.exceptions import PipelineConflict
+from app.routers.models import EventDay_model
 from app.routers.upload import get_extension
 from app.routers.pipeline_models import (
     AmendRequest,
     EventSettingsRequest,
+    PickedDays,
     PublishRequest,
     ReopenTaskRequest,
     RequestEvent,
@@ -80,6 +84,7 @@ def summary(request: EventRequests) -> EventRequestSummary:
         department=PipelineDepartment.model_validate(request.department),
         stage=request.stage,
         title=request.title,
+        dates=request.dates,
         start_date=request.start_date,
         end_date=request.end_date,
         hold_expires_at=request.hold_expires_at,
@@ -212,12 +217,19 @@ def request_event(session, request: EventRequests) -> RequestEvent | None:
         location=event.location,
         start_datetime=event.start_datetime,
         end_datetime=event.end_datetime,
+        days=[EventDay_model.model_validate(day) for day in event.days],
         image_url=event.image_url,
         meeting_url=event.meeting_url,
         is_official=bool(event.is_official),
         public_url=event_qr.event_public_url(event.id),
         **pipeline_event.settings(session, event),
     )
+
+
+def picked(body: PickedDays) -> list[date]:
+    if body.dates is not None:
+        return booking_days.ordered(body.dates)
+    return service.range_days(body.start_date, body.end_date)  # type: ignore[arg-type]
 
 
 def person(member: Members | None) -> PersonRef | None:
@@ -310,14 +322,12 @@ def detail(session, caller: Caller, request: EventRequests) -> EventRequestDetai
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=EventRequestDetail)
 def book_event_request(body: BookRequest, session: DB, caller: CurrentCaller, background_tasks: BackgroundTasks):
-    """Book a date range: a new draft that holds those days for 24 hours.
+    """Book days, in a row or not: a new draft that holds them for 24 hours.
 
     A super admin may book over other requests, saying in ``bumps`` what happens to each.
     """
     with service.booking_lock(session):
-        request, follow_ups = service.book(
-            session, caller, body.department_id, body.start_date, body.end_date, body.bumps
-        )
+        request, follow_ups = service.book(session, caller, body.department_id, picked(body), body.bumps)
         session.commit()
     finish(session, background_tasks, follow_ups, commit=False)
     return detail(session, caller, request)
@@ -386,7 +396,7 @@ def redate_event_request(
     """New dates for a request; a draft gets a fresh 24-hour hold."""
     with service.booking_lock(session):
         request = service.get_request_for(session, caller, request_id, lock=True)
-        follow_ups = service.redate(session, caller, request, body.start_date, body.end_date, body.bumps)
+        follow_ups = service.redate(session, caller, request, picked(body), body.bumps)
         session.commit()
     finish(session, background_tasks, follow_ups, commit=False)
     return detail(session, caller, request)
@@ -403,7 +413,7 @@ def amend_event_request(
     teams.
     """
     payload = body.model_dump(exclude_unset=True)
-    needs_lock = "start_date" in payload or "end_date" in payload
+    needs_lock = bool(pipeline_amendment.DATE_FIELDS & payload.keys())
     if needs_lock:
         with service.booking_lock(session):
             request = service.get_request_for(session, caller, request_id, lock=True)

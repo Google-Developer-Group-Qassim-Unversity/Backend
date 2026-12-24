@@ -26,6 +26,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 from starlette.concurrency import run_in_threadpool
 
+from app import booking_days
 from app.DB import email_jobs as job_queries
 from app.DB import event_pipeline as pipeline_queries
 from app.DB import forms as form_queries
@@ -116,9 +117,8 @@ def expire_holds(session: Session, now: datetime, result: SweepResult) -> None:
         .with_for_update()
     ).all()
     for request in rows:
-        lost = {"start_date": str(request.start_date), "end_date": str(request.end_date)}
-        request.start_date = None
-        request.end_date = None
+        lost = booking_days.details(request.dates)
+        request.dates = None
         request.hold_expires_at = None
         request.undated_reason = EventRequestUndatedReason.HOLD_EXPIRED
         notifications.notify(session, request.department_id, request, PipelineNotificationKind.HOLD_EXPIRED, lost)

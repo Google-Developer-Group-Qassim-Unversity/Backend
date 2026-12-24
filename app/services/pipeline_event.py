@@ -25,7 +25,7 @@ See docs/EVENTS_PIPELINE.md.
 """
 
 import logging
-from datetime import datetime, time, timedelta
+from datetime import datetime, time
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -110,14 +110,14 @@ def event_for(request: EventRequests, status: str = "draft") -> createEvent_mode
     poster = (design.deliverable or {}).get("poster_url") if design else None
     # The request's dates: Logistics confirming other days moves them too, and a
     # re-date after the confirmation moves them where the confirmation can't.
-    start_date = request.start_date or confirmed.start_date
-    end_date = request.end_date or confirmed.end_date
+    dates = request.dates or confirmed.dates
+    assert dates
     registration = request.registration.value if request.registration else "none"
-    # Every date of the range is a day, at the daily times (an end that is not later is past midnight).
+    # Each date is a day, at the daily times (an end that is not later is past midnight).
     days = event_days.on_dates(
-        [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)],  # type: ignore[operator]
-        datetime.combine(start_date, confirmed.daily_start_time or time(0, 0)),  # type: ignore[arg-type]
-        datetime.combine(start_date, confirmed.daily_end_time or time(23, 59)),  # type: ignore[arg-type]
+        dates,
+        datetime.combine(dates[0], confirmed.daily_start_time or time(0, 0)),
+        datetime.combine(dates[0], confirmed.daily_end_time or time(23, 59)),
     )
     return createEvent_model(
         event=Events_model(
@@ -153,12 +153,7 @@ def holds(request: EventRequests) -> bool:
 
 def can_build(request: EventRequests) -> bool:
     """Whether the request has what an event needs: dates and a points tier. True from submit on."""
-    return (
-        request.start_date is not None
-        and request.end_date is not None
-        and request.department_action_id is not None
-        and request.member_action_id is not None
-    )
+    return bool(request.dates) and request.department_action_id is not None and request.member_action_id is not None
 
 
 def ensure(session: Session, request: EventRequests, actor: Members | None) -> Events:
@@ -201,6 +196,7 @@ FIELD_PARTS: dict[str, frozenset[str]] = {
     "description": frozenset({"description"}),
     "start_date": frozenset({"when"}),
     "end_date": frozenset({"when"}),
+    "dates": frozenset({"when"}),
     "daily_start_time": frozenset({"when"}),
     "daily_end_time": frozenset({"when"}),
     "day_modes": frozenset({"place", "meeting_url"}),
@@ -233,9 +229,9 @@ def _apply_projected_fields(
     bonus_updates: dict[str, object] = {}
     days = event_days.spans(event)
     if "when" in parts and data.days:
-        first, last = data.days[0], data.days[-1]
+        first = data.days[0]
         days = event_days.planned_on_dates(
-            event, first.starts_at.date(), last.starts_at.date(), first.starts_at, first.ends_at
+            event, [day.starts_at.date() for day in data.days], first.starts_at, first.ends_at
         )
         if days[-1].ends_at.date() != event.end_datetime.date():
             new_sem_id = semester_for_event(session, days[-1].ends_at, None).id

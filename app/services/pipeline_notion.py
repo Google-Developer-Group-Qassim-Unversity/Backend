@@ -35,13 +35,14 @@ with ``(<env>)``.
 """
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from fastapi import BackgroundTasks
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import booking_days
 from app.config import config
 from app.DB import event_pipeline as queries
 from app.DB.main import db_session
@@ -358,7 +359,7 @@ def card_properties(request: EventRequests, task: EventRequestTasks, *, reset_st
         "Size": _select(_label(SIZES, brief.get("size"), 1)),
         "File type": _select(_label(FILE_TYPES, brief.get("file_type"), 1)),
         "Content": _select(_label(CONTENT_STATUSES, brief.get("content_status"), 1)),
-        "Event date": _date(request.start_date, request.end_date),
+        "Event date": _date(request.dates),
         "Audience": _select(_label(AUDIENCES, _value(request.audience), 1)),
         "Where": _select(WHERE.get(modes)),
         "Requested by": {"rich_text": text(requester.name)},
@@ -412,10 +413,26 @@ def _select(name: str | None) -> dict:
     return {"select": {"name": name} if name else None}
 
 
-def _date(start, end) -> dict:
-    if start is None:
+def _date(days: list[date] | None) -> dict:
+    """The days in a row the event starts with. Notion's date is one stretch: a wider one would cover free days."""
+    if not days:
         return {"date": None}
-    return {"date": {"start": start.isoformat(), "end": end.isoformat() if end and end != start else None}}
+    first, last = booking_days.runs(days)[0]
+    return {"date": {"start": first.isoformat(), "end": last.isoformat() if last != first else None}}
+
+
+def _days(days: list[date]) -> str:
+    """'2027-02-07', '2027-02-07 → 2027-02-09' in a row, '2027-02-07 , 2027-02-09' apart."""
+    return " , ".join(
+        first.isoformat() if first == last else f"{first.isoformat()} → {last.isoformat()}"
+        for first, last in booking_days.runs(days)
+    )
+
+
+def _moved(details: dict, side: str) -> str:
+    if days := details.get(f"{side}_dates"):
+        return _days([date.fromisoformat(day) for day in days])
+    return " → ".join(day or "?" for day in details.get(side) or ["?"])
 
 
 def _datetime(value: datetime | None) -> dict:
@@ -572,10 +589,8 @@ def card_body(
 def event_facts(request: EventRequests) -> list[dict]:
     facts: list[dict] = [fact("العنوان · Title", request.title)]
     facts.append(fact("النوع · Type", _both(EVENT_TYPES, _value(request.event_type))))
-    if request.start_date and request.end_date:
-        dates = request.start_date.isoformat()
-        if request.end_date != request.start_date:
-            dates += f" → {request.end_date.isoformat()}"
+    if request.dates:
+        dates = _days(request.dates)
     else:
         dates = "لا توجد تواريخ حاليًا؛ ستُحدَّث · No dates right now; this updates when they are booked"
     facts.append(fact("التواريخ · Dates", dates))
@@ -638,7 +653,7 @@ def history_line(row: PipelineHistory) -> str | None:
         if d.get("late_days"):
             what += f" (متأخرًا {d['late_days']} يوم · {d['late_days']} day(s) late)"
     elif action == PipelineHistoryAction.DATES_MOVED:
-        what = f"نقلت اللوجستيات التواريخ · Logistics moved the dates: {' → '.join(d.get('from') or ['?'])} ⟶ {' → '.join(d.get('to') or ['?'])}"
+        what = f"نقلت اللوجستيات التواريخ · Logistics moved the dates: {_moved(d, 'from')} ⟶ {_moved(d, 'to')}"
     elif action == PipelineHistoryAction.POSTER_UPLOADED:
         what = "استبدل البوستر · replaced the poster" if d.get("replaced") else "رفع البوستر · uploaded the poster"
     elif action == PipelineHistoryAction.TASK_DONE:

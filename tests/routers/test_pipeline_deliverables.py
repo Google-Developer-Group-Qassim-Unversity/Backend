@@ -44,6 +44,7 @@ def save(pipeline, world, **changes):
 def test_the_confirmation_opens_prefilled_from_the_request(pipeline, world):
     task = logistics_task(pipeline.client.get(url(world)).json())
     assert task["deliverable"] == {
+        "dates": ["2026-07-20", "2026-07-21"],
         "start_date": "2026-07-20",
         "end_date": "2026-07-21",
         "day_modes": {"2026-07-20": "on_site", "2026-07-21": "online"},

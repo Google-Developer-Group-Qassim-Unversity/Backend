@@ -21,6 +21,9 @@ it. So a write that half-failed can always be run again.
 
 import logging
 import time
+from collections.abc import Sequence
+from datetime import date, datetime
+from datetime import time as clock_time
 from typing import Any
 from urllib.parse import quote
 
@@ -28,12 +31,14 @@ import httpx
 from google.auth.transport.requests import Request as GoogleRequest
 from google.oauth2.credentials import Credentials
 
+from app import booking_days
 from app.config import config
 
 logger = logging.getLogger(__name__)
 
 API = "https://www.googleapis.com/calendar/v3"
 TIMEOUT = 20.0
+TIMEZONE = "Asia/Riyadh"
 
 _credentials: Credentials | None = None
 
@@ -44,6 +49,16 @@ class GoogleCalendarError(RuntimeError):
     def __init__(self, status: int, message: str):
         super().__init__(f"Google Calendar {status}: {message}")
         self.status = status
+
+
+def repeated(dates: Sequence[date], start: clock_time) -> list[str]:
+    """An entry on the first of ``dates`` repeated on the others and on no day between them."""
+    if len(dates) < 2:
+        return []
+    if not booking_days.apart(dates):
+        return [f"RRULE:FREQ=DAILY;COUNT={len(dates)}"]
+    others = ",".join(f"{datetime.combine(day, start):%Y%m%dT%H%M%S}" for day in dates[1:])
+    return [f"RDATE;TZID={TIMEZONE}:{others}"]
 
 
 def access_token() -> str:

@@ -11,6 +11,7 @@ from typing import Literal
 
 from sqlalchemy.orm import Session
 
+from app import booking_days
 from app.DB import event_pipeline as queries
 from app.DB import pipeline_teams as team_queries
 from app.DB.schema import (
@@ -66,9 +67,12 @@ DETAIL_FIELDS = {
     "partner_department_ids",
 }
 SCHEDULE_FIELDS = {"day_modes", "daily_start_time", "daily_end_time"}
-DATE_FIELDS = {"start_date", "end_date"}
+DATE_FIELDS = {"dates", "start_date", "end_date"}
 CONFIRMATION_FIELDS = {"venue", "room", "meet_link", "meet_event_id"}
 SETTINGS_FIELDS = {"level", "meeting_url_visibility"}
+
+# What the generated Meet link's calendar event shows.
+MEETING_FIELDS = DATE_FIELDS | {"daily_start_time", "daily_end_time", "title", "description"}
 
 # Impact rank for merging multiple changed fields per team.
 _ACTION_RANK: dict[TeamAction, int] = {"none": 0, "notify": 1, "reopen": 2}
@@ -137,7 +141,7 @@ def compute_impact(
         action = when_done if task.status == EventRequestTaskStatus.DONE else when_open
         result[team] = _higher(result[team], action)
 
-    if changed_fields & {"start_date", "end_date", "daily_start_time", "daily_end_time"}:
+    if changed_fields & (DATE_FIELDS | {"daily_start_time", "daily_end_time"}):
         suggest(PipelineTeam.DESIGN, "reopen", "notify")
         suggest(PipelineTeam.LOGISTICS, "notify" if actor_is_logistics else "reopen", "notify")
         suggest(PipelineTeam.MEDIA, "reopen", "notify")
@@ -208,8 +212,6 @@ def _canonical_snapshot(request: EventRequests) -> dict:
     confirmed = pipeline_event.confirmed_event(request)
     logistics = pipeline.get_task(request, PipelineTeam.LOGISTICS)
     raw_deliv = logistics.deliverable if logistics and logistics.deliverable else {}
-    start = request.start_date or confirmed.start_date
-    end = request.end_date or confirmed.end_date
     day_modes = (
         {k.isoformat() if isinstance(k, date) else str(k): v for k, v in (confirmed.day_modes or {}).items()}
         or dict(request.day_modes or {})
@@ -221,8 +223,7 @@ def _canonical_snapshot(request: EventRequests) -> dict:
         "event_type": confirmed.event_type or request.event_type,
         "presenter_name": request.presenter_name,
         "presenter_email": request.presenter_email,
-        "start_date": start,
-        "end_date": end,
+        "dates": request.dates or confirmed.dates,
         "daily_start_time": confirmed.daily_start_time or request.daily_start_time,
         "daily_end_time": confirmed.daily_end_time or request.daily_end_time,
         "day_modes": day_modes,
@@ -244,15 +245,18 @@ def _canonical_snapshot(request: EventRequests) -> dict:
 def _diff_snapshots(before: dict, after: dict) -> list[dict]:
     out = []
     for key in before:
+        if key == "dates":
+            out += booking_days.changes(before[key], after[key])
+            continue
         old, new = _norm(before[key]), _norm(after[key])
         if old != new:
             out.append({"field": key, "from": old, "to": new})
     return out
 
 
-def _fill_day_modes(start: date, end: date, provided: dict | None, previous: dict | None) -> dict[str, str]:
-    """Ensure every day in ``start``..``end`` has a mode (``on_site`` or ``online``)."""
-    days = [d.isoformat() for d in pipeline.days_between(start, end)]
+def _fill_day_modes(dates: list[date], provided: dict | None, previous: dict | None) -> dict[str, str]:
+    """Ensure every one of ``dates`` has a mode (``on_site`` or ``online``)."""
+    days = [d.isoformat() for d in dates]
     if provided is not None:
         normalized = {d.isoformat() if isinstance(d, date) else str(d): str(v) for d, v in provided.items()}
         if not set(normalized) <= set(days):
@@ -264,6 +268,19 @@ def _fill_day_modes(start: date, end: date, provided: dict | None, previous: dic
     distinct = set(prev.values())
     fallback = next(iter(distinct)) if len(distinct) == 1 else "on_site"
     return {d: prev.get(d, fallback) for d in days}
+
+
+def _amended_dates(request: EventRequests, fields: dict) -> list[date]:
+    """The days asked for: ``dates``, or what a first and last day mean for the days it has now."""
+    if fields.get("dates"):
+        return booking_days.ordered(fields["dates"])
+    first = fields.get("start_date") or request.start_date
+    last = fields.get("end_date") or request.end_date
+    if first is None or last is None:
+        raise PipelineConflict("bad_range", "Both start_date and end_date are required", 422)
+    if request.dates and last - first == request.dates[-1] - request.dates[0]:
+        return booking_days.moved(request.dates, first, last)
+    return pipeline.range_days(first, last)
 
 
 def _split_location(location: str | None) -> tuple[str | None, str | None]:
@@ -302,8 +319,7 @@ def _stage_after_reopen(stage: EventRequestStage, reopened: set[PipelineTeam]) -
 def amend(session: Session, caller: Caller, request: EventRequests, fields: dict) -> FollowUps:
     """Amend any subset of a submitted or published request's facts in one atomic step.
 
-    Call inside ``event_pipeline.booking_lock`` whenever ``start_date`` or
-    ``end_date`` is present in ``fields``.
+    Call inside ``event_pipeline.booking_lock`` whenever one of ``DATE_FIELDS`` is present in ``fields``.
     """
     if request.stage in (EventRequestStage.DRAFT, EventRequestStage.CANCELLED):
         raise PipelineConflict(
@@ -385,21 +401,15 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     bumped: list[EventRequests] = []
     emails: list[PendingEmail | None] = []
     if touches_dates:
-        new_start = fields.get("start_date") or request.start_date
-        new_end = fields.get("end_date") or request.end_date
-        if new_start is None or new_end is None:
-            raise PipelineConflict("bad_range", "Both start_date and end_date are required", 422)
-        if (new_start, new_end) != (request.start_date, request.end_date):
-            bumped = pipeline.check_bookable(session, caller, new_start, new_end, request.id, bumps)
-            request.start_date = new_start
-            request.end_date = new_end
+        new_dates = _amended_dates(request, fields)
+        if new_dates != request.dates:
+            bumped = pipeline.check_bookable(session, caller, new_dates, request.id, bumps)
+            request.dates = new_dates
             request.undated_reason = None
 
-    # 3. Day modes (always complete across start_date..end_date)
-    if request.start_date and request.end_date and (touches_dates or "day_modes" in fields):
-        request.day_modes = _fill_day_modes(
-            request.start_date, request.end_date, fields.get("day_modes"), request.day_modes
-        )
+    # 3. Day modes (one for every date)
+    if request.dates and (touches_dates or "day_modes" in fields):
+        request.day_modes = _fill_day_modes(request.dates, fields.get("day_modes"), request.day_modes)
 
     # 4. Required-field and times validation (never allow clearing required submitted fields to blank/null)
     if "title" in fields:
@@ -473,10 +483,8 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
             assert conf is not None
             prev_meet_link = conf.meet_link
             prev_meet_event_id = conf.meet_event_id
-            if request.start_date:
-                conf.start_date = request.start_date
-            if request.end_date:
-                conf.end_date = request.end_date
+            if request.dates:
+                conf.set_dates(request.dates)
             if request.day_modes:
                 conf.day_modes = {date.fromisoformat(k): v for k, v in request.day_modes.items()}
             if "daily_start_time" in fields:
@@ -707,10 +715,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
     meet_sync = None
     meet_room_sync = None
     if logistics is not None and logistics.deliverable and logistics.deliverable.get("meet_event_id"):
-        if any(
-            c["field"] in {"start_date", "end_date", "daily_start_time", "daily_end_time", "title", "description"}
-            for c in changes
-        ):
+        if any(c["field"] in MEETING_FIELDS for c in changes):
             meet_title, meet_desc = pipeline.meet_title(request, logistics)
             meet_sync = (request.id, dict(logistics.deliverable), meet_title, meet_desc)
         if any(c["field"] == "presenter_email" for c in changes) and logistics.deliverable.get("meet_link"):
@@ -726,9 +731,7 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
         notified_teams,
     )
     # Department points count the event's days, so either end of the range moves them.
-    points_cache_refresh = is_published and any(
-        c["field"] in {"points_tier", "start_date", "end_date"} for c in changes
-    )
+    points_cache_refresh = is_published and any(c["field"] in DATE_FIELDS | {"points_tier"} for c in changes)
     return FollowUps(
         emails=emails,
         notion=[*bumped, request],
@@ -806,27 +809,23 @@ def _pull_from_event(request: EventRequests, event: Events) -> tuple[bool, str |
     Returns ``(poster_changed, dropped_meet_event_id)``.
     """
     dates = [day.starts_at.date() for day in event.days]
-    new_start, new_end = dates[0], dates[-1]
     new_mode = "online" if event.location_type == EventsLocationType.ONLINE else "on_site"
 
     request.title = event.name
     request.description = event.description
-    request.start_date = new_start
-    request.end_date = new_end
+    request.dates = dates
     request.daily_start_time = event.start_datetime.time()
     request.daily_end_time = event.end_datetime.time()
     request.is_official = int(bool(event.is_official))
 
     # Preserve existing day modes on overlapping days for hybrid events when staying on-site.
     prev_modes = dict(request.day_modes or {})
-    # The request books every date from its start to its end, so the dates between separate days need a mode too.
-    held = {d.isoformat() for d in dates}
-    new_days = [d.isoformat() for d in pipeline.days_between(new_start, new_end)]
+    new_days = [d.isoformat() for d in dates]
     if new_mode == "online":
         request.day_modes = {d: "online" for d in new_days}
     else:
-        rebuilt = {d: prev_modes.get(d, "on_site") if d in held else "on_site" for d in new_days}
-        if "on_site" not in {rebuilt[d] for d in held}:
+        rebuilt = {d: prev_modes.get(d, "on_site") for d in new_days}
+        if "on_site" not in rebuilt.values():
             rebuilt = {d: "on_site" for d in new_days}
         request.day_modes = rebuilt
 
@@ -838,8 +837,7 @@ def _pull_from_event(request: EventRequests, event: Events) -> tuple[bool, str |
             conf = event_deliverables.LogisticsDeliverableV1.model_validate(logistics.deliverable)
             prev_meet_link = conf.meet_link
             prev_meet_event_id = conf.meet_event_id
-            conf.start_date = new_start
-            conf.end_date = new_end
+            conf.set_dates(dates)
             conf.daily_start_time = request.daily_start_time
             conf.daily_end_time = request.daily_end_time
             conf.day_modes = {date.fromisoformat(k): v for k, v in (request.day_modes or {}).items()}
@@ -970,10 +968,7 @@ def sync_from_event_edit(
         logistics is not None
         and logistics.deliverable
         and logistics.deliverable.get("meet_event_id")
-        and any(
-            c["field"] in {"start_date", "end_date", "daily_start_time", "daily_end_time", "title", "description"}
-            for c in changes
-        )
+        and any(c["field"] in MEETING_FIELDS for c in changes)
     ):
         meet_title, meet_desc = pipeline.meet_title(request, logistics)
         meet_sync = (request.id, dict(logistics.deliverable), meet_title, meet_desc)
@@ -1007,14 +1002,8 @@ def sync_from_event_cancelled(session: Session, actor: Members, event: Events) -
         PipelineHistoryAction.CANCELLED,
         actor,
         request,
-        {
-            "stage": EventRequestStage.PUBLISHED.value,
-            "event_id": event.id,
-            "dates": [
-                request.start_date.isoformat() if request.start_date else None,
-                request.end_date.isoformat() if request.end_date else None,
-            ],
-        },
+        {"stage": EventRequestStage.PUBLISHED.value, "event_id": event.id, "dates": booking_days.ends(request.dates)}
+        | ({"days": booking_days.iso(request.dates)} if booking_days.apart(request.dates) else {}),
     )
     notion.mark(session, request)
     pipeline_calendar.mark(session, request)

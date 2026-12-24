@@ -10,8 +10,10 @@ values with the old ones under them. Arabic leads; one English sentence closes i
 """
 
 import datetime
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+from app import booking_days
 from app.DB.schema import PipelineNotificationKind as Kind
 from app.DB.schema import PipelineTeam as Team
 from app.services import system_email
@@ -241,27 +243,42 @@ def _day(value: datetime.date) -> str:
     return f"{value.day} {_MONTHS[value.month - 1]}"
 
 
-def _joined(start: datetime.date, end: datetime.date, first: str, last: str) -> str:
-    """Two days in a row are "و"; longer is a range."""
-    return f"{first} و{last}" if (end - start).days == 1 else f"{first} إلى {last}"
+def _and(parts: list[str]) -> str:
+    """'أ وب' and 'أ وب وج': how a short list of days is said."""
+    return " و".join(parts)
 
 
-def date_range(start: datetime.date | None, end: datetime.date | None) -> str:
-    """'21 ديسمبر', '21 و22 ديسمبر' or '21 إلى 24 ديسمبر': the month once when it's the same one."""
-    if start is None:
+def dates(days: Sequence[datetime.date] | None) -> str:
+    """'21 ديسمبر', '21 و22 ديسمبر', '21 إلى 24 ديسمبر', or '7 و9 فبراير' for days that are apart.
+
+    A month is said once, after the last of its days.
+    """
+    if not days:
         return "بدون تاريخ"
-    if end is None or end == start:
-        return _day(start)
-    same_month = (start.year, start.month) == (end.year, end.month)
-    return _joined(start, end, str(start.day) if same_month else _day(start), _day(end))
+    said: list[tuple[str, tuple[int, int] | None, str]] = []  # text, its month, that month's name
+    for first, last in booking_days.runs(days):
+        length = (last - first).days + 1
+        month = (last.year, last.month)
+        if (first.year, first.month) != month:
+            said.append((f"{_day(first)}{' و' if length == 2 else ' إلى '}{_day(last)}", None, ""))
+        else:
+            text = {1: f"{last.day}", 2: f"{first.day} و{last.day}"}.get(length, f"{first.day} إلى {last.day}")
+            said.append((text, month, _MONTHS[last.month - 1]))
+    parts = []
+    for i, (text, month, name) in enumerate(said):
+        last_of_month = month is not None and (i + 1 == len(said) or said[i + 1][1] != month)
+        parts.append(f"{text} {name}" if last_of_month else text)
+    return _and(parts)
 
 
-def weekdays(start: datetime.date | None, end: datetime.date | None) -> str | None:
-    if start is None:
+def weekdays(days: Sequence[datetime.date] | None) -> str | None:
+    if not days:
         return None
-    if end is None or end == start:
-        return _DAYS[start.weekday()]
-    return _joined(start, end, _DAYS[start.weekday()], _DAYS[end.weekday()])
+    parts = []
+    for first, last in booking_days.runs(days):
+        length, start, end = (last - first).days + 1, _DAYS[first.weekday()], _DAYS[last.weekday()]
+        parts.append(start if length == 1 else f"{start} و{end}" if length == 2 else f"{start} إلى {end}")
+    return _and(parts)
 
 
 def _shown(field: str, value) -> str:
@@ -269,14 +286,15 @@ def _shown(field: str, value) -> str:
     if value is None or value == "":
         return "بدون"
     if field == "dates":
-        return date_range(_parsed(value[0]), _parsed(value[1]))
+        return dates([day for day in map(_parsed, value) if day])
     if field in ("start_date", "end_date"):
-        return date_range(_parsed(value), None)
+        day = _parsed(value)
+        return dates([day] if day else None)
     if field in ("daily_start_time", "daily_end_time") and isinstance(value, str):
         return value[:5]
     if field == "day_modes" and isinstance(value, dict):
         return "، ".join(
-            f"{date_range(_parsed(day), None)}: {_MODES.get(str(mode), str(mode))}" for day, mode in value.items()
+            f"{_shown('start_date', day)}: {_MODES.get(str(mode), str(mode))}" for day, mode in value.items()
         )
     text = str(value)
     if label := _VALUE_LABELS.get(field, {}).get(text):
@@ -284,12 +302,22 @@ def _shown(field: str, value) -> str:
     return text if len(text) <= _LONGEST_VALUE else text[:_LONGEST_VALUE].rstrip() + "..."
 
 
+def _in_a_row(first: str | None, last: str | None) -> list[str] | None:
+    start, end = _parsed(first), _parsed(last)
+    return booking_days.iso(booking_days.between(start, end)) if start and end else None
+
+
 def _change_facts(changes: tuple[dict, ...]) -> tuple[Fact, ...]:
-    """Each change as its new value, with the old one under it. Both dates moving is one change."""
+    """Each change as its new value, with the old one under it. The days moving is one change."""
     by_field = {ch["field"]: (ch.get("from"), ch.get("to")) for ch in changes if ch["field"] not in _HIDDEN}
-    if "start_date" in by_field and "end_date" in by_field:
-        dates = zip(by_field.pop("start_date"), by_field.pop("end_date"))
-        by_field = {"dates": tuple(dates)} | by_field
+    if "dates" in by_field:
+        # Every day is listed because some are apart; the two ends say less.
+        by_field = {"dates": by_field.pop("dates")} | by_field
+        by_field.pop("start_date", None)
+        by_field.pop("end_date", None)
+    elif "start_date" in by_field and "end_date" in by_field:
+        ends = zip(by_field.pop("start_date"), by_field.pop("end_date"))
+        by_field = {"dates": tuple(_in_a_row(*pair) for pair in ends)} | by_field
     facts = []
     for field, (old, new) in by_field.items():
         name = FIELD_LABELS.get(field, field)
@@ -308,8 +336,7 @@ class Content:
     title: str
     requester: str  # the requesting department's Arabic name
     recipient: str  # the department the email goes to
-    start: datetime.date | None
-    end: datetime.date | None
+    dates: tuple[datetime.date, ...]
     link: str
     note: str | None = None
     changes: tuple[dict, ...] = ()
@@ -353,7 +380,7 @@ def render(c: Content) -> str:
     copy = _copy(c, changed)
     facts = changed
     if not facts:
-        facts = (Fact("التاريخ", date_range(c.start, c.end), weekdays(c.start, c.end)),)
+        facts = (Fact("التاريخ", dates(c.dates), weekdays(c.dates)),)
         if requester and requester != recipient:
             facts += (Fact("القسم الطالب", requester),)
     said = "\n".join(text for text in (c.note, c.reason) if text)

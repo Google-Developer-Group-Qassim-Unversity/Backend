@@ -5,7 +5,7 @@ Events carry three orthogonal concepts:
 1. ``events.status`` (``draft | published | cancelled``): human publication /
    cancellation intent only.
 2. ``phase`` (``upcoming | live | ended``): derived purely from Riyadh wall-clock
-   ``now`` vs ``start_datetime`` / ``end_datetime`` - never stored.
+   ``now`` vs the event's days - never stored.
 3. Registration lifecycle on ``forms`` (``registration_status``): independent of
    ``events.status``; effective state is computed here.
 
@@ -13,10 +13,21 @@ All time reads go through ``app.services.push.clock`` (backed by
 ``event_pipeline_clock.now()``) so frozen clocks in tests work seamlessly.
 """
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Literal
 
-from app.DB.schema import Events, EventsMeetingUrlVisibility, EventsStatus, FormRegistrationStatus, Forms, FormType
+from sqlalchemy import ColumnElement, and_, false, func, select
+
+from app.DB.schema import (
+    EventDays,
+    Events,
+    EventsMeetingUrlVisibility,
+    EventsStatus,
+    FormRegistrationStatus,
+    Forms,
+    FormType,
+)
 from app.services.push import clock
 
 EventPhase = Literal["upcoming", "live", "ended"]
@@ -34,13 +45,43 @@ def riyadh_now() -> datetime:
     return clock.to_riyadh(clock.now())
 
 
-def compute_phase(start_datetime: datetime, end_datetime: datetime, local_now: datetime | None = None) -> EventPhase:
-    """Derive the schedule phase from Riyadh wall-clock ``local_now``."""
+def _between_separate_days(days: Sequence[EventDays], now: datetime) -> bool:
+    ordered = sorted(days, key=lambda day: day.starts_at)
+    return any(
+        day.ends_at < now < after.starts_at and (after.starts_at.date() - day.starts_at.date()).days > 1
+        for day, after in zip(ordered, ordered[1:])
+    )
+
+
+def between_separate_days_sql(now: datetime) -> ColumnElement[bool]:
+    """The same as ``_between_separate_days``, for a query on ``Events``."""
+
+    def of_event(value, *where):
+        return select(value).where(EventDays.event_id == Events.id, *where).correlate(Events).scalar_subquery()
+
+    started, ahead = EventDays.starts_at <= now, EventDays.starts_at > now
+    free = func.datediff(
+        of_event(func.min(EventDays.starts_at), ahead), of_event(func.max(EventDays.starts_at), started)
+    )
+    return func.coalesce(and_(of_event(func.max(EventDays.ends_at), started) < now, free > 1), false())
+
+
+def compute_phase(
+    start_datetime: datetime,
+    end_datetime: datetime,
+    local_now: datetime | None = None,
+    days: Sequence[EventDays] | None = None,
+) -> EventPhase:
+    """Derive the schedule phase from Riyadh wall-clock ``local_now``.
+
+    ``days`` are the event's. After one of them, with a free date before the next, the event is not
+    running: it is ``upcoming`` again until that next day starts.
+    """
     now = riyadh_now() if local_now is None else local_now
     if now < start_datetime:
         return "upcoming"
     if now <= end_datetime:
-        return "live"
+        return "upcoming" if days and _between_separate_days(days, now) else "live"
     return "ended"
 
 
@@ -121,7 +162,7 @@ def should_google_form_be_published(event: Events, form: Forms | None) -> bool:
 
 def attach_event_phase(event: Events, local_now: datetime | None = None) -> Events:
     """Attach derived ``phase`` to an ``Events`` ORM instance before serialization."""
-    event.phase = compute_phase(event.start_datetime, event.end_datetime, local_now)
+    event.phase = compute_phase(event.start_datetime, event.end_datetime, local_now, event.days)
     return event
 
 
@@ -137,7 +178,7 @@ def attach_form_lifecycle(form: Forms, event: Events | None = None, local_now: d
 def attach_event_form_lifecycle(event: Events, form: Forms | None, local_now: datetime | None = None) -> Events:
     """Attach ``phase`` and lean registration metadata onto an ``Events`` instance before serialization."""
     now = riyadh_now() if local_now is None else local_now
-    event.phase = compute_phase(event.start_datetime, event.end_datetime, now)
+    event.phase = compute_phase(event.start_datetime, event.end_datetime, now, event.days)
     if form is None:
         event.form_id = None
         event.form_type = None

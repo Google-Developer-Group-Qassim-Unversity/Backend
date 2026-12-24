@@ -13,8 +13,8 @@ from datetime import date
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app import booking_days
 from app.config import config
-from app.DB import event_pipeline as queries
 from app.DB import pipeline_teams as team_queries
 from app.DB.schema import BookingExceptions, BookingExceptionStatus, Departments, Members, PipelineTeam
 from app.exceptions import NotFound, PipelineConflict
@@ -63,24 +63,25 @@ def _require_pending(item: BookingExceptions) -> None:
         raise PipelineConflict("already_answered", f"This was already {item.status.value}")
 
 
-def _check_free(session: Session, department_id: int, start: date, end: date) -> None:
-    if start < clock.today():
+def _check_free(session: Session, department_id: int, days: Sequence[date]) -> None:
+    if days[0] < clock.today():
         raise PipelineConflict("day_passed", "These days have passed", 422)
     pipeline.check_one_live_hold(session, department_id)
-    if pipeline.overlapping(session, start, end, lock=True):
+    if pipeline.overlapping(session, days, lock=True):
         raise PipelineConflict("day_taken", "One of these days is already taken")
 
 
 def ask(
-    session: Session, caller: Caller, department_id: int, start: date, end: date, reason: str
+    session: Session, caller: Caller, department_id: int, days: Sequence[date], reason: str
 ) -> tuple[BookingExceptions, FollowUps]:
     """Call inside ``booking_lock``."""
     pipeline.require_request_for(caller, department_id)
     if session.get(Departments, department_id) is None:
         raise NotFound("Department", department_id)
-    pipeline.check_range(start, end, pipeline.MAX_BOOKING_DAYS)
-    _check_free(session, department_id, start, end)
-    if start >= pipeline.first_bookable_day() and not queries.get_bans(session, start, end):
+    days = booking_days.ordered(days)
+    pipeline.check_days(days)
+    _check_free(session, department_id, days)
+    if days[0] >= pipeline.first_bookable_day() and not pipeline.closed_days(session, days):
         raise PipelineConflict("day_bookable", "These days can be booked without asking")
     waiting = session.scalar(
         select(BookingExceptions.id).where(
@@ -91,8 +92,7 @@ def ask(
         raise PipelineConflict("exception_pending", "Your department is already waiting for an answer")
     item = BookingExceptions(
         department_id=department_id,
-        start_date=start,
-        end_date=end,
+        dates=days,
         reason=reason.strip(),
         status=BookingExceptionStatus.PENDING,
         requested_by=caller.member.id,
@@ -100,7 +100,7 @@ def ask(
     )
     session.add(item)
     session.flush()
-    logger.info("Exception %s: department %s asks for %s..%s", item.id, department_id, start, end)
+    logger.info("Exception %s: department %s asks for %s", item.id, department_id, booking_days.iso(days))
     logistics = team_queries.get_teams(session).get(PipelineTeam.LOGISTICS)
     email = _email(session, item, logistics.id, caller.member) if logistics else None
     return item, FollowUps(emails=[email])
@@ -115,13 +115,11 @@ def answer(
     _require_pending(item)
     calendar: list[str] = []
     if approve:
-        _check_free(session, item.department_id, item.start_date, item.end_date)
-        closed = pipeline.closed_days(session, item.start_date, item.end_date)
+        _check_free(session, item.department_id, item.dates)
+        closed = pipeline.closed_days(session, item.dates)
         if closed:
             pipeline.unban(session, caller, closed)
-        request = pipeline.hold(
-            session, caller.member, item.department_id, item.start_date, item.end_date, requested_by=item.requested_by
-        )
+        request = pipeline.hold(session, caller.member, item.department_id, item.dates, requested_by=item.requested_by)
         item.request_id = request.id
         calendar.append(request.id)
     item.status = BookingExceptionStatus.APPROVED if approve else BookingExceptionStatus.DECLINED
@@ -150,7 +148,7 @@ def _email(session: Session, item: BookingExceptions, department_id: int, by: Me
         return None
     recipient = session.get_one(Departments, department_id)
     asking = pipeline_email.department(item.department.ar_name)
-    dates = pipeline_email.date_range(item.start_date, item.end_date)
+    dates = pipeline_email.dates(item.dates)
     link = f"{config.ADMIN_APP_URL}/pipeline"
     if item.status == BookingExceptionStatus.PENDING:
         art, heading, ask_line = "new", f"{asking} يطلب استثناء", "وافقوا أو اعتذروا من صفحة أيام الحجز."
@@ -175,7 +173,7 @@ def _email(session: Session, item: BookingExceptions, department_id: int, by: Me
             button=button,
             link=link,
             recipient=pipeline_email.department(recipient.ar_name),
-            facts=(Fact("التاريخ", dates, pipeline_email.weekdays(item.start_date, item.end_date)),),
+            facts=(Fact("التاريخ", dates, pipeline_email.weekdays(item.dates)),),
             note=Note(by.name, said) if said else None,
             by=by.name,
             english=english,
