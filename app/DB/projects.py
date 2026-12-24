@@ -261,9 +261,7 @@ def _registered(event_id: Any, member_id: Any) -> ColumnElement[bool]:
             Submissions.cancelled_at.is_(None),
         ),
         exists().where(
-            Attendances.member_id == member_id,
-            Attendances.event_day_id == EventDays.id,
-            EventDays.event_id == event_id,
+            Attendances.member_id == member_id, Attendances.event_day_id == EventDays.id, EventDays.event_id == event_id
         ),
     )
 
