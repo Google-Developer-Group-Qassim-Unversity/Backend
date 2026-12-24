@@ -3,8 +3,8 @@
 Only adds tables. Leaders and VPs get to review and hide their department's projects and choose which
 of its events take them; the club-wide permissions stay with super admins until one is granted.
 
-Revision ID: d2e3f4a5b6c8
-Revises: c1d2e3f4a5b7
+Revision ID: e3f4a5b6c7d9
+Revises: d2e3f4a5b6c8
 Create Date: 2026-12-24 18:00:00.000000
 """
 
@@ -14,8 +14,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import mysql
 
-revision: str = "d2e3f4a5b6c8"
-down_revision: Union[str, Sequence[str], None] = "c1d2e3f4a5b7"
+revision: str = "e3f4a5b6c7d9"
+down_revision: Union[str, Sequence[str], None] = "d2e3f4a5b6c8"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
