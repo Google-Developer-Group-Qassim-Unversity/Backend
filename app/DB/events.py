@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy import Select, and_, func, or_, select, update
+from sqlalchemy import Select, and_, func, not_, or_, select, update
 
 from app.exceptions import EventNotFound
 from .schema import (
@@ -94,7 +94,9 @@ def get_open_events(session: Session):
     for row in results:
         item = dict(row._mapping)
         item["days"] = days[row.id]
-        item["phase"] = event_lifecycle.compute_phase(item["start_datetime"], item["end_datetime"], local_now)
+        item["phase"] = event_lifecycle.compute_phase(
+            item["start_datetime"], item["end_datetime"], local_now, item["days"]
+        )
         eff = event_lifecycle.effective_registration_status_from_values(
             event_status=item["status"],
             end_datetime=item["end_datetime"],
@@ -143,9 +145,13 @@ def _apply_event_filters(
     # custom bonuses now live in ``bonuses`` so ``events`` only holds real events.
     _ = exclude_custom
     if phase == "upcoming":
-        stmt = stmt.where(Events.start_datetime > now)
+        stmt = stmt.where(or_(Events.start_datetime > now, event_lifecycle.between_separate_days_sql(now)))
     elif phase == "live":
-        stmt = stmt.where(and_(Events.start_datetime <= now, Events.end_datetime >= now))
+        stmt = stmt.where(
+            Events.start_datetime <= now,
+            Events.end_datetime >= now,
+            not_(event_lifecycle.between_separate_days_sql(now)),
+        )
     elif phase == "ended":
         stmt = stmt.where(Events.end_datetime < now)
     if registration_status is not None:
@@ -717,7 +723,9 @@ def get_member_events(session: Session, member_id: int):
         event_dict["meeting_url"] = event_lifecycle.visible_meeting_url(
             event.meeting_url, event.meeting_url_visibility, is_accepted=event.id in accepted_event_ids
         )
-        event_dict["phase"] = event_lifecycle.compute_phase(event.start_datetime, event.end_datetime, local_now)
+        event_dict["phase"] = event_lifecycle.compute_phase(
+            event.start_datetime, event.end_datetime, local_now, event.days
+        )
 
         event_dict["attendance_dates"] = [
             {

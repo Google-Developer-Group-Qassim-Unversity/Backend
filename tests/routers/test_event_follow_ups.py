@@ -166,7 +166,7 @@ def test_pipeline_service_writes_return_expected_follow_ups(pipeline):
     admin = _caller(pipeline, admin_member)
 
     # 1. book
-    req, fu = service.book(pipeline.session, ai_lead, ai.id, date(2026, 7, 20), date(2026, 7, 21))
+    req, fu = service.book(pipeline.session, ai_lead, ai.id, [date(2026, 7, 20), date(2026, 7, 21)])
     assert fu.calendar == [req.id]
     assert fu.notion == []
     assert fu.reset_cache is False
@@ -255,8 +255,8 @@ def test_pipeline_service_writes_return_expected_follow_ups(pipeline):
     assert reopen_fu.notion == [req] and reopen_fu.calendar == [req.id] and len(reopen_fu.emails) == 1
 
     # 9. Second draft -> redate, cancel, delete
-    req2, _ = service.book(pipeline.session, ai_lead, ai.id, date(2026, 7, 25), date(2026, 7, 26))
-    redate_fu = service.redate(pipeline.session, admin, req2, date(2026, 7, 27), date(2026, 7, 28))
+    req2, _ = service.book(pipeline.session, ai_lead, ai.id, [date(2026, 7, 25), date(2026, 7, 26)])
+    redate_fu = service.redate(pipeline.session, admin, req2, [date(2026, 7, 27), date(2026, 7, 28)])
     assert redate_fu.notion == [req2] and redate_fu.calendar == [req2.id]
 
     cancel_fu = service.cancel(pipeline.session, ai_lead, req2)
@@ -277,7 +277,7 @@ def test_event_sync_back_writes_return_expected_follow_ups(pipeline):
     logistics_lead = _caller(pipeline, pipeline.officer(logistics))
     media_lead = _caller(pipeline, pipeline.officer(media))
 
-    req, _ = service.book(pipeline.session, ai_lead, ai.id, date(2026, 7, 20), date(2026, 7, 21))
+    req, _ = service.book(pipeline.session, ai_lead, ai.id, [date(2026, 7, 20), date(2026, 7, 21)])
     details_payload = UpdateDetailsRequest(**COMPLETE_DETAILS, **pipeline.tier).model_dump(exclude_unset=True)
     service.update_details(pipeline.session, ai_lead, req, details_payload)
     service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.DESIGN, COMPLETE_DESIGN)
@@ -337,7 +337,7 @@ def test_events_service_update_and_status_return_expected_follow_ups(pipeline):
     logistics_lead = _caller(pipeline, pipeline.officer(logistics))
     media_lead = _caller(pipeline, pipeline.officer(media))
 
-    req, _ = service.book(pipeline.session, ai_lead, ai.id, date(2026, 7, 20), date(2026, 7, 21))
+    req, _ = service.book(pipeline.session, ai_lead, ai.id, [date(2026, 7, 20), date(2026, 7, 21)])
     details_payload = UpdateDetailsRequest(**COMPLETE_DETAILS, **pipeline.tier).model_dump(exclude_unset=True)
     service.update_details(pipeline.session, ai_lead, req, details_payload)
     service.save_brief(pipeline.session, ai_lead, req, PipelineTeam.DESIGN, COMPLETE_DESIGN)

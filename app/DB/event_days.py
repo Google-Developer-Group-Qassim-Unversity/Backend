@@ -100,23 +100,35 @@ def planned(event: Events, start: datetime, end: datetime) -> list[DaySpan]:
     return [DaySpan(day.starts_at + moved, day.ends_at + moved, day.id) for day in current]
 
 
-def planned_on_dates(event: Events, first: date, last: date, start: datetime, end: datetime) -> list[DaySpan]:
-    """The days an events-pipeline request asks for: every date from ``first`` to ``last``, at these times.
+def planned_on_dates(event: Events, dates: Sequence[date], start: datetime, end: datetime) -> list[DaySpan]:
+    """The days an events-pipeline request asks for: these dates, at these times.
 
-    A request holds a range and one pair of times (the first day's start, the last day's end), so an event on
-    separate days keeps its pattern while the range keeps its length, and each day's own times while that pair
-    is the event's.
+    A request holds one pair of times (the first day's start, the last day's end), so a day the event is
+    already on keeps its own times while that pair is still the event's.
     """
     current = spans(event)
-    dates = [day.starts_at.date() for day in current]
-    if last - first == dates[-1] - dates[0]:
-        moved = first - dates[0]
-        if (start.time(), end.time()) == (event.start_datetime.time(), event.end_datetime.time()):
-            return [DaySpan(day.starts_at + moved, day.ends_at + moved, day.id) for day in current]
-        dates = [day + moved for day in dates]
+    wanted = on_dates(dates, start, end)
+    was = [day.starts_at.date() for day in current]
+    if len({day - old for day, old in zip(dates, was)}) == 1 and len(dates) == len(was):
+        # The whole event moved, or stayed: each day is the one in its place.
+        ids = [day.id for day in current]
     else:
-        dates = [first + i * ONE_DAY for i in range((last - first).days + 1)]
-    return _keep_ids(current, on_dates(dates, start, end))
+        by_date = {day.starts_at.date(): day.id for day in current}
+        ids = [by_date.get(day) for day in dates]
+        if len(dates) == len(was):
+            # As many days on other dates: a day that left is the one that came, with its attendance.
+            left = iter([day.id for day in current if day.id not in ids])
+            ids = [day_id or next(left) for day_id in ids]
+    if (start.time(), end.time()) == (event.start_datetime.time(), event.end_datetime.time()):
+        own = {day.id: day for day in current}
+        wanted = [_on(own[i], day.starts_at.date()) if i in own else day for day, i in zip(wanted, ids, strict=True)]
+    return [day._replace(id=day_id) for day, day_id in zip(wanted, ids, strict=True)]
+
+
+def _on(day: DaySpan, wanted: date) -> DaySpan:
+    """The same day on another date."""
+    moved = wanted - day.starts_at.date()
+    return DaySpan(day.starts_at + moved, day.ends_at + moved, day.id)
 
 
 def _keep_ids(current: Sequence[DaySpan], wanted: Sequence[DaySpan]) -> list[DaySpan]:

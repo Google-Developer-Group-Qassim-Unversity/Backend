@@ -28,12 +28,29 @@ from sqlalchemy import (
 from sqlalchemy.dialects.mysql import BIGINT, CHAR, DATETIME, INTEGER, LONGTEXT, SMALLINT, TEXT, TINYINT, VARCHAR
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
 
 from app.DB.ids import new_id
 
 
 class Base(DeclarativeBase):
     pass
+
+
+class DateList(TypeDecorator):
+    """Dates in order, each once, kept as ``["2027-02-07", "2027-02-09"]``. No dates is NULL.
+
+    Assign a new list to change it: an edit in place is not noticed.
+    """
+
+    impl = JSON(none_as_null=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        return [day.isoformat() for day in sorted(set(value))] if value else None
+
+    def process_result_value(self, value, dialect):
+        return [datetime.date.fromisoformat(day) for day in value] if value else None
 
 
 # IMPORTANT: For any relationship where the FK has ON DELETE CASCADE in the database,
@@ -1534,6 +1551,10 @@ def _enum(cls):
 class EventRequests(Base):
     """A department's request to hold an event, from booking its dates to publishing it.
 
+    ``dates`` are the days it is on, which need not be in a row. ``start_date`` and
+    ``end_date`` are calculated from them, for queries and for clients that only
+    know a first and a last day; a day between the two may belong to someone else.
+
     The dates are held for 24 hours while the request is a draft
     (``hold_expires_at``), and stay taken from submit until it is published. A
     request that loses its dates keeps everything else and says why in
@@ -1587,8 +1608,13 @@ class EventRequests(Base):
     stage: Mapped[EventRequestStage] = mapped_column(
         _enum(EventRequestStage), nullable=False, server_default=text("'draft'")
     )
-    start_date: Mapped[Optional[datetime.date]] = mapped_column(Date)
-    end_date: Mapped[Optional[datetime.date]] = mapped_column(Date)
+    dates: Mapped[Optional[list[datetime.date]]] = mapped_column(DateList)
+    _start_date: Mapped[Optional[datetime.date]] = mapped_column(
+        "start_date", Date, Computed("CAST(JSON_UNQUOTE(JSON_EXTRACT(dates, '$[0]')) AS DATE)", persisted=True)
+    )
+    _end_date: Mapped[Optional[datetime.date]] = mapped_column(
+        "end_date", Date, Computed("CAST(JSON_UNQUOTE(JSON_EXTRACT(dates, '$[last]')) AS DATE)", persisted=True)
+    )
     hold_expires_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
     # When the department was told its hold is about to end. Cleared by every new hold.
     hold_warned_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
@@ -1653,6 +1679,24 @@ class EventRequests(Base):
     tasks: Mapped[list["EventRequestTasks"]] = relationship(
         "EventRequestTasks", passive_deletes=True, cascade="all, delete-orphan", order_by="EventRequestTasks.team"
     )
+
+    @hybrid_property
+    def start_date(self) -> Optional[datetime.date]:
+        return self.dates[0] if self.dates else None
+
+    @start_date.inplace.expression
+    @classmethod
+    def _start_date_sql(cls):
+        return cls._start_date
+
+    @hybrid_property
+    def end_date(self) -> Optional[datetime.date]:
+        return self.dates[-1] if self.dates else None
+
+    @end_date.inplace.expression
+    @classmethod
+    def _end_date_sql(cls):
+        return cls._end_date
 
 
 class EventRequestPartners(Base):
@@ -1768,7 +1812,6 @@ class BookingExceptions(Base):
         ForeignKeyConstraint(
             ["request_id"], ["event_requests.id"], name="fk_booking_exceptions_request", ondelete="SET NULL"
         ),
-        CheckConstraint("end_date >= start_date", name="ck_booking_exceptions_dates"),
         Index("ix_booking_exceptions_status", "status", "requested_at"),
         Index("ix_booking_exceptions_department", "department_id", "requested_at"),
         Index("fk_booking_exceptions_requested_by", "requested_by"),
@@ -1778,8 +1821,8 @@ class BookingExceptions(Base):
 
     id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
     department_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
-    start_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
-    end_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
+    # The days asked for, which need not be in a row.
+    dates: Mapped[list[datetime.date]] = mapped_column(DateList, nullable=False)
     reason: Mapped[str] = mapped_column(TEXT(charset="utf8mb4", collation="utf8mb4_0900_ai_ci"), nullable=False)
     status: Mapped[BookingExceptionStatus] = mapped_column(
         _enum(BookingExceptionStatus), nullable=False, server_default=text("'pending'")

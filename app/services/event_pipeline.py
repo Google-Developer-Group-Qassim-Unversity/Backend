@@ -40,6 +40,7 @@ from app.DB.schema import (
     PipelinePenalties,
     PipelineTeam,
 )
+from app import booking_days
 from app.config import config
 from app.exceptions import DepartmentForbidden, IncompleteRequest, NotFound, PipelineConflict
 from app.services import event_briefs
@@ -64,7 +65,7 @@ logger = logging.getLogger(__name__)
 LOCKOUT_DAYS = 4
 # The widest window one calendar read may ask for.
 MAX_CALENDAR_DAYS = 120
-# The longest event one request can book.
+# The most days one request can book. It counts the days used, not the stretch they are spread over.
 MAX_BOOKING_DAYS = 4
 HOLD = timedelta(hours=24)
 # How long before a hold ends its department is warned.
@@ -97,15 +98,24 @@ def first_bookable_day() -> date:
     return clock.today() + timedelta(days=LOCKOUT_DAYS)
 
 
-def days_between(start: date, end: date) -> list[date]:
-    return [start + timedelta(days=offset) for offset in range((end - start).days + 1)]
-
-
 def check_range(start: date, end: date, limit: int = MAX_CALENDAR_DAYS) -> None:
     if end < start:
         raise PipelineConflict("bad_range", "The end date is before the start date", 422)
     if (end - start).days + 1 > limit:
         raise PipelineConflict("range_too_long", f"At most {limit} days at once", 422)
+
+
+def range_days(start: date, end: date) -> list[date]:
+    """The days a client books when it sends only the first and the last."""
+    check_range(start, end, MAX_BOOKING_DAYS)
+    return booking_days.between(start, end)
+
+
+def check_days(days: Sequence[date]) -> None:
+    if not days:
+        raise PipelineConflict("no_days", "Pick at least one day", 422)
+    if len(days) > MAX_BOOKING_DAYS:
+        raise PipelineConflict("range_too_long", f"At most {MAX_BOOKING_DAYS} days for one event", 422)
 
 
 def takes_its_days(request: EventRequests, now: datetime) -> bool:
@@ -139,8 +149,8 @@ def calendar(session: Session, start: date, end: date) -> list[CalendarDay]:
     taking = [r for r in queries.get_dated_requests(session, start, end) if takes_its_days(r, now)]
     first_open = first_bookable_day()
     days = []
-    for day in days_between(start, end):
-        on_day = [r for r in taking if r.start_date <= day <= r.end_date]  # type: ignore[operator]
+    for day in booking_days.between(start, end):
+        on_day = [r for r in taking if day in (r.dates or ())]
         if day in bans:
             days.append(CalendarDay(day, DayStatus.BANNED, bans[day].block, on_day))
         elif on_day:
@@ -281,8 +291,8 @@ def _undate_requests_on(session: Session, caller: Caller, days: list[date], reas
     for request in queries.get_dated_requests(session, days[0], days[-1], lock=True):
         if request.stage == EventRequestStage.PUBLISHED:
             continue
-        if any(request.start_date <= day <= request.end_date for day in days):  # type: ignore[operator]
-            lost = {"start_date": request.start_date.isoformat(), "end_date": request.end_date.isoformat()}  # type: ignore[union-attr]
+        if set(days) & set(request.dates or ()):
+            lost = booking_days.details(request.dates)
             _undate(request, EventRequestUndatedReason.DAY_BANNED)
             history.record(
                 session, PipelineHistoryAction.DATES_BANNED, caller.member, request, {**lost, "reason": reason}
@@ -367,8 +377,7 @@ def _changed(session: Session, request: EventRequests) -> None:
 
 
 def _undate(request: EventRequests, reason: EventRequestUndatedReason) -> None:
-    request.start_date = None
-    request.end_date = None
+    request.dates = None
     request.hold_expires_at = None
     request.undated_reason = reason
 
@@ -393,21 +402,23 @@ def booking_lock(session: Session):
 
 
 def overlapping(
-    session: Session, start: date, end: date, ignore_id: str | None = None, lock: bool = False
+    session: Session, days: Sequence[date], ignore_id: str | None = None, lock: bool = False
 ) -> list[EventRequests]:
-    """The requests holding any of ``start``..``end`` right now."""
-    now = clock.now()
+    """The requests holding any of ``days`` right now. One on the days between them is not in the way."""
+    now, wanted = clock.now(), set(days)
     return [
         r
-        for r in queries.get_dated_requests(session, start, end, lock=lock)
-        if r.id != ignore_id and takes_its_days(r, now)
+        for r in queries.get_dated_requests(session, min(days), max(days), lock=lock)
+        if r.id != ignore_id and takes_its_days(r, now) and wanted & set(r.dates or ())
     ]
 
 
-def closed_days(session: Session, start: date, end: date) -> list[date]:
-    """The days in ``start``..``end`` Logistics closed that haven't passed. Nothing may be put on them."""
-    first = max(start, clock.today())
-    return [ban.date for ban in queries.get_bans(session, first, end, lock=True)] if first <= end else []
+def closed_days(session: Session, days: Iterable[date]) -> list[date]:
+    """Which of ``days`` Logistics closed, among those that haven't passed. Nothing may be put on them."""
+    ahead = {day for day in days if day >= clock.today()}
+    if not ahead:
+        return []
+    return [ban.date for ban in queries.get_bans(session, min(ahead), max(ahead), lock=True) if ban.date in ahead]
 
 
 def refuse_closed(session: Session, days: Iterable[date], already_on: Iterable[date] = ()) -> None:
@@ -417,28 +428,29 @@ def refuse_closed(session: Session, days: Iterable[date], already_on: Iterable[d
     published event where it is, so staying on one is not booking it.
     """
     new = set(days) - set(already_on)
-    if new and new & set(closed_days(session, min(new), max(new))):
+    if closed_days(session, new):
         raise PipelineConflict("day_banned", "One of these days is closed. Reopen it first.")
 
 
 def check_bookable(
     session: Session,
     caller: Caller,
-    start: date,
-    end: date,
+    days: Sequence[date],
     ignore_id: str | None,
     bumps: dict[str, BumpOutcome] | None = None,
     *,
     booking_rules: bool = True,
 ) -> list[EventRequests]:
-    """Whether ``start``..``end`` can be booked; returns the requests to bump off them.
+    """Whether ``days`` can be booked; returns the requests to bump off them.
+
+    Only the days themselves count: one between them may be closed or someone else's.
 
     ``booking_rules=False`` (an edit on the Events page) checks only that no
-    other request holds those days: the length and the lockout are rules for
+    other request holds those days: how many there are and the lockout are rules for
     booking a request, not for moving an event that already exists. Its caller
     checks closed days itself.
 
-    The length binds everyone. ``pipeline.override_lockout`` bypasses the 4-day
+    The number of days binds everyone. ``pipeline.override_lockout`` bypasses the 4-day
     lockout. Nothing bypasses a closed day (``refuse_closed``).
     ``pipeline.override_bookings`` lets the caller book over other requests when
     ``bumps`` says what happens to each one of them (``None``: this change
@@ -447,21 +459,17 @@ def check_bookable(
     coexist. A published event may only be kept.
     """
     if booking_rules:
-        check_range(start, end, MAX_BOOKING_DAYS)
-    if booking_rules and start < first_bookable_day() and not caller.access.can(Perm.PIPELINE_OVERRIDE_LOCKOUT):
+        check_days(days)
+    if booking_rules and days[0] < first_bookable_day() and not caller.access.can(Perm.PIPELINE_OVERRIDE_LOCKOUT):
         raise PipelineConflict(
             "day_locked", f"The first day you can book is {first_bookable_day().isoformat()}", status_code=409
         )
     if booking_rules:
         moving = session.get(EventRequests, ignore_id) if ignore_id else None
-        held = (
-            days_between(moving.start_date, moving.end_date)  # type: ignore[arg-type]
-            if moving is not None and takes_its_days(moving, clock.now())
-            else []
-        )
-        refuse_closed(session, days_between(start, end), held)
+        held = moving.dates if moving is not None and takes_its_days(moving, clock.now()) else None
+        refuse_closed(session, days, held or ())
     can_override = caller.access.can(Perm.PIPELINE_OVERRIDE_BOOKINGS)
-    taking = overlapping(session, start, end, ignore_id, lock=True)
+    taking = overlapping(session, days, ignore_id, lock=True)
     if not taking:
         return []
     if not can_override or bumps is None:
@@ -485,7 +493,7 @@ def bump(
     and Logistics' confirmation, made for the old dates, is dropped. The
     department books new dates and submits again.
     """
-    lost = {"start_date": request.start_date.isoformat(), "end_date": request.end_date.isoformat()}  # type: ignore[union-attr]
+    lost = booking_days.details(request.dates)
     details = {**lost, "outcome": outcome.value, "by_request_id": by.id, "by_department_id": by.department_id}
     history.record(session, PipelineHistoryAction.OVERRIDDEN, caller.member, request, details)
     notion.mark(session, request)
@@ -493,8 +501,7 @@ def bump(
     if outcome == BumpOutcome.CANCEL:
         request.stage = EventRequestStage.CANCELLED
         # A cancelled request holds no dates; the lost ones are in its history.
-        request.start_date = None
-        request.end_date = None
+        request.dates = None
         request.day_modes = None
         request.hold_expires_at = None
         request.return_due_at = None
@@ -543,11 +550,10 @@ def book(
     session: Session,
     caller: Caller,
     department_id: int,
-    start: date,
-    end: date,
+    days: Sequence[date],
     bumps: dict[str, BumpOutcome] | None = None,
 ) -> tuple[EventRequests, FollowUps]:
-    """Create a draft holding ``start``..``end`` for 24 hours. Call inside ``booking_lock``.
+    """Create a draft holding ``days`` for 24 hours. Call inside ``booking_lock``.
 
     Returns the request and its post-commit ``FollowUps`` (including bumped requests).
     """
@@ -555,35 +561,29 @@ def book(
     if session.get(Departments, department_id) is None:
         raise NotFound("Department", department_id)
     check_one_live_hold(session, department_id)
-    bumped = check_bookable(session, caller, start, end, None, bumps or {})
-    request = hold(session, caller.member, department_id, start, end, requested_by=caller.member.id)
+    days = booking_days.ordered(days)
+    bumped = check_bookable(session, caller, days, None, bumps or {})
+    request = hold(session, caller.member, department_id, days, requested_by=caller.member.id)
     emails = [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
     return request, FollowUps(emails=emails, notion=list(bumped), calendar=[*(r.id for r in bumped), request.id])
 
 
 def hold(
-    session: Session, actor: Members, department_id: int, start: date, end: date, *, requested_by: int
+    session: Session, actor: Members, department_id: int, days: Sequence[date], *, requested_by: int
 ) -> EventRequests:
-    """A new draft holding ``start``..``end`` for 24 hours. The caller checked the days, inside ``booking_lock``."""
+    """A new draft holding ``days`` for 24 hours. The caller checked the days, inside ``booking_lock``."""
     request = EventRequests(
         department_id=department_id,
         requested_by=requested_by,
         stage=EventRequestStage.DRAFT,
-        start_date=start,
-        end_date=end,
+        dates=list(days),
         hold_expires_at=clock.now() + HOLD,
     )
     session.add(request)
     session.flush()
-    history.record(
-        session,
-        PipelineHistoryAction.BOOKED,
-        actor,
-        request,
-        {"start_date": start.isoformat(), "end_date": end.isoformat()},
-    )
+    history.record(session, PipelineHistoryAction.BOOKED, actor, request, booking_days.details(days))
     _changed(session, request)
-    logger.info("Request %s booked %s..%s for department %s", request.id, start, end, department_id)
+    logger.info("Request %s booked %s for department %s", request.id, booking_days.iso(days), department_id)
     return request
 
 
@@ -591,8 +591,7 @@ def redate(
     session: Session,
     caller: Caller,
     request: EventRequests,
-    start: date,
-    end: date,
+    days: Sequence[date],
     bumps: dict[str, BumpOutcome] | None = None,
 ) -> FollowUps:
     """Give a request new dates. Call inside ``booking_lock``.
@@ -615,27 +614,17 @@ def redate(
     is_draft = request.stage == EventRequestStage.DRAFT
     if is_draft:
         check_one_live_hold(session, request.department_id, ignore_id=request.id)
-    old_start, old_end = request.start_date, request.end_date
-    bumped = check_bookable(session, caller, start, end, request.id, bumps or {})
-    history.record(
-        session,
-        PipelineHistoryAction.REDATED,
-        caller.member,
-        request,
-        {
-            "from": [d.isoformat() if d else None for d in (old_start, old_end)],
-            "to": [start.isoformat(), end.isoformat()],
-        },
-    )
+    old, days = request.dates, booking_days.ordered(days)
+    bumped = check_bookable(session, caller, days, request.id, bumps or {})
+    history.record(session, PipelineHistoryAction.REDATED, caller.member, request, booking_days.move_details(old, days))
     old_modes = dict(request.day_modes or {})
-    request.start_date = start
-    request.end_date = end
+    request.dates = days
     request.hold_expires_at = clock.now() + HOLD if is_draft else None
     request.hold_warned_at = None
     request.undated_reason = None
     # Keep modes for overlapping days; on a submitted request fill newly added days with the prior mode pattern.
     if old_modes:
-        new_days = [d.isoformat() for d in days_between(start, end)]
+        new_days = [d.isoformat() for d in days]
         kept = {k: v for k, v in old_modes.items() if k in new_days}
         if not is_draft:
             distinct = set(old_modes.values())
@@ -648,23 +637,14 @@ def redate(
     logistics = get_task(request, PipelineTeam.LOGISTICS)
     if logistics is not None and logistics.deliverable is not None:
         conf = event_deliverables.LogisticsDeliverableV1.model_validate(logistics.deliverable)
-        conf.start_date = start
-        conf.end_date = end
+        conf.set_dates(days)
         if request.day_modes:
             conf.day_modes = {date.fromisoformat(k): v for k, v in request.day_modes.items()}
         logistics.deliverable = conf.model_dump(mode="json")
 
     emails: list[PendingEmail | None] = [bump(session, caller, r, (bumps or {})[r.id], request) for r in bumped]
-    if not is_draft and (old_start, old_end) != (start, end):
-        changes = []
-        if old_start != start:
-            changes.append(
-                {"field": "start_date", "from": old_start.isoformat() if old_start else None, "to": start.isoformat()}
-            )
-        if old_end != end:
-            changes.append(
-                {"field": "end_date", "from": old_end.isoformat() if old_end else None, "to": end.isoformat()}
-            )
+    if not is_draft and old != days:
+        changes = booking_days.changes(old, days)
         now = clock.now()
         at_text = now.isoformat()
         at_iso = at_text if at_text.endswith("Z") or "+" in at_text else f"{at_text}Z"
@@ -714,9 +694,9 @@ def redate(
     notion.mark(session, request)
     _changed(session, request)
     session.flush()
-    logger.info("Request %s re-dated to %s..%s", request.id, start, end)
+    logger.info("Request %s re-dated to %s", request.id, booking_days.iso(days))
     meet_sync: list[tuple[str, dict, str, str | None]] = []
-    if (old_start, old_end) != (request.start_date, request.end_date):
+    if old != days:
         if logistics is not None and logistics.deliverable and logistics.deliverable.get("meet_event_id"):
             title, description = meet_title(request, logistics)
             meet_sync.append((request.id, dict(logistics.deliverable), title, description))
@@ -750,17 +730,21 @@ def cancel(session: Session, caller: Caller, request: EventRequests) -> FollowUp
     if not can_cancel(caller, request):
         raise PipelineConflict("not_cancellable", f"A {request.stage.value} request cannot be cancelled")
     was = request.stage
-    dates = [d.isoformat() if d else None for d in (request.start_date, request.end_date)]
+    days = request.dates
     request.stage = EventRequestStage.CANCELLED
-    request.start_date = None
-    request.end_date = None
+    request.dates = None
     request.hold_expires_at = None
     request.day_modes = None
     request.return_due_at = None
     request.cancelled_at = clock.now()
     request.cancelled_by = caller.member.id
     history.record(
-        session, PipelineHistoryAction.CANCELLED, caller.member, request, {"stage": was.value, "dates": dates}
+        session,
+        PipelineHistoryAction.CANCELLED,
+        caller.member,
+        request,
+        {"stage": was.value, "dates": booking_days.ends(days)}
+        | ({"days": booking_days.iso(days)} if booking_days.apart(days) else {}),
     )
     # The requesting department (a super admin may have cancelled it) and every team it had reached.
     teams = team_queries.get_teams(session)
@@ -769,7 +753,7 @@ def cancel(session: Session, caller: Caller, request: EventRequests) -> FollowUp
         if task.status != EventRequestTaskStatus.BRIEF and task.team in teams:
             told.setdefault(teams[task.team].id, task.team.value)
     emails = []
-    note = f"{dates[0]} → {dates[1]}" if dates[0] else None
+    note = " · ".join(f"{first} → {last}" for first, last in booking_days.runs(days)) if days else None
     for department_id, team in told.items():
         notifications.notify(
             session, department_id, request, PipelineNotificationKind.CANCELLED, {"team": team} if team else None
@@ -840,9 +824,9 @@ def update_details(session: Session, caller: Caller, request: EventRequests, fie
     partners = fields.pop("partner_department_ids", None)
     if "day_modes" in fields and fields["day_modes"] is not None:
         modes = {d.isoformat() if isinstance(d, date) else str(d): v for d, v in fields["day_modes"].items()}
-        if request.start_date is None:
+        if not request.dates:
             raise PipelineConflict("no_dates", "Book dates before choosing each day's mode", 422)
-        allowed = {d.isoformat() for d in days_between(request.start_date, request.end_date)}  # type: ignore[arg-type]
+        allowed = {d.isoformat() for d in request.dates}
         if not set(modes) <= allowed:
             raise PipelineConflict("mode_outside_dates", "Every day with a mode must be one of the booked days", 422)
         fields["day_modes"] = modes
@@ -896,10 +880,9 @@ def check_points_tier(session: Session, department_action_id: int | None, member
 
 def within_official_hours(request: EventRequests) -> bool | None:
     """Whether every booked day is Sun-Thu and the daily times fit in 08:00-15:00."""
-    if request.start_date is None or request.daily_start_time is None or request.daily_end_time is None:
+    if not request.dates or request.daily_start_time is None or request.daily_end_time is None:
         return None
-    days = days_between(request.start_date, request.end_date)  # type: ignore[arg-type]
-    return all(d.weekday() in OFFICIAL_DAYS for d in days) and (
+    return all(d.weekday() in OFFICIAL_DAYS for d in request.dates) and (
         OFFICIAL_START <= request.daily_start_time and request.daily_end_time <= OFFICIAL_END
     )
 
@@ -1260,8 +1243,11 @@ def save_deliverable(
     if team not in (PipelineTeam.LOGISTICS, PipelineTeam.MEDIA):
         raise PipelineConflict("no_form", f"The {team.value} team hands over no form", 422)
     _require_open_task(session, caller, request, team)
-    parsed = event_deliverables.parse(team, deliverable)
     task = get_task(request, team)
+    if team == PipelineTeam.LOGISTICS:
+        saved = event_deliverables.logistics_confirmation(request, task)
+        deliverable = event_deliverables.with_dates(deliverable, saved.dates if saved else None)
+    parsed = event_deliverables.parse(team, deliverable)
     task.deliverable = parsed  # type: ignore[union-attr]
     task.deliverable_version = event_deliverables.DELIVERABLE_VERSION  # type: ignore[union-attr]
     # Media's drafts leave no history; where it shared goes on its task_done.
@@ -1289,13 +1275,11 @@ def meet_schedule(request: EventRequests, task: EventRequestTasks) -> google_mee
     assert confirmation is not None
     if "online" not in (confirmation.day_modes or {}).values():
         raise PipelineConflict("meet_not_online", "No day is online; a Meet link is only for online days", 422)
-    if not (confirmation.start_date and confirmation.end_date and confirmation.end_date >= confirmation.start_date):
+    if not confirmation.dates:
         raise PipelineConflict("meet_needs_dates", "Set the first and last day before generating a link", 422)
     if not (confirmation.daily_start_time and confirmation.daily_end_time):
         raise PipelineConflict("meet_needs_times", "Set the daily start and end times before generating a link", 422)
-    return google_meet.Schedule(
-        confirmation.start_date, confirmation.end_date, confirmation.daily_start_time, confirmation.daily_end_time
-    )
+    return google_meet.Schedule(confirmation.dates, confirmation.daily_start_time, confirmation.daily_end_time)
 
 
 def check_meet_generation(session: Session, caller: Caller, request: EventRequests) -> google_meet.Schedule:
@@ -1395,15 +1379,10 @@ def sync_meeting(request_id: str, task_deliverable: dict, title: str, descriptio
     """
     confirmation = event_deliverables.LogisticsDeliverableV1.model_validate(task_deliverable)
     if not confirmation.meet_event_id or not (
-        confirmation.start_date
-        and confirmation.end_date
-        and confirmation.daily_start_time
-        and confirmation.daily_end_time
+        confirmation.dates and confirmation.daily_start_time and confirmation.daily_end_time
     ):
         return
-    schedule = google_meet.Schedule(
-        confirmation.start_date, confirmation.end_date, confirmation.daily_start_time, confirmation.daily_end_time
-    )
+    schedule = google_meet.Schedule(confirmation.dates, confirmation.daily_start_time, confirmation.daily_end_time)
     try:
         google_meet.update_meeting(confirmation.meet_event_id, title, description, schedule)
     except Exception:
@@ -1565,7 +1544,7 @@ def _apply_confirmation(
     if missing:
         raise IncompleteRequest(missing)
     check_official_eligibility(request.is_official, request.location_scope, confirmation.day_modes)
-    assert confirmation.start_date and confirmation.end_date
+    assert confirmation.dates
     if not changes:
         # Nothing differs, so there is nothing to explain; a stale reason is not kept.
         confirmation.change_reason = None
@@ -1579,27 +1558,20 @@ def _apply_confirmation(
     if not changes:
         return None
 
-    old = (request.start_date, request.end_date)
-    new = (confirmation.start_date, confirmation.end_date)
+    old, new = request.dates, confirmation.dates
     payload: dict = {"changes": changes, "reason": reason}
     if old == new:
         kind = PipelineNotificationKind.CONFIRMATION_CHANGED
         logger.info("Request %s confirmed by Logistics with changes: %s", request.id, [c["field"] for c in changes])
     else:
         kind = PipelineNotificationKind.DATES_CHANGED
-        check_bookable(session, caller, new[0], new[1], request.id)
-        request.start_date, request.end_date = new
+        check_bookable(session, caller, new, request.id)
+        request.dates = new
         request.day_modes = {d.isoformat(): m for d, m in (confirmation.day_modes or {}).items()}
-        payload["from"] = [d.isoformat() if d else None for d in old]
-        payload["to"] = [d.isoformat() for d in new]
-        history.record(
-            session,
-            PipelineHistoryAction.DATES_MOVED,
-            caller.member,
-            request,
-            {"from": payload["from"], "to": payload["to"], "reason": reason},
-        )
-        logger.info("Request %s moved by Logistics from %s..%s to %s..%s", request.id, *old, *new)
+        move = booking_days.move_details(old, new)
+        payload |= move
+        history.record(session, PipelineHistoryAction.DATES_MOVED, caller.member, request, {**move, "reason": reason})
+        logger.info("Request %s moved by Logistics: %s to %s", request.id, booking_days.iso(old), booking_days.iso(new))
     notifications.notify(session, request.department_id, request, kind, payload)
     return notifications.department_email(
         session, request.department_id, request, kind, caller.member, changes=changes, reason=reason

@@ -9,7 +9,6 @@ Drafts are saved as they are, however incomplete. ``missing_fields`` says
 what submit still needs, so the page can show a checklist all along.
 """
 
-from datetime import date
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError, validate_email
@@ -84,14 +83,7 @@ def _modes(request: EventRequests) -> set[str]:
 
 
 def _booked_days(request: EventRequests) -> list[str]:
-    if request.start_date is None or request.end_date is None:
-        return []
-    days = []
-    day: date = request.start_date
-    while day <= request.end_date:
-        days.append(day.isoformat())
-        day = date.fromordinal(day.toordinal() + 1)
-    return days
+    return [day.isoformat() for day in request.dates or ()]
 
 
 def _is_email(value: str) -> bool:

@@ -6,12 +6,13 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 
+from app import booking_days
 from app.DB import pipeline_teams as team_queries
 from app.DB.schema import BookingExceptions, BookingExceptionStatus, PipelineTeam
 from app.dependencies import DB
-from app.exceptions import DepartmentForbidden
+from app.exceptions import DepartmentForbidden, PipelineConflict
 
-from app.routers.pipeline_requests import person, summary
+from app.routers.pipeline_requests import person, picked, summary
 from app.routers.pipeline_models import (
     ActingDepartment,
     BanDaysRequest,
@@ -153,12 +154,19 @@ def get_pipeline_calendar(
 )
 def get_pipeline_overlaps(
     session: DB,
-    start: Annotated[date, Query(alias="from")],
-    end: Annotated[date, Query(alias="to")],
+    start: Annotated[date | None, Query(alias="from")] = None,
+    end: Annotated[date | None, Query(alias="to")] = None,
+    dates: Annotated[list[date] | None, Query(max_length=366, description="The exact days, one each")] = None,
     ignore: Annotated[str | None, Query(description="The request being re-dated, which never bumps itself")] = None,
 ):
-    """The requests a super admin would bump by booking ``from``..``to``, and who each email goes to."""
-    pipeline_service.check_range(start, end)
+    """The requests a super admin would bump by booking ``dates`` (or ``from``..``to``), and who each email goes to."""
+    if dates:
+        days = booking_days.ordered(dates)
+    elif start and end:
+        pipeline_service.check_range(start, end)
+        days = booking_days.between(start, end)
+    else:
+        raise PipelineConflict("no_days", "Pick at least one day", 422)
     return OverlapResponse(
         requests=[
             OverlapEntry(
@@ -169,7 +177,7 @@ def get_pipeline_overlaps(
                     if m.email
                 ],
             )
-            for request in pipeline_service.overlapping(session, start, end, ignore)
+            for request in pipeline_service.overlapping(session, days, ignore)
         ]
     )
 
@@ -239,8 +247,9 @@ def _exception(caller: Caller, item: BookingExceptions) -> BookingExceptionRespo
     return BookingExceptionResponse(
         id=item.id,
         department=PipelineDepartment.model_validate(item.department),
-        start_date=item.start_date,
-        end_date=item.end_date,
+        dates=item.dates,
+        start_date=item.dates[0],
+        end_date=item.dates[-1],
         reason=item.reason,
         status=item.status,
         requested_by=PersonRef(member_id=item.requester.id, name=item.requester.name),
@@ -266,9 +275,7 @@ def ask_booking_exception(
 ):
     """Ask for days the department can't book itself, with the reason."""
     with pipeline_service.booking_lock(session):
-        item, follow_ups = booking_exceptions.ask(
-            session, caller, body.department_id, body.start_date, body.end_date, body.reason
-        )
+        item, follow_ups = booking_exceptions.ask(session, caller, body.department_id, picked(body), body.reason)
         session.commit()
     finish(session, background_tasks, follow_ups, commit=False)
     return _exception(caller, item)

@@ -19,6 +19,21 @@ Design's Notion card turns "Cancelled". It stays readable, listed under
 hanging off it go, the history stays with `request_deleted` as its last entry,
 and the Notion card moves to the trash.
 
+## Which days
+
+A booking is a list of days, `event_requests.dates`, at most `MAX_BOOKING_DAYS` (4) of them. Most are in a row, and
+some have free days between ("Sunday and Tuesday"). The limit counts the days used, never the stretch they cover.
+The days between belong to whoever books them, and one that is taken or closed blocks nothing.
+
+- `start_date` and `end_date` are columns calculated from `dates`; nothing can set them. The code asks
+  `app/booking_days.py` what a list of days means.
+- The API takes `dates`. A client that sends only `start_date` and `end_date` means every date between them when it
+  books. When it moves a booking, both ends moving by the same amount move every day with them, and anything
+  else is every date between. Responses always carry both, plus `dates`.
+- Logistics' confirmation sent without `dates` keeps the days it had, so an old form never fills a gap.
+- Google Calendar and the Meet series repeat on the other days (`RDATE`) instead of daily. Notion's "Event date"
+  holds one stretch, so it shows the first days in a row, and the card's text lists every day.
+
 ## Closed days
 
 Logistics closes days in blocks (`booking_blocks`): one or more days, next to

@@ -36,6 +36,8 @@ class PointsHistoryItem_model(BaseClassModel):
     points: int
     occurred_at: datetime
     end_datetime: datetime | None = None
+    # The event's days, which can have free days between them. Null when the row is not about an event.
+    dates: list[date] | None = None
     event_id: int | None = None
     bonus_id: str | None = None
     location_type: Literal["online", "on-site"] | None = None

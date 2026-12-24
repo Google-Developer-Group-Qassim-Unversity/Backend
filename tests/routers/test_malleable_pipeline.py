@@ -550,11 +550,11 @@ def test_separate_days_survive_a_logistics_revision(pipeline, world):
     )
     assert res.status_code == 200, res.text
 
-    # Every date the request holds has a mode, so Logistics can finish again without inventing days.
+    # Only the event's days have a mode, so Logistics finishes again without filling the gap.
     res = pipeline.client.post(f"{world['url']}/tasks/logistics/reopen", json={"reason": "Check the hall"})
     assert res.status_code == 200, res.text
     task = next(t for t in res.json()["tasks"] if t["team"] == "logistics")
-    assert set(task["deliverable"]["day_modes"]) == {"2026-07-20", "2026-07-21", "2026-07-22", "2026-07-23"}
+    assert set(task["deliverable"]["day_modes"]) == {"2026-07-20", "2026-07-23"}
     done = pipeline.client.post(f"{world['url']}/tasks/logistics/complete", json=task["deliverable"])
     assert done.status_code == 200, done.text
     ev = event_of(pipeline, world["request_id"])
