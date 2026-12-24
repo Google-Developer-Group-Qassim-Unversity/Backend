@@ -3,6 +3,7 @@
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import ColumnElement, and_, delete, exists, func, or_, select, text
 from sqlalchemy.dialects.mysql import insert
@@ -249,22 +250,38 @@ def list_events(
     return [(event, bool(accepts), count) for event, accepts, count in session.execute(query).all()]
 
 
-def _registered(event_id: int) -> ColumnElement[bool]:
+def _registered(event_id: Any, member_id: Any) -> ColumnElement[bool]:
     """A member the event accepted, whether or not they checked in, or who attended without registering."""
     return or_(
         exists().where(
-            Submissions.member_id == Members.id,
+            Submissions.member_id == member_id,
             Submissions.form_id == Forms.id,
             Forms.event_id == event_id,
             Submissions.is_accepted == 1,
             Submissions.cancelled_at.is_(None),
         ),
         exists().where(
-            Attendances.member_id == Members.id,
+            Attendances.member_id == member_id,
             Attendances.event_day_id == EventDays.id,
             EventDays.event_id == event_id,
         ),
     )
+
+
+def get_open_events(session: Session, member_id: int, now: datetime) -> Sequence[Events]:
+    """Events the member can start a project for now, the latest first."""
+    return session.scalars(
+        select(Events)
+        .outerjoin(ProjectEventSettings, ProjectEventSettings.event_id == Events.id)
+        .where(
+            Events.status == EventsStatus.PUBLISHED,
+            Events.start_datetime <= now,
+            takes_projects() == 1,
+            _registered(Events.id, member_id),
+            ~exists().where(Projects.event_id == Events.id, Projects.owner_id == member_id),
+        )
+        .order_by(Events.start_datetime.desc(), Events.id.desc())
+    ).all()
 
 
 def get_registered(session: Session, event_id: int, member_ids: Iterable[int]) -> Sequence[Members]:
@@ -272,7 +289,7 @@ def get_registered(session: Session, event_id: int, member_ids: Iterable[int]) -
     if not ids:
         return []
     return session.scalars(
-        select(Members).where(Members.id.in_(ids), Members.deleted_at.is_(None), _registered(event_id))
+        select(Members).where(Members.id.in_(ids), Members.deleted_at.is_(None), _registered(event_id, Members.id))
     ).all()
 
 
@@ -283,7 +300,7 @@ def search_registered(session: Session, event_id: int, search: str, exclude: int
             Members.deleted_at.is_(None),
             Members.id != exclude,
             Members.public_name.contains(search, autoescape=True),
-            _registered(event_id),
+            _registered(event_id, Members.id),
         )
         .order_by(Members.public_name, Members.id)
         .limit(limit)

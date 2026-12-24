@@ -117,6 +117,12 @@ def get_own_project(project_id: str, session: DB, member: CurrentMember):
     return models.own(rules.find_owned(session, project_id, member))
 
 
+@router.get("/events", response_model=list[models.ProjectEvent])
+def list_open_events(session: DB, member: CurrentMember):
+    """The courses and bootcamps the caller can add a project for now, the latest first."""
+    return [models.event(row) for row in queries.get_open_events(session, member.id, riyadh_now())]
+
+
 @router.get("/events/{event_id:int}/eligibility", response_model=models.ProjectEligibility)
 def get_eligibility(event_id: int, session: DB, member: MemberOrGuest):
     """Whether the caller can add a project for this event, or the one they already have."""

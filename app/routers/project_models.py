@@ -329,11 +329,15 @@ def image(row: ProjectImages) -> ProjectImage:
     return ProjectImage(id=row.id, url=project_images.url(row), width=row.width, height=row.height)
 
 
+def event(row: Events) -> ProjectEvent:
+    return ProjectEvent(id=row.id, name=row.name, image_url=row.image_url, start_date=row.start_datetime.date())
+
+
 def _event(project: Projects) -> ProjectEvent:
-    event: Events | None = project.event
-    if event is None or event.status != EventsStatus.PUBLISHED:
+    row: Events | None = project.event
+    if row is None or row.status != EventsStatus.PUBLISHED:
         return ProjectEvent(id=None, name=rules.event_name(project))
-    return ProjectEvent(id=event.id, name=event.name, image_url=event.image_url, start_date=event.start_datetime.date())
+    return event(row)
 
 
 def department(project: Projects) -> ProjectDepartment | None:

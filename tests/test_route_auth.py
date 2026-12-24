@@ -339,6 +339,7 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "POST /projects/visits": None,
     "GET /projects/mine": "authenticated_guard",
     "GET /projects/mine/{project_id}": "authenticated_guard",
+    "GET /projects/events": "authenticated_guard",
     "GET /projects/events/{event_id:int}/eligibility": "optional_clerk_guard",
     "GET /projects/events/{event_id:int}/teammates": "authenticated_guard",
     "POST /projects/github": "authenticated_guard",

@@ -204,6 +204,17 @@ def test_an_event_has_to_take_projects_and_have_started(gallery):
         assert refusal(refused, 409) == code
 
 
+def test_open_events_are_the_ones_a_project_can_start_for(gallery):
+    """Registered, started, taking projects, and without a project of theirs yet."""
+    for settings in ({"takes_projects": False}, {"started": False}):
+        gallery.register(gallery.owner, gallery.make_event(gallery.ai, **settings))
+    gallery.make_event(gallery.ai)
+    client = gallery.as_(gallery.owner)
+    assert [event["id"] for event in client.get("/projects/events").json()] == [gallery.event_id]
+    gallery.draft()
+    assert client.get("/projects/events").json() == []
+
+
 def test_a_guest_learns_only_whether_the_event_takes_projects(gallery):
     client = gallery.as_(None)
     assert client.get(f"/projects/events/{gallery.event_id}/eligibility").json()["state"] == "sign_in"
