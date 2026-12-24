@@ -607,3 +607,11 @@ class MagazineFileRejected(KnownHttpException):
     def __init__(self, code: str, detail: str, status_code: int = 422):
         super().__init__(status_code=status_code, detail=detail)
         self.code = code
+
+
+class ProjectRefused(KnownHttpException):
+    """Something the project gallery's rules don't allow. ``code`` says which, for the Website to word."""
+
+    def __init__(self, code: str, detail: str, status_code: int = 409):
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code

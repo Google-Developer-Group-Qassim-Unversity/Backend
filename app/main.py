@@ -46,6 +46,7 @@ from app.routers import (
     kpi,
     notifications,
     magazines,
+    projects,
     recommendations,
     soob_draw,
 )
@@ -152,5 +153,6 @@ app.include_router(pipeline_requests.router)
 app.include_router(kpi.router)
 app.include_router(notifications.router)
 app.include_router(magazines.router)
+app.include_router(projects.router)
 app.include_router(recommendations.router)
 app.include_router(soob_draw.router)

@@ -101,6 +101,12 @@ content/event edit or the local Website's cache never refreshes.
 | `R2_BUCKET_NAME` | when the feature runs | - |  |
 | `R2_PUBLIC_URL` | when the feature runs | - |  |
 
+### Project gallery
+
+| Variable | Needed | Default | Notes |
+|---|---|---|---|
+| `GITHUB_TOKEN` | optional | - | a fine-grained token with no permissions, for reading public READMEs into a project. Unset: GitHub allows 60 requests an hour from the server instead of 5000 |
+
 ### Apple Wallet
 
 | Variable | Needed | Default | Notes |
