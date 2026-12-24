@@ -1,5 +1,6 @@
 import logging
 import re
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 from sqlalchemy.orm import Session
@@ -252,6 +253,18 @@ def _attach_departments(session: Session, events: list[Events]) -> list[Events]:
     return events
 
 
+def get_attendance_counts(session: Session, event_ids: Iterable[int]) -> dict[int, int]:
+    """How many distinct members attended any day of each event, in one query. An event nobody attended is left out."""
+    rows = session.execute(
+        select(EventDays.event_id, func.count(func.distinct(Attendances.member_id)))
+        .select_from(EventDays)
+        .join(Attendances, Attendances.event_day_id == EventDays.id)
+        .where(EventDays.event_id.in_(event_ids))
+        .group_by(EventDays.event_id)
+    )
+    return {event_id: count for event_id, count in rows}
+
+
 def _attach_department_and_attendance(session: Session, events: list[Events]) -> list[Events]:
     """Annotate one page's worth of events with their department and distinct
     attendee count. Two grouped queries for the whole page - no N+1."""
@@ -260,18 +273,8 @@ def _attach_department_and_attendance(session: Session, events: list[Events]) ->
     if not by_id:
         return events
 
-    # Distinct members who attended any day of the event.
-    att_stmt = (
-        select(EventDays.event_id, func.count(func.distinct(Attendances.member_id)).label("attendance_count"))
-        .select_from(EventDays)
-        .join(Attendances, Attendances.event_day_id == EventDays.id)
-        .where(EventDays.event_id.in_(by_id))
-        .group_by(EventDays.event_id)
-    )
-    for row in session.execute(att_stmt).all():
-        event = by_id.get(row.event_id)
-        if event:
-            event.attendance_count = row.attendance_count
+    for event_id, count in get_attendance_counts(session, by_id).items():
+        by_id[event_id].attendance_count = count
 
     return events
 

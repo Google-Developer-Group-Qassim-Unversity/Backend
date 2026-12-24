@@ -12,6 +12,9 @@ from tests.utils import (
     semester_id_on,
 )
 from app.DB.schema import Events, Submissions
+from app.main import app
+from app.services.permissions.access import Access
+from app.services.permissions.dependencies import get_access
 from tests.event_support import attend, days
 
 
@@ -800,3 +803,23 @@ def test_open_events_carry_the_level(admin_client: TestClient, frozen):
 
     listed = next(e for e in admin_client.get("/events/open").json() if e["id"] == event["id"])
     assert listed["level"] == "advanced"
+
+
+def test_events_carry_their_attendance_for_staff_only(admin_client: TestClient, db_session, seed_refs, monkeypatch):
+    event = admin_client.post(
+        "/events",
+        json=make_create_event_payload(seed_refs=seed_refs, event=make_event(end_datetime="2026-06-30T00:00:00")),
+    ).json()
+    stored = db_session.get(Events, event["id"])
+    for member_id, day in ((seed_refs.ahmed.id, 1), (seed_refs.sara.id, 1), (seed_refs.ahmed.id, 2)):
+        attend(db_session, stored, member_id, day)
+    db_session.commit()
+
+    def counts():
+        listed = next(row for row in admin_client.get("/events").json() if row["id"] == event["id"])
+        return listed["attendance_count"], admin_client.get(f"/events/{event['id']}").json()["attendance_count"]
+
+    assert counts() == (2, 2)
+    # A member without any permission reads what the public site reads.
+    monkeypatch.setitem(app.dependency_overrides, get_access, lambda: Access())
+    assert counts() == (None, None)

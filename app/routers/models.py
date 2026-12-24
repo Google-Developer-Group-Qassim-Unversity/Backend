@@ -128,6 +128,8 @@ class EventsWithContentLinks_model(Events_model):
     in_pipeline_request_id: str | None = None
     # Set on ``GET /events/`` and ``GET /events/{id}`` for staff whenever this event came from a pipeline request.
     pipeline_request_id: str | None = None
+    # Distinct members who attended any day. Only for staff; null for everyone else.
+    attendance_count: int | None = None
 
 
 def _require_present(value) -> str:
