@@ -18,6 +18,10 @@ TIMEOUT_SECONDS = 10.0
 
 # The Backend API names an external account's provider ``oauth_<provider>``.
 APPLE_PROVIDERS = frozenset({"oauth_apple", "apple"})
+GOOGLE_PROVIDERS = frozenset({"oauth_google", "google"})
+
+# The most ids one GET /users takes.
+USERS_PER_REQUEST = 100
 
 # Verification strategies that prove the user receives mail at the address.
 PROVEN_STRATEGIES = frozenset({"email_code", "reset_password_email_code", "email_link"})
@@ -39,6 +43,9 @@ class ClerkUser:
     uni_id: str | None
     # The Apple account's user id (Apple's ``sub``), when the user signed in with Apple.
     apple_user_id: str | None = None
+    # Whether they can get in without a university mailbox: Apple, or a personal address they proved
+    # (connecting a personal Google account adds one).
+    has_personal_sign_in: bool = False
 
     @property
     def is_university_id_account(self) -> bool:
@@ -75,12 +82,27 @@ def parse_user(data: dict[str, Any]) -> ClerkUser:
                 proven.append(email)
 
     match = UNIVERSITY_EMAIL.fullmatch(primary) if primary and primary in proven else None
+    apple_user_id = _apple_user_id(data)
     return ClerkUser(
         id=str(data["id"]),
         primary_email=primary,
         proven_emails=tuple(proven),
         uni_id=match.group(1) if match else None,
-        apple_user_id=_apple_user_id(data),
+        apple_user_id=apple_user_id,
+        has_personal_sign_in=apple_user_id is not None
+        or any(not email.endswith("@qu.edu.sa") for email in proven)
+        or _has_personal_google(data),
+    )
+
+
+def _has_personal_google(data: dict[str, Any]) -> bool:
+    """The Website's own test for "Google connected" (``lib/personal-signin-status.ts``)."""
+    return any(
+        account.get("provider") in GOOGLE_PROVIDERS
+        and (account.get("verification") or {}).get("status") == "verified"
+        and not str(account.get("email_address") or "").strip().lower().endswith("@qu.edu.sa")
+        for account in data.get("external_accounts") or []
+        if isinstance(account, dict)
     )
 
 
@@ -106,14 +128,14 @@ def _user_path(user_id: str) -> str:
     return f"/users/{quote(user_id, safe='')}"
 
 
-def _request(method: str, path: str, *, json: Any = None) -> httpx.Response:
+def _request(method: str, path: str, *, json: Any = None, params: Any = None) -> httpx.Response:
     # Keep the key in a variable named ``secret`` (Sentry scrubs it) and don't chain httpx's exception.
     secret = _secret_key()
     try:
         with httpx.Client(
             base_url=CLERK_API_URL, headers={"Authorization": f"Bearer {secret}"}, timeout=TIMEOUT_SECONDS
         ) as client:
-            return client.request(method, path, json=json)
+            return client.request(method, path, json=json, params=params)
     except httpx.HTTPError as exc:
         failure = type(exc).__name__
     logger.error("Clerk %s %s failed: %s", method, path, failure)
@@ -142,6 +164,21 @@ def get_user(user_id: str) -> ClerkUser:
     except (ValueError, KeyError, TypeError, AttributeError):
         logger.error("Clerk answered with a user object that could not be read, for %s", user_id)
     raise ClerkUnavailable()
+
+
+def get_users(user_ids: list[str]) -> dict[str, ClerkUser]:
+    """Many users at once, by id. An id Clerk no longer has is left out."""
+    users: dict[str, ClerkUser] = {}
+    for start in range(0, len(user_ids), USERS_PER_REQUEST):
+        ids = user_ids[start : start + USERS_PER_REQUEST]
+        response = _request("GET", "/users", params={"user_id": ids, "limit": len(ids)})
+        _raise_for_status(response, "read users", f"{len(ids)} users")
+        try:
+            users.update((user.id, user) for user in map(parse_user, response.json()))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            logger.error("Clerk answered with a list of users that could not be read")
+            raise ClerkUnavailable() from None
+    return users
 
 
 def update_public_metadata(user_id: str, metadata: dict[str, Any]) -> bool:

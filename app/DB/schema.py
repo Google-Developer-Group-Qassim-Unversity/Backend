@@ -2920,3 +2920,39 @@ class ProjectVisits(Base):
     project_id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True)
     day: Mapped[datetime.date] = mapped_column(Date, primary_key=True)
     visits: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+
+
+class AutomaticEmails(Base):
+    """An email the backend sends by itself every day, and whether it is on. The migration adds the row, off."""
+
+    __tablename__ = "automatic_emails"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["changed_by"], ["members.id"], name="fk_automatic_emails_changed_by", ondelete="SET NULL"
+        ),
+        Index("fk_automatic_emails_changed_by", "changed_by"),
+    )
+
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
+    # Who last turned it on or off, and when (naive UTC). Its sends are logged under their name.
+    changed_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    changed_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # The last day (Riyadh) a worker took the run.
+    last_run_on: Mapped[Optional[datetime.date]] = mapped_column(Date)
+
+
+class ExpiryReminders(Base):
+    """A member's first, second or third "connect a personal Google account" email. The unique key is why no
+    reminder is ever sent twice: the row is written before the email goes out."""
+
+    __tablename__ = "expiry_reminders"
+    __table_args__ = (
+        ForeignKeyConstraint(["member_id"], ["members.id"], name="fk_expiry_reminders_member", ondelete="CASCADE"),
+        Index("uq_expiry_reminders_member_number", "member_id", "number", unique=True),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    member_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    number: Mapped[int] = mapped_column(TINYINT, nullable=False)
+    sent_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)  # naive UTC

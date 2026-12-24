@@ -14,7 +14,8 @@ it once by hand: ``POST /pipeline/sweep``.
 
 The first sweep of each day (in Riyadh) also renews the Google Forms watches
 (``app/services/form_watches.py``), which has nothing to do with the pipeline
-but needs the same timer.
+but needs the same timer. So does the account expiry reminder
+(``app/services/expiry_reminders.py``), which takes its own daily run.
 """
 
 import asyncio
@@ -42,6 +43,7 @@ from app.DB.schema import (
 from app.services import event_pipeline
 from app.services import pipeline_event
 from app.services import event_pipeline_clock as clock
+from app.services import expiry_reminders
 from app.services import form_watches
 from app.services import pipeline_calendar
 from app.services import pipeline_history as history
@@ -288,6 +290,10 @@ async def sweep_forever() -> None:
             raise
         except Exception:
             logger.exception("Pipeline sweep failed")
+        try:
+            await expiry_reminders.run_if_due()
+        except Exception:
+            logger.exception("The account expiry reminder's run failed")
         # Every worker, whether or not it swept: delivery claims its own rows (FOR UPDATE SKIP LOCKED).
         await push_delivery.kick()
         # Apple Wallet pass update pushes still owed (a retry, or one whose kick never ran), the same way.

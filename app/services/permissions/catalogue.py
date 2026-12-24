@@ -95,6 +95,7 @@ class Perm(StrEnum):
     CACHE_RESET = "cache.reset"
     FORMS_ADMIN = "forms.admin"
     SETTINGS_TEMPLATE_FORM = "settings.template_form"
+    SETTINGS_EXPIRY_REMINDER = "settings.expiry_reminder"
 
 
 @dataclass(frozen=True)
@@ -209,6 +210,9 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.CACHE_RESET: PermInfo("club", "Reset the leaderboard's cache", "تحديث ذاكرة لوحة الصدارة"),
     Perm.FORMS_ADMIN: PermInfo("club", "Maintain Google Forms syncing", "صيانة مزامنة نماذج Google"),
     Perm.SETTINGS_TEMPLATE_FORM: PermInfo("club", "See the form template", "عرض قالب النموذج"),
+    Perm.SETTINGS_EXPIRY_REMINDER: PermInfo(
+        "club", "Turn the account expiry reminder on or off", "تشغيل تذكير انتهاء الحسابات وإيقافه"
+    ),
 }
 
 # Everyone on the current roster has these, with no assignment or grant.

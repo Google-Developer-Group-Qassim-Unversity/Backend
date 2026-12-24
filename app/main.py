@@ -49,6 +49,7 @@ from app.routers import (
     projects,
     recommendations,
     soob_draw,
+    expiry_reminder,
 )
 
 # `event_level=ERROR` is the sentry-sdk default, stated here because it is the
@@ -156,3 +157,4 @@ app.include_router(magazines.router)
 app.include_router(projects.router)
 app.include_router(recommendations.router)
 app.include_router(soob_draw.router)
+app.include_router(expiry_reminder.router)
