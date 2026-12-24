@@ -65,3 +65,11 @@ def refresh_attendance_points_cache() -> None:
         reset_leaderboard_cache(tag="points", timeout=2.0)
     except Exception:
         logger.exception("Attendance points cache reset failed")
+
+
+def refresh_projects_cache() -> None:
+    """The project gallery changed. A hidden or deleted project must not wait out the Website's cache."""
+    try:
+        reset_leaderboard_cache(tag="projects")
+    except Exception:
+        logger.exception("Project gallery cache reset failed")

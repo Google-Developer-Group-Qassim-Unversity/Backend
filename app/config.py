@@ -134,6 +134,10 @@ class Settings(BaseSettings):
     R2_BUCKET_NAME: Optional[str] = None
     R2_PUBLIC_URL: Optional[str] = None
 
+    # Reading a project's README from GitHub (app/services/project_github.py).
+    # Unset: GitHub allows 60 requests an hour from this server instead of 5000.
+    GITHUB_TOKEN: Optional[str] = None
+
     # ------------------------------------------------------------------
     # Wallet
     #
@@ -468,6 +472,10 @@ class Config:
     @property
     def R2_PUBLIC_URL(self) -> str:
         return env_or_except("R2_PUBLIC_URL")
+
+    @property
+    def GITHUB_TOKEN(self) -> Optional[str]:
+        return get_settings().GITHUB_TOKEN
 
     @property
     def SENTRY_DSN(self) -> Optional[str]:

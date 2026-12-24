@@ -83,6 +83,13 @@ class Perm(StrEnum):
     KPI_TARGETS = "kpi.targets"
     # Content
     MAGAZINES_MANAGE = "magazines.manage"
+    # Project gallery
+    PROJECTS_REVIEW = "projects.review"
+    PROJECTS_REVIEW_ALL = "projects.review_all"
+    PROJECTS_HIDE = "projects.hide"
+    PROJECTS_INTAKE = "projects.intake"
+    PROJECTS_FEATURE = "projects.feature"
+    PROJECTS_DELETE = "projects.delete"
     # System
     UPLOADS = "uploads"
     CACHE_RESET = "cache.reset"
@@ -184,6 +191,20 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.KPI_VIEW: PermInfo("club", "See the teams' delivery points", "عرض نقاط تسليم الفرق"),
     Perm.KPI_TARGETS: PermInfo("club", "Set departments' monthly target points", "تحديد نقاط الهدف الشهري للأقسام"),
     Perm.MAGAZINES_MANAGE: PermInfo("club", "Manage club magazines", "إدارة مجلات النادي"),
+    Perm.PROJECTS_REVIEW: PermInfo(
+        "dept", "Review projects from the department's events", "مراجعة مشاريع فعاليات القسم"
+    ),
+    Perm.PROJECTS_REVIEW_ALL: PermInfo("club", "Review projects from every department", "مراجعة مشاريع كل الأقسام"),
+    Perm.PROJECTS_HIDE: PermInfo(
+        "dept", "Hide the department's projects from the gallery", "إخفاء مشاريع القسم من المعرض"
+    ),
+    Perm.PROJECTS_INTAKE: PermInfo(
+        "dept", "Choose which of the department's events take projects", "تحديد فعاليات القسم اللي تستقبل مشاريع"
+    ),
+    Perm.PROJECTS_FEATURE: PermInfo(
+        "club", "Feature projects at the top of the gallery", "تمييز المشاريع في أعلى المعرض"
+    ),
+    Perm.PROJECTS_DELETE: PermInfo("club", "Delete any project", "حذف أي مشروع"),
     Perm.UPLOADS: PermInfo("club", "Upload images and files", "رفع الصور والملفات"),
     Perm.CACHE_RESET: PermInfo("club", "Reset the leaderboard's cache", "تحديث ذاكرة لوحة الصدارة"),
     Perm.FORMS_ADMIN: PermInfo("club", "Maintain Google Forms syncing", "صيانة مزامنة نماذج Google"),

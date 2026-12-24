@@ -25,7 +25,18 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.dialects.mysql import BIGINT, CHAR, DATETIME, INTEGER, LONGTEXT, SMALLINT, TEXT, TINYINT, VARCHAR
+from sqlalchemy.dialects.mysql import (
+    BIGINT,
+    CHAR,
+    DATETIME,
+    INTEGER,
+    LONGTEXT,
+    MEDIUMTEXT,
+    SMALLINT,
+    TEXT,
+    TINYINT,
+    VARCHAR,
+)
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
@@ -2713,3 +2724,199 @@ class PointRequestRecipients(Base):
     request: Mapped["PointRequests"] = relationship("PointRequests", back_populates="recipients")
     member: Mapped[Optional["Members"]] = relationship("Members")
     department: Mapped[Optional["Departments"]] = relationship("Departments")
+
+
+class ProjectStatus(str, enum.Enum):
+    DRAFT = "draft"
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class ProjectType(str, enum.Enum):
+    SOFTWARE = "software"
+    AI = "ai"
+    HARDWARE = "hardware"
+    DESIGN = "design"
+    RESEARCH = "research"
+    OTHER = "other"
+
+
+class ProjectDecision(str, enum.Enum):
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class Projects(Base):
+    """What a member made in a course or bootcamp, reviewed by its department and shown in the public gallery.
+
+    The project outlives its event: ``event_id`` goes null when the event is
+    deleted, and ``event_name`` and ``department_id`` are the copies used then.
+    While the event exists, its own name and department win.
+    """
+
+    __tablename__ = "projects"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_projects_event", ondelete="SET NULL"),
+        ForeignKeyConstraint(["department_id"], ["departments.id"], name="fk_projects_department", ondelete="SET NULL"),
+        ForeignKeyConstraint(["owner_id"], ["members.id"], name="fk_projects_owner", ondelete="RESTRICT"),
+        ForeignKeyConstraint(["hidden_by"], ["members.id"], name="fk_projects_hidden_by", ondelete="SET NULL"),
+        ForeignKeyConstraint(["featured_by"], ["members.id"], name="fk_projects_featured_by", ondelete="SET NULL"),
+        # One project per member per event. Also the index behind fk_projects_event.
+        Index("uq_projects_event_owner", "event_id", "owner_id", unique=True),
+        Index("ix_projects_status_published", "status", "published_at"),
+        Index("fk_projects_department", "department_id"),
+        Index("fk_projects_owner", "owner_id"),
+        Index("fk_projects_hidden_by", "hidden_by"),
+        Index("fk_projects_featured_by", "featured_by"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    event_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    event_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    department_id: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    owner_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    type: Mapped[ProjectType] = mapped_column(
+        Enum(ProjectType, values_callable=lambda cls: [member.value for member in cls]), nullable=False
+    )
+    # The owner's Markdown, untrusted. It only leaves as HTML through app/services/project_content.py.
+    content: Mapped[str] = mapped_column(MEDIUMTEXT, nullable=False)
+    # Its opening as plain text, for the gallery's cards.
+    excerpt: Mapped[str] = mapped_column(String(300), nullable=False, server_default=text("''"))
+    github_url: Mapped[Optional[str]] = mapped_column(String(200))
+    # [{"label": ..., "url": ...}], http and https only.
+    references: Mapped[list] = mapped_column(JSON, nullable=False)
+    status: Mapped[ProjectStatus] = mapped_column(
+        Enum(ProjectStatus, values_callable=lambda cls: [member.value for member in cls]),
+        nullable=False,
+        server_default=text("'draft'"),
+    )
+    # Goes up each time the owner saves, so a reviewer can't approve a version they never saw.
+    version: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False, server_default=text("'1'"))
+    published_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    # The last time the owner changed it after it was published.
+    edited_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    hidden_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    hidden_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    featured_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+    featured_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    created_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP")
+    )
+    updated_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
+    )
+
+    event: Mapped[Optional["Events"]] = relationship("Events")
+    department: Mapped[Optional["Departments"]] = relationship("Departments")
+    owner: Mapped["Members"] = relationship("Members", foreign_keys=[owner_id])
+    teammates: Mapped[list["Members"]] = relationship(
+        "Members", secondary="project_teammates", order_by="Members.id", passive_deletes=True
+    )
+    images: Mapped[list["ProjectImages"]] = relationship(
+        "ProjectImages", order_by="ProjectImages.position", passive_deletes=True, cascade="all, delete-orphan"
+    )
+    rounds: Mapped[list["ProjectReviews"]] = relationship(
+        "ProjectReviews", order_by="ProjectReviews.round", passive_deletes=True, cascade="all, delete-orphan"
+    )
+
+
+class ProjectTeammates(Base):
+    """Someone who made the project with its owner. They were registered for the same event."""
+
+    __tablename__ = "project_teammates"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id"], ["projects.id"], name="fk_project_teammates_project", ondelete="CASCADE"),
+        ForeignKeyConstraint(["member_id"], ["members.id"], name="fk_project_teammates_member", ondelete="CASCADE"),
+        Index("fk_project_teammates_member", "member_id"),
+    )
+
+    project_id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True)
+    member_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True, autoincrement=False)
+
+
+class ProjectImages(Base):
+    """A picture of the project in our storage. ``position`` is null until the owner saves the project with it."""
+
+    __tablename__ = "project_images"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id"], ["projects.id"], name="fk_project_images_project", ondelete="CASCADE"),
+        Index("fk_project_images_project", "project_id"),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    position: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    width: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    height: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+
+
+class ProjectReviews(Base):
+    """One trip through review: a submission, and the decision on it once there is one."""
+
+    __tablename__ = "project_reviews"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id"], ["projects.id"], name="fk_project_reviews_project", ondelete="CASCADE"),
+        ForeignKeyConstraint(["decided_by"], ["members.id"], name="fk_project_reviews_decided_by", ondelete="SET NULL"),
+        Index("uq_project_reviews_project_round", "project_id", "round", unique=True),
+        Index("fk_project_reviews_decided_by", "decided_by"),
+        CheckConstraint(
+            "decision IS NULL OR decision <> 'rejected' OR reason IS NOT NULL", name="ck_project_reviews_reason"
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True, default=new_id)
+    project_id: Mapped[str] = mapped_column(UUID_CHAR, nullable=False)
+    round: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+    submitted_at: Mapped[datetime.datetime] = mapped_column(DateTime, nullable=False)
+    decision: Mapped[Optional[ProjectDecision]] = mapped_column(
+        Enum(ProjectDecision, values_callable=lambda cls: [member.value for member in cls])
+    )
+    reason: Mapped[Optional[str]] = mapped_column(TEXT)
+    decided_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    decided_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+
+    decider: Mapped[Optional["Members"]] = relationship("Members")
+
+
+class ProjectEventSettings(Base):
+    """A department's own answer to "does this event take projects?". Without a row, courses and bootcamps do."""
+
+    __tablename__ = "project_event_settings"
+    __table_args__ = (
+        ForeignKeyConstraint(["event_id"], ["events.id"], name="fk_project_event_settings_event", ondelete="CASCADE"),
+        ForeignKeyConstraint(
+            ["changed_by"], ["members.id"], name="fk_project_event_settings_changed_by", ondelete="SET NULL"
+        ),
+        Index("fk_project_event_settings_changed_by", "changed_by"),
+    )
+
+    event_id: Mapped[int] = mapped_column(INTEGER(unsigned=True), primary_key=True, autoincrement=False)
+    accepts_projects: Mapped[int] = mapped_column(TINYINT(1), nullable=False)
+    changed_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    changed_at: Mapped[datetime.datetime] = mapped_column(
+        DateTime, nullable=False, server_default=text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
+    )
+
+
+class GalleryVisits(Base):
+    """How many times the gallery was opened on a day (Riyadh). A browser counts once per visit to the site."""
+
+    __tablename__ = "gallery_visits"
+
+    day: Mapped[datetime.date] = mapped_column(Date, primary_key=True)
+    visits: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
+
+
+class ProjectVisits(Base):
+    """The same for one project's page."""
+
+    __tablename__ = "project_visits"
+    __table_args__ = (
+        ForeignKeyConstraint(["project_id"], ["projects.id"], name="fk_project_visits_project", ondelete="CASCADE"),
+    )
+
+    project_id: Mapped[str] = mapped_column(UUID_CHAR, primary_key=True)
+    day: Mapped[datetime.date] = mapped_column(Date, primary_key=True)
+    visits: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)

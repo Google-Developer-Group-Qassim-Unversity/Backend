@@ -7,7 +7,9 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.clients import get_r2_client
 from app.DB import members as member_queries
+from app.DB import projects as project_queries
 from app.DB.schema import MemberProfiles, Members, MembersGender
 from app.DB.wallet import update_member_profile
 from app.exceptions import (
@@ -22,7 +24,7 @@ from app.helpers import identify_actor
 from app.leaderboard_cache import refresh_member_names_cache
 from app.routers.member_account_models import MAX_EMAIL_LENGTH, MemberOnboardingRequest
 from app.routers.models import Member_model
-from app.services import apple_signin, clerk_api
+from app.services import apple_signin, clerk_api, project_images
 from app.services.clerk_api import ClerkUser
 from app.services.permissions.access import resolve_access
 
@@ -206,17 +208,22 @@ def delete_account(
     """
     user = clerk_api.get_user(clerk_user_id)
     member = member_queries.lock_member_by_clerk_user_id_or_none(session, clerk_user_id)
+    project_files: list[str] = []
     if member is not None:
         identify_actor(member)
         if not _carries_proven_identity(user, member):
             raise AccountRecordNotProven(member.id)
         if resolve_access(session, member).is_staff:
             raise StaffAccountDeletion(member.id)
+        # Their unpublished projects go with the account, and the pictures with them.
+        project_files = [project_images.key(i) for i in project_queries.get_unpublished_images(session, member.id)]
         member_queries.anonymize_member(session, member)
     # Also when there was no record: it ends the transaction, and the lock, before Clerk is called.
     session.commit()
     if member is not None:
         logger.info("Member %s deleted their account", member.id)
+    if project_files:
+        project_images.delete(get_r2_client(), project_files)
 
     try:
         if not clerk_api.delete_user(clerk_user_id):

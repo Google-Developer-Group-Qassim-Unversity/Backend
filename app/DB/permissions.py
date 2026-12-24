@@ -186,3 +186,33 @@ def create_grant(
     session.flush()
     session.refresh(grant)
     return grant
+
+
+def get_department_holders(session: Session, semester_id: str, department_id: int, permission: str) -> set[int]:
+    """The members who hold ``permission`` for this department: its leaders and VPs if they have it, and grants."""
+    holders = set(
+        session.scalars(
+            select(PermissionGrants.member_id).where(
+                PermissionGrants.semester_id == semester_id,
+                PermissionGrants.department_id == department_id,
+                PermissionGrants.permission == permission,
+                PermissionGrants.revoked_at.is_(None),
+            )
+        ).all()
+    )
+    officers = get_shared_permissions(session) | get_department_permissions(session, {department_id}).get(
+        department_id, set()
+    )
+    if permission in officers:
+        holders |= set(
+            session.scalars(
+                select(ClubMemberships.member_id)
+                .join(ClubRoles, ClubRoles.id == ClubMemberships.role_id)
+                .where(
+                    ClubMemberships.semester_id == semester_id,
+                    ClubMemberships.department_id == department_id,
+                    ClubRoles.key.in_(("leader", "vp")),
+                )
+            ).all()
+        )
+    return holders
