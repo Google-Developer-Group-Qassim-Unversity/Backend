@@ -64,17 +64,17 @@ def now(monkeypatch):
 
 @pytest.fixture
 def club(db_session, client, now):
-    db_session.add(
-        Semesters(
-            term=SemesterTerm.FIRST,
-            hijri_year=1452,
-            academic_year_start=2030,
-            start_date=datetime(2030, 8, 25).date(),
-            end_date=datetime(2031, 1, 5).date(),
-        )
+    club = Club(db_session, client)
+    club.current = Semesters(
+        term=SemesterTerm.FIRST,
+        hijri_year=1452,
+        academic_year_start=2030,
+        start_date=datetime(2030, 8, 25).date(),
+        end_date=datetime(2031, 1, 5).date(),
     )
+    db_session.add(club.current)
     db_session.flush()
-    return Club(db_session, client)
+    return club
 
 
 @pytest.fixture
@@ -308,7 +308,7 @@ def test_the_number_is_unknown_when_clerk_is_down(club, student, outbound):
 
 def test_the_switch_needs_its_permission(club):
     department = club.department("Expiry")
-    leader = club.join(club.person(), department, "leader", semester=app.semesters.current_semester(club.session))
+    leader = club.join(club.person(), department, "leader")
     assert club.sign_in(leader).get("/expiry-reminder").status_code == 403
     club.department_permission(department, Perm.SETTINGS_EXPIRY_REMINDER)
     assert club.sign_in(leader).get("/expiry-reminder").status_code == 200
