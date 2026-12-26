@@ -94,6 +94,15 @@ class IncompleteRequest(KnownHttpException):
         )
 
 
+class EventHasNoPoints(KnownHttpException):
+    """Some older events were saved without a department or without what they pay: there is nothing to show or adjust."""
+
+    code = "event_has_no_points"
+
+    def __init__(self):
+        super().__init__(status_code=409, detail="This event was saved without points or without a department")
+
+
 class DataIntegrityError(HTTPException):
     """Exception raised when a data integrity violation is detected.
     (basically raise whenver somethign that should NEVER happen, happens.)

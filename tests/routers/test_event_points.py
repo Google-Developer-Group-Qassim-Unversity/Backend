@@ -134,3 +134,16 @@ def test_points_not_found(admin_client):
         ).status_code
         == 404
     )
+
+
+def test_an_older_event_without_points_says_so(admin_client, db_session, seed_refs):
+    """61 production events were saved without a department or without what they pay. Opening one was a 500."""
+    event_id = create_event(admin_client, seed_refs)
+    db_session.get(Events, event_id).department_id = None
+    db_session.flush()
+    url = f"/events/{event_id}/points"
+    for response in (
+        admin_client.get(url),
+        admin_client.put(url, json={"student_adjustment": 1, "department_adjustment": 1}),
+    ):
+        assert (response.status_code, response.json()["code"]) == (409, "event_has_no_points")
