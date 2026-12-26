@@ -3,6 +3,8 @@
 Only adds tables. Leaders and VPs get to review and hide their department's projects and choose which
 of its events take them; the club-wide permissions stay with super admins until one is granted.
 
+Tables left by an upgrade that was cut off halfway are made again: nothing has written to them yet.
+
 Revision ID: e3f4a5b6c7d9
 Revises: d2e3f4a5b6c8
 Create Date: 2026-12-24 18:00:00.000000
@@ -26,9 +28,21 @@ TOUCHED = sa.text("CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP")
 
 SEEDED = ("projects.review", "projects.hide", "projects.intake")
 PERMISSIONS = (*SEEDED, "projects.review_all", "projects.feature", "projects.delete")
+# In the order they can be dropped.
+TABLES = (
+    "project_visits",
+    "gallery_visits",
+    "project_event_settings",
+    "project_reviews",
+    "project_images",
+    "project_teammates",
+    "projects",
+)
 
 
 def upgrade() -> None:
+    for table in TABLES:
+        op.drop_table(table, if_exists=True)
     op.create_table(
         "projects",
         sa.Column("id", UUID_CHAR, primary_key=True),
@@ -150,13 +164,5 @@ def downgrade() -> None:
             ),
             {"permissions": list(PERMISSIONS)},
         )
-    for table in (
-        "project_visits",
-        "gallery_visits",
-        "project_event_settings",
-        "project_reviews",
-        "project_images",
-        "project_teammates",
-        "projects",
-    ):
+    for table in TABLES:
         op.drop_table(table)
