@@ -159,7 +159,9 @@ def test_an_upgrade_cut_off_halfway_finishes_when_run_again(scratch):
     try:
         for cut_at in (
             "ALTER TABLE event_requests MODIFY",
-            "ALTER TABLE booking_exceptions MODIFY",
+            "ALTER TABLE booking_exceptions DROP CHECK",
+            "ALTER TABLE booking_exceptions DROP COLUMN start_date",
+            "ALTER TABLE booking_exceptions DROP COLUMN end_date",
             "UPDATE alembic_version SET version_num='d2e3f4a5b6c8'",
             "CREATE TABLE project_images",
             "UPDATE alembic_version SET version_num='e3f4a5b6c7d9'",
@@ -180,3 +182,17 @@ def test_an_upgrade_cut_off_halfway_finishes_when_run_again(scratch):
         assert conn.execute(text("SELECT name, enabled FROM automatic_emails")).tuples().all() == [
             ("account-expiry", 0)
         ]
+
+
+def test_days_given_up_between_two_tries_stay_given_up(scratch):
+    """The first try filled ``dates`` and was cut off; the old release, running again, then cancelled a request."""
+    engine, config = scratch
+    with engine.begin() as conn:
+        seed(conn)
+        conn.execute(text("ALTER TABLE event_requests ADD COLUMN dates JSON"))
+        conn.execute(text("UPDATE event_requests SET dates = JSON_ARRAY('2026-07-20') WHERE id = :id"), {"id": RANGE})
+        conn.execute(text("UPDATE event_requests SET start_date = NULL, end_date = NULL WHERE id = :id"), {"id": RANGE})
+    command.upgrade(config, AFTER)
+    with engine.begin() as conn:
+        row = conn.execute(text("SELECT dates, start_date FROM event_requests WHERE id = :id"), {"id": RANGE}).one()
+        assert tuple(row) == (None, None)
