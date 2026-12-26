@@ -262,3 +262,11 @@ def test_a_longer_semester_does_not_take_more_queries(client: TestClient, db_ses
     with count_reads(db_session) as every_month:
         assert len(client.get("/points/monthly").json()["breakdown"]) > 1
     assert len(every_month) == len(one_month)
+
+
+def test_a_month_in_arabic_digits_is_the_same_month(client: TestClient, db_session: Session, seed_refs):
+    _seed_monthly_points(db_session, seed_refs)
+    latin = client.get("/points/monthly?month=2026-07").json()["breakdown"][0]
+    arabic = client.get("/points/monthly", params={"month": "٢٠٢٦-07"}).json()["breakdown"][0]
+    assert latin["top_members"]
+    assert arabic == {**latin, "month": "٢٠٢٦-07"}

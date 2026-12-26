@@ -339,14 +339,15 @@ _DEPARTMENTS_BY_MONTH = f"""{
 
 
 def _in_months(session: Session, query: str, semester_id: str, months: list[str]) -> dict[str, list[dict]]:
-    by_month: dict[str, list[dict]] = {month: [] for month in months}
-    if months:
-        params = {"semester_id": semester_id, "start": _month_bounds(months[0])[0], "end": _month_bounds(months[-1])[1]}
-        for row in session.execute(text(query), params):
-            item = dict(row._mapping)
-            year, month = divmod(item.pop("month"), 100)
-            by_month[f"{year:04d}-{month:02d}"].append(item)
-    return by_month
+    if not months:
+        return {}
+    # Matched as numbers: a caller may write the month in Arabic digits, and gets it back as written.
+    by_number: dict[int, list[dict]] = {int(month.replace("-", "")): [] for month in months}
+    params = {"semester_id": semester_id, "start": _month_bounds(months[0])[0], "end": _month_bounds(months[-1])[1]}
+    for row in session.execute(text(query), params):
+        item = dict(row._mapping)
+        by_number[item.pop("month")].append(item)
+    return dict(zip(months, by_number.values(), strict=True))
 
 
 def get_members_points_by_month(session: Session, semester_id: str, months: list[str]) -> dict[str, list[dict]]:
