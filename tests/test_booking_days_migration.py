@@ -6,8 +6,8 @@ from datetime import date, datetime
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Engine, make_url
 
 from app.DB.main import _build_connect_args
 from tests.conftest import _drill_server_root
@@ -142,3 +142,57 @@ def test_a_row_with_half_a_range_stops_it(scratch):
         conn.execute(text("UPDATE event_requests SET end_date = NULL WHERE id = :id"), {"id": RANGE})
     with pytest.raises(RuntimeError, match=RANGE):
         command.upgrade(config, AFTER)
+
+
+def test_an_upgrade_cut_off_halfway_finishes_when_run_again(scratch):
+    """The database is reached over the internet and MySQL can't roll a DDL back: the next deploy must pick it up."""
+    engine, config = scratch
+    with engine.begin() as conn:
+        seed(conn)
+    cut_at = ""
+
+    def drop_connection(_conn, _cursor, statement, *_):
+        if cut_at in " ".join(statement.split()):
+            raise ConnectionError("Lost connection to MySQL server during query")
+
+    event.listen(Engine, "before_cursor_execute", drop_connection)
+    try:
+        for cut_at in (
+            "ALTER TABLE event_requests MODIFY",
+            "ALTER TABLE booking_exceptions DROP CHECK",
+            "ALTER TABLE booking_exceptions DROP COLUMN start_date",
+            "ALTER TABLE booking_exceptions DROP COLUMN end_date",
+            "UPDATE alembic_version SET version_num='d2e3f4a5b6c8'",
+            "CREATE TABLE project_images",
+            "UPDATE alembic_version SET version_num='e3f4a5b6c7d9'",
+            "UPDATE alembic_version SET version_num='f4a5b6c7d8ea'",
+        ):
+            with pytest.raises(ConnectionError):
+                command.upgrade(config, "f4a5b6c7d8ea")
+    finally:
+        event.remove(Engine, "before_cursor_execute", drop_connection)
+    command.upgrade(config, "f4a5b6c7d8ea")
+
+    with engine.begin() as conn:
+        dates = dict(conn.execute(text("SELECT id, dates FROM event_requests WHERE dates IS NOT NULL")).tuples().all())
+        assert json.loads(dates[GAPPED]) == ["2026-07-05", "2026-07-08"]
+        assert json.loads(dates[RANGE]) == ["2026-07-20", "2026-07-21", "2026-07-22"]
+        late = json.loads(conn.execute(text("SELECT dates FROM booking_exceptions")).scalar_one())
+        assert late == ["2026-07-02", "2026-07-03"]
+        assert conn.execute(text("SELECT name, enabled FROM automatic_emails")).tuples().all() == [
+            ("account-expiry", 0)
+        ]
+
+
+def test_days_given_up_between_two_tries_stay_given_up(scratch):
+    """The first try filled ``dates`` and was cut off; the old release, running again, then cancelled a request."""
+    engine, config = scratch
+    with engine.begin() as conn:
+        seed(conn)
+        conn.execute(text("ALTER TABLE event_requests ADD COLUMN dates JSON"))
+        conn.execute(text("UPDATE event_requests SET dates = JSON_ARRAY('2026-07-20') WHERE id = :id"), {"id": RANGE})
+        conn.execute(text("UPDATE event_requests SET start_date = NULL, end_date = NULL WHERE id = :id"), {"id": RANGE})
+    command.upgrade(config, AFTER)
+    with engine.begin() as conn:
+        row = conn.execute(text("SELECT dates, start_date FROM event_requests WHERE id = :id"), {"id": RANGE}).one()
+        assert tuple(row) == (None, None)

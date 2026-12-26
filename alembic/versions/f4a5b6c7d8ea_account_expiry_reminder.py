@@ -1,6 +1,7 @@
 """Add the account expiry reminder (GDG-51), switched off.
 
 Only adds tables: the switch, and which reminders each member already got.
+Tables left by an upgrade that was cut off halfway are made again: nothing has written to them yet.
 
 Revision ID: f4a5b6c7d8ea
 Revises: e3f4a5b6c7d9
@@ -22,6 +23,8 @@ ID = mysql.INTEGER(unsigned=True)
 
 
 def upgrade() -> None:
+    op.drop_table("expiry_reminders", if_exists=True)
+    op.drop_table("automatic_emails", if_exists=True)
     op.create_table(
         "automatic_emails",
         sa.Column("name", sa.String(32), primary_key=True),

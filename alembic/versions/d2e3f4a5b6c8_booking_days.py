@@ -7,6 +7,9 @@ Every booking gets each day from its start to its end, which is what it meant. T
 published request whose event was edited to separate days: it held the days between as well, and now holds
 the event's own.
 
+MySQL commits every ALTER on its own, so an upgrade cut off halfway leaves some of it done. Running it again
+finishes it: each step first looks at whether it is there already.
+
 Revision ID: d2e3f4a5b6c8
 Revises: c1d2e3f4a5b7
 Create Date: 2026-12-24 17:00:00.000000
@@ -35,8 +38,20 @@ def _between(first: date, last: date) -> list[str]:
     return [(first + timedelta(days=i)).isoformat() for i in range((last - first).days + 1)]
 
 
-def _check(conn) -> None:
-    for table in TABLES:
+def _columns(conn, table: str) -> dict[str, dict]:
+    return {column["name"]: column for column in sa.inspect(conn).get_columns(table)}
+
+
+def _to_move(conn) -> list[str]:
+    """The tables whose first and last day are still what a booking is made of."""
+    columns = {table: _columns(conn, table) for table in TABLES}
+    return [
+        table for table in TABLES if "start_date" in columns[table] and "computed" not in columns[table]["start_date"]
+    ]
+
+
+def _check(conn, tables: list[str]) -> None:
+    for table in tables:
         bad = (
             conn.execute(
                 sa.text(
@@ -68,6 +83,8 @@ def _only(modes: dict | None, days: list[str]) -> dict | None:
 
 
 def _fill_requests(conn) -> None:
+    # After an upgrade cut off halfway the old release runs again, and may have taken a request off its days.
+    conn.execute(sa.text("UPDATE event_requests SET dates = NULL, updated_at = updated_at WHERE start_date IS NULL"))
     event_days = _event_days(conn)
     rows = conn.execute(
         sa.text("SELECT id, start_date, end_date, event_id, day_modes FROM event_requests WHERE start_date IS NOT NULL")
@@ -122,21 +139,29 @@ def _fill_exceptions(conn) -> None:
 
 def upgrade() -> None:
     conn = op.get_bind()
-    _check(conn)
+    to_move = _to_move(conn)
+    _check(conn, to_move)
 
-    op.add_column("event_requests", sa.Column("dates", sa.JSON(), nullable=True))
-    _fill_requests(conn)
-    op.execute(
-        f"ALTER TABLE event_requests MODIFY start_date DATE GENERATED ALWAYS AS ({FIRST}) STORED, "
-        f"MODIFY end_date DATE GENERATED ALWAYS AS ({LAST}) STORED"
-    )
+    if "event_requests" in to_move:
+        if "dates" not in _columns(conn, "event_requests"):
+            op.add_column("event_requests", sa.Column("dates", sa.JSON(), nullable=True))
+        _fill_requests(conn)
+        op.execute(
+            f"ALTER TABLE event_requests MODIFY start_date DATE GENERATED ALWAYS AS ({FIRST}) STORED, "
+            f"MODIFY end_date DATE GENERATED ALWAYS AS ({LAST}) STORED"
+        )
 
-    op.add_column("booking_exceptions", sa.Column("dates", sa.JSON(), nullable=True))
-    _fill_exceptions(conn)
-    op.execute("ALTER TABLE booking_exceptions MODIFY dates JSON NOT NULL")
-    op.drop_constraint("ck_booking_exceptions_dates", "booking_exceptions", type_="check")
-    op.drop_column("booking_exceptions", "start_date")
-    op.drop_column("booking_exceptions", "end_date")
+    if "booking_exceptions" in to_move:
+        if "dates" not in _columns(conn, "booking_exceptions"):
+            op.add_column("booking_exceptions", sa.Column("dates", sa.JSON(), nullable=True))
+        _fill_exceptions(conn)
+        op.execute("ALTER TABLE booking_exceptions MODIFY dates JSON NOT NULL")
+        checks = {check["name"] for check in sa.inspect(conn).get_check_constraints("booking_exceptions")}
+        if "ck_booking_exceptions_dates" in checks:
+            op.drop_constraint("ck_booking_exceptions_dates", "booking_exceptions", type_="check")
+        op.drop_column("booking_exceptions", "start_date")
+    if "end_date" in _columns(conn, "booking_exceptions"):
+        op.drop_column("booking_exceptions", "end_date")
 
 
 def downgrade() -> None:
