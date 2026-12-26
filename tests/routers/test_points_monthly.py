@@ -1,20 +1,27 @@
 """Tests for monthly best members and departments endpoints (GDG-42)."""
 
-from datetime import datetime
+import random
+from datetime import datetime, timedelta
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
+from app.DB import points as points_queries
 from app.DB.schema import (
     Bonuses,
     BonusGrantRecipients,
     BonusGrants,
     BonusRecipientType,
+    Departments,
+    DepartmentsType,
     Events,
     EventsLocationType,
     EventsStatus,
+    Members,
+    MembersGender,
+    SemesterDepartments,
 )
-from tests.utils import assert_2xx, semester_id_on
+from tests.utils import assert_2xx, count_reads, semester_id_on
 from tests.event_support import attend, days, pay, pay_department
 
 
@@ -149,3 +156,109 @@ def test_invalid_month_format_returns_422(client: TestClient):
     assert client.get("/points/monthly?month=2026-13").status_code == 422
     assert client.get("/points/members/total?month=not-a-month").status_code == 422
     assert client.get("/points/departments/total?month=2026-00").status_code == 422
+
+
+def seed_random_points(
+    db_session: Session, seed_refs, *, members: int = 30, events: int = 40, per_event: int = 8
+) -> str:
+    """A semester and its neighbours with everything the monthly totals must tell apart, the same every time."""
+    pick = random.Random(42)
+    semester_id = semester_id_on(db_session, "2026-06-29")
+    other_semester_id = semester_id_on(db_session, "2026-03-01")
+    assert other_semester_id != semester_id
+    people = [
+        Members(
+            name=f"Member {n}",
+            public_name=pick.choice(["", f"Public {n}"]),
+            gender=MembersGender.MALE,
+            deleted_at=datetime(2026, 7, 1) if n % 7 == 0 else None,
+        )
+        for n in range(members)
+    ]
+    departments = [
+        Departments(
+            name=f"Department {n}",
+            ar_name=f"قسم {n}",
+            type=pick.choice(list(DepartmentsType)),
+            show_in_leaderboard=int(n % 4 != 0),
+        )
+        for n in range(9)
+    ]
+    db_session.add_all([*people, *departments])
+    db_session.flush()
+    for department in departments[::2]:
+        db_session.add(SemesterDepartments(semester_id=semester_id, department_id=department.id, name="Old name"))
+
+    # From before the semester to after it, on month edges too, one to three days long.
+    first = datetime(2026, 5, 25)
+    saved: list[Events] = []
+    for n in range(events):
+        start = first + timedelta(days=pick.randrange(0, 110), hours=pick.choice([0, 10, 23]))
+        event = Events(
+            name=f"Event {n}",
+            location_type=EventsLocationType.ONLINE,
+            location="Meet",
+            days=days(start, start + timedelta(days=pick.randrange(3), minutes=59)),
+            status=EventsStatus.DRAFT if n % 9 == 0 else EventsStatus.PUBLISHED,
+            semester_id=other_semester_id if n % 10 == 0 else semester_id,
+        )
+        db_session.add(event)
+        db_session.flush()
+        # Few different prices, so totals tie; some are zero or negative.
+        pay(db_session, event, seed_refs.member_action, points=5, adjustment=pick.choice([0, 0, 5, -5, -8]))
+        pay_department(
+            db_session, event, seed_refs.dept_action, pick.choice(departments).id, adjustment=pick.choice([0, -10, 5])
+        )
+        for person in pick.sample(people, per_event):
+            attend(db_session, event, person.id, day=pick.randint(1, len(event.days)))
+        saved.append(event)
+
+    for n in range(events // 2):
+        event = pick.choice(saved) if n % 2 else None
+        bonus = Bonuses(
+            title=f"Bonus {n}",
+            event_id=event.id if event else None,
+            semester_id=semester_id,
+            given_at=first + timedelta(days=pick.randrange(0, 110)),
+            is_public=pick.choice([0, 1]),
+            legacy_status=pick.choice([EventsStatus.PUBLISHED, EventsStatus.DRAFT]),
+        )
+        db_session.add(bonus)
+        db_session.flush()
+        for kind in (BonusRecipientType.MEMBER, BonusRecipientType.DEPARTMENT):
+            grant = BonusGrants(bonus_id=bonus.id, recipient_type=kind, points=pick.choice([5, 10, -5, -20]))
+            db_session.add(grant)
+            db_session.flush()
+            for owner in pick.sample(people if kind is BonusRecipientType.MEMBER else departments, 3):
+                key = "member_id" if kind is BonusRecipientType.MEMBER else "department_id"
+                db_session.add(
+                    BonusGrantRecipients(bonus_grant_id=grant.id, given_at=bonus.given_at, **{key: owner.id})
+                )
+    db_session.commit()
+    return semester_id
+
+
+def test_all_months_together_equal_each_month_alone(client: TestClient, db_session: Session, seed_refs):
+    semester_id = seed_random_points(db_session, seed_refs)
+    months = client.get("/points/monthly").json()["months"]
+    assert len(months) > 1
+
+    for together, alone in (
+        (points_queries.get_members_points_by_month, points_queries.get_members_points_semester),
+        (points_queries.get_departments_points_by_month, points_queries.get_departments_points_semester),
+    ):
+        expected = {
+            month: [row for row in alone(db_session, semester_id, month=month) if row["total_points"] > 0]
+            for month in months
+        }
+        assert any(expected.values())
+        assert together(db_session, semester_id, months) == expected
+
+
+def test_a_longer_semester_does_not_take_more_queries(client: TestClient, db_session: Session, seed_refs):
+    _seed_monthly_points(db_session, seed_refs)
+    with count_reads(db_session) as one_month:
+        assert len(client.get("/points/monthly?month=2026-07").json()["breakdown"]) == 1
+    with count_reads(db_session) as every_month:
+        assert len(client.get("/points/monthly").json()["breakdown"]) > 1
+    assert len(every_month) == len(one_month)

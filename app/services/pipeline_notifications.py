@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from fastapi import BackgroundTasks
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.config import config
 from app.DB import club_structure as club_queries
@@ -219,7 +219,8 @@ def list_for(
     total = session.scalar(select(func.count()).select_from(statement.subquery())) or 0
     unread_count = session.scalar(select(func.count()).select_from(unread.subquery())) or 0
     rows = session.scalars(
-        statement.order_by(PipelineNotifications.created_at.desc(), PipelineNotifications.id.desc())
+        statement.options(selectinload(PipelineNotifications.department), selectinload(PipelineNotifications.request))
+        .order_by(PipelineNotifications.created_at.desc(), PipelineNotifications.id.desc())
         .limit(limit)
         .offset(offset)
     ).all()

@@ -263,6 +263,102 @@ def get_departments_points_semester(session: Session, semester_id: str, *, month
     return [dict(row._mapping) for row in result]
 
 
+def _by_month_query(owner: str, event_points: str) -> str:
+    """``by_month``: what each ``owner`` (``member_id`` or ``department_id``) earned in each month, as 202609."""
+    return f"""
+        WITH {_EVENT_SPANS.strip()},
+        earned AS (
+            {event_points}
+            JOIN event_spans span ON span.event_id = e.id
+            WHERE e.semester_id = :semester_id AND e.status = 'published'
+              AND span.start_datetime >= :start AND span.start_datetime < :end
+            UNION ALL
+            SELECT bgr.{owner}, COALESCE(span.start_datetime, b.given_at), bg.points
+            FROM bonus_grant_recipients bgr
+            JOIN bonus_grants bg ON bg.id = bgr.bonus_grant_id
+            JOIN bonuses b ON b.id = bg.bonus_id
+            LEFT JOIN events e ON e.id = b.event_id
+            LEFT JOIN event_spans span ON span.event_id = e.id
+            WHERE COALESCE(e.semester_id, b.semester_id) = :semester_id
+              AND COALESCE(e.status, b.legacy_status) = 'published'
+              AND COALESCE(span.start_datetime, b.given_at) >= :start
+              AND COALESCE(span.start_datetime, b.given_at) < :end
+        ),
+        by_month AS (
+            SELECT owner_id, EXTRACT(YEAR_MONTH FROM earned_at) AS month, SUM(pts) AS total_points
+            FROM earned
+            WHERE owner_id IS NOT NULL
+            GROUP BY owner_id, month
+            HAVING total_points > 0
+        )"""
+
+
+_MEMBERS_BY_MONTH = f"""{
+    _by_month_query(
+        "member_id",
+        """SELECT a.member_id AS owner_id, span.start_datetime AS earned_at, ep.base_points + ep.adjustment AS pts
+            FROM attendances a
+            JOIN event_days d ON d.id = a.event_day_id
+            JOIN events e ON e.id = d.event_id
+            JOIN event_points ep ON ep.event_id = e.id AND ep.recipient = 'attendee'""",
+    )
+}
+        SELECT
+            bm.month,
+            m.id AS member_id,
+            COALESCE(NULLIF(m.public_name, ''), 'Member') AS member_name,
+            bm.total_points
+        FROM by_month bm
+        JOIN members m ON m.id = bm.owner_id
+        WHERE m.deleted_at IS NULL
+        ORDER BY bm.total_points DESC, m.id ASC
+    """
+
+_DEPARTMENTS_BY_MONTH = f"""{
+    _by_month_query(
+        "department_id",
+        """SELECT e.department_id AS owner_id, span.start_datetime AS earned_at, ep.base_points + ep.adjustment AS pts
+            FROM events e
+            JOIN event_days d ON d.event_id = e.id
+            JOIN event_points ep ON ep.event_id = e.id AND ep.recipient = 'department'""",
+    )
+}
+        SELECT
+            bm.month,
+            d.id AS department_id,
+            COALESCE(sd.name, d.name) AS department_name,
+            d.type AS department_type,
+            COALESCE(sd.ar_name, d.ar_name) AS ar_department_name,
+            bm.total_points
+        FROM by_month bm
+        JOIN departments d ON d.id = bm.owner_id
+        LEFT JOIN semester_departments sd ON sd.department_id = d.id AND sd.semester_id = :semester_id
+        WHERE d.show_in_leaderboard = 1
+        ORDER BY bm.total_points DESC, d.id ASC
+    """
+
+
+def _in_months(session: Session, query: str, semester_id: str, months: list[str]) -> dict[str, list[dict]]:
+    by_month: dict[str, list[dict]] = {month: [] for month in months}
+    if months:
+        params = {"semester_id": semester_id, "start": _month_bounds(months[0])[0], "end": _month_bounds(months[-1])[1]}
+        for row in session.execute(text(query), params):
+            item = dict(row._mapping)
+            year, month = divmod(item.pop("month"), 100)
+            by_month[f"{year:04d}-{month:02d}"].append(item)
+    return by_month
+
+
+def get_members_points_by_month(session: Session, semester_id: str, months: list[str]) -> dict[str, list[dict]]:
+    """Who earned points in each of ``months`` (YYYY-MM, in a row), highest first. In one query for all of them."""
+    return _in_months(session, _MEMBERS_BY_MONTH, semester_id, months)
+
+
+def get_departments_points_by_month(session: Session, semester_id: str, months: list[str]) -> dict[str, list[dict]]:
+    """The same for the departments on the leaderboard."""
+    return _in_months(session, _DEPARTMENTS_BY_MONTH, semester_id, months)
+
+
 def get_department_points_by_id_semester(session: Session, semester_id: str, department_id: int) -> dict | None:
     """One department's total points for the semester, or None if it does not exist.
 

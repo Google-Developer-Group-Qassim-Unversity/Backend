@@ -219,23 +219,18 @@ def get_monthly_best_points(
     months = _semester_months(resolved.start_date, resolved.end_date)
     target_months = [month] if month is not None else months
 
+    members = points_queries.get_members_points_by_month(session, resolved.id, target_months)
+    departments = points_queries.get_departments_points_by_month(session, resolved.id, target_months)
+
     breakdown: list[MonthlyBestEntry_model] = []
     for ym in target_months:
-        member_rows = points_queries.get_members_points_semester(session, resolved.id, month=ym)
-        top_members = [
-            Member_points_model.model_validate(row) for row in member_rows if int(row["total_points"] or 0) > 0
-        ][:top]
-
-        dept_rows = points_queries.get_departments_points_semester(session, resolved.id, month=ym)
+        top_members = [Member_points_model.model_validate(row) for row in members[ym][:top]]
+        dept_rows = departments[ym]
         admin_depts = [
-            Department_points_model.model_validate(d)
-            for d in dept_rows
-            if d["department_type"] == "administrative" and int(d["total_points"] or 0) > 0
+            Department_points_model.model_validate(d) for d in dept_rows if d["department_type"] == "administrative"
         ][:top]
         practical_depts = [
-            Department_points_model.model_validate(d)
-            for d in dept_rows
-            if d["department_type"] == "practical" and int(d["total_points"] or 0) > 0
+            Department_points_model.model_validate(d) for d in dept_rows if d["department_type"] == "practical"
         ][:top]
 
         breakdown.append(

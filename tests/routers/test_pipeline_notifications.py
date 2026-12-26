@@ -5,8 +5,18 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from app.DB.schema import EmailJobs, EmailJobsStatus, EmailJobsType, EmailLogs, EmailLogsEmailType
+from app.DB.schema import (
+    EmailJobs,
+    EmailJobsStatus,
+    EmailJobsType,
+    EmailLogs,
+    EmailLogsEmailType,
+    EventRequests,
+    PipelineNotificationKind,
+    PipelineNotifications,
+)
 from tests.pipeline_support import book_complete, submit
+from tests.utils import count_reads
 
 
 @pytest.fixture
@@ -121,3 +131,31 @@ def test_a_ban_tells_the_requesting_team(pipeline, world):
     assert item["kind"] == "dates_banned"
     assert item["request"]["id"] == request_id
     assert item["payload"]["reason"] == "Exams"
+
+
+def notify(pipeline, world, count: int, start: int = 0) -> None:
+    """``count`` notifications, each about its own request, for its own department."""
+    for n in range(start, start + count):
+        department = pipeline.department(f"Department {n}")
+        request = EventRequests(department_id=department.id, requested_by=world["admin"].id, title=f"Request {n}")
+        pipeline.session.add(request)
+        pipeline.session.flush()
+        pipeline.session.add(
+            PipelineNotifications(
+                department_id=department.id, request_id=request.id, kind=PipelineNotificationKind.RETURNED
+            )
+        )
+    pipeline.session.commit()
+
+
+def test_a_longer_list_does_not_take_more_queries(pipeline, world):
+    pipeline.sign_in(world["admin"], super_admin=True)
+    notify(pipeline, world, 1)
+    with count_reads(pipeline.session) as short:
+        assert len(pipeline.client.get("/pipeline/notifications?scope=club").json()["items"]) == 1
+    notify(pipeline, world, 9, start=1)
+    with count_reads(pipeline.session) as long:
+        items = pipeline.client.get("/pipeline/notifications?scope=club").json()["items"]
+    assert sorted(i["request"]["title"] for i in items) == sorted(f"Request {n}" for n in range(10))
+    assert all(i["department"]["name"].split()[-1] == i["request"]["title"].split()[-1] for i in items)
+    assert len(long) == len(short)
