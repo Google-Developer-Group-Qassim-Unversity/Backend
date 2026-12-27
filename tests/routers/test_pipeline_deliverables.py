@@ -332,7 +332,9 @@ def media_task(body):
 
 @pytest.fixture
 def at_media(pipeline, world):
-    """Design has handed over its poster, so Media's part is open."""
+    """Design has handed over its poster and Logistics confirmed the place, so Media's part is open."""
+    pipeline.sign_in(world["people"]["logistics"])
+    assert finish(pipeline, world["request_id"], "logistics").status_code == 200
     pipeline.sign_in(world["people"]["design"])
     assert finish(pipeline, world["request_id"], "design").status_code == 200
     pipeline.sign_in(world["people"]["media"])

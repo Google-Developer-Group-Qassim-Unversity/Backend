@@ -302,11 +302,10 @@ def _utc_iso(dt) -> str:
 def _stage_after_reopen(stage: EventRequestStage, reopened: set[PipelineTeam]) -> EventRequestStage:
     """Where a not-yet-published request stands after ``reopened`` teams go back to work.
 
-    Design reopening sends it back to review (Media waits on Design's poster).
-    Logistics or Media reopening only takes a ready request back to ``media``,
-    the stage in which Logistics and Media may still be working.
+    Design or Logistics reopening sends it back to review: Media waits for both.
+    Media reopening only takes a ready request back to ``media``.
     """
-    if PipelineTeam.DESIGN in reopened and stage in (EventRequestStage.MEDIA, EventRequestStage.READY):
+    if reopened & set(pipeline.BRIEF_TEAMS) and stage in (EventRequestStage.MEDIA, EventRequestStage.READY):
         return EventRequestStage.IN_REVIEW
     if reopened and stage == EventRequestStage.READY:
         return EventRequestStage.MEDIA
@@ -657,7 +656,10 @@ def amend(session: Session, caller: Caller, request: EventRequests, fields: dict
 
     # 11. Stage update (published NEVER unpublishes!)
     if not is_published:
-        request.stage = _stage_after_reopen(request.stage, {PipelineTeam(t) for t in reopened_teams})
+        reopened = {PipelineTeam(t) for t in reopened_teams}
+        request.stage = _stage_after_reopen(request.stage, reopened)
+        if reopened & set(pipeline.BRIEF_TEAMS):
+            pipeline.hold_media(request)
 
     # 12. Notify requesting department if an external editor/admin changed their request
     if changes and not caller.access.holds(Perm.PIPELINE_REQUEST, request.department_id):
@@ -776,6 +778,8 @@ def reopen_task(session: Session, caller: Caller, request: EventRequests, team: 
     }
     if request.stage != EventRequestStage.PUBLISHED:
         request.stage = _stage_after_reopen(request.stage, {team})
+        if team in pipeline.BRIEF_TEAMS:
+            pipeline.hold_media(request)
     else:
         _pull_live_event(session, request)
 

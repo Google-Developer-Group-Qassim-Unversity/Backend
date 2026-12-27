@@ -7,7 +7,7 @@ plan and every decision are on Notion (GDG → Features → Events pipeline).
 ## Stages
 
 `draft` (24-hour hold) → `in_review` (Design + Logistics) ⇄ `returned` (once,
-12 hours to fix) → `media` (Design done) → `ready` (all three done) →
+12 hours to fix) → `media` (Design and Logistics both done) → `ready` (all three done) →
 `published` (an open row in `events`).
 
 `cancelled` (`POST /pipeline/requests/{id}/cancel`): the requesting department
@@ -18,6 +18,10 @@ Design's Notion card turns "Cancelled". It stays readable, listed under
 /pipeline/requests/{id}`, cancelled requests only): the row and everything
 hanging off it go, the history stays with `request_deleted` as its last entry,
 and the Notion card moves to the trash.
+
+Media posts the poster on the club's accounts, so its part opens only when the poster and the place are both done. If
+Design or Logistics is reopened before Media finished, Media's part closes and opens again when they are done. A part
+Media had finished and was asked to redo stays open. An event published early still goes to Media once both are done.
 
 ## Which days
 
