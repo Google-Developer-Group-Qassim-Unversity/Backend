@@ -114,7 +114,7 @@ def test_logistics_keeps_working_while_returned(pipeline, world):
     assert finish(pipeline, world["request_id"], "logistics").status_code == 200
 
 
-def test_design_done_sends_to_media_and_all_three_make_it_ready(pipeline, world):
+def test_both_teams_done_sends_to_media_and_all_three_make_it_ready(pipeline, world):
     as_(pipeline, world, "logistics")
     assert finish(pipeline, world["request_id"], "logistics").json()["stage"] == "in_review"
 
@@ -132,6 +132,23 @@ def test_design_done_sends_to_media_and_all_three_make_it_ready(pipeline, world)
     kinds = [n["kind"] for n in pipeline.client.get("/pipeline/notifications").json()["items"]]
     assert kinds[0] == "ready_to_publish"
     assert kinds.count("task_done") == 3
+
+
+def test_the_announcement_waits_for_the_place(pipeline, world):
+    as_(pipeline, world, "design")
+    body = finish(pipeline, world["request_id"], "design").json()
+    assert body["stage"] == "in_review"
+    assert {t["team"]: t["status"] for t in body["tasks"]} == {"design": "done", "logistics": "open"}
+    as_(pipeline, world, "media")
+    assert pipeline.client.get("/pipeline/inbox").json() == []
+    assert pipeline.client.get("/pipeline/notifications").json()["items"] == []
+
+    as_(pipeline, world, "logistics")
+    assert finish(pipeline, world["request_id"], "logistics").json()["stage"] == "media"
+    as_(pipeline, world, "media")
+    assert [i["team"] for i in pipeline.client.get("/pipeline/inbox").json()] == ["media"]
+    kinds = [n["kind"] for n in pipeline.client.get("/pipeline/notifications").json()["items"]]
+    assert kinds == ["media_received"]
 
 
 def test_a_team_cannot_complete_another_teams_part(pipeline, world):

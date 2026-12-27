@@ -180,6 +180,7 @@ def test_a_team_that_has_not_started_cannot_tick(pipeline, world):
 def test_media_earns_each_platform_it_shared_on(pipeline, world):
     as_admin(pipeline, world)
     assert finish(pipeline, world["request_id"], "design").status_code == 200
+    assert finish(pipeline, world["request_id"], "logistics").status_code == 200
     share_on_whatsapp(pipeline, world["request_id"], "instagram", "x")
     body = tick(pipeline, world, "media", "campaign").json()
     # WhatsApp 10 + Instagram 5 + X 5 + campaign 10; on time is decided when Media finishes.

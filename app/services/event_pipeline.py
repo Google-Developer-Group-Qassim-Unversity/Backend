@@ -907,7 +907,9 @@ def can_view(session: Session, caller: Caller, request: EventRequests) -> bool:
     if any(caller.access.can(p, request.department_id) for p in DEPT_PIPELINE_PERMS):
         return True
     return any(
-        task.status != EventRequestTaskStatus.BRIEF and caller.access.can(TEAM_PERMS[task.team])
+        # A team whose turn was taken back (``hold_media``) can still open what it was told about.
+        (task.status != EventRequestTaskStatus.BRIEF or task.opened_at is not None)
+        and caller.access.can(TEAM_PERMS[task.team])
         for task in request.tasks
     )
 
@@ -1578,8 +1580,40 @@ def _apply_confirmation(
     )
 
 
+def ready_to_announce(request: EventRequests) -> bool:
+    """Whether Design and Logistics are both done. Media posts the poster in public, so the days and place must be sure."""
+    return all(
+        (task := get_task(request, team)) is not None and task.status == EventRequestTaskStatus.DONE
+        for team in BRIEF_TEAMS
+    )
+
+
+def open_media(session: Session, caller: Caller, request: EventRequests) -> PendingEmail | None:
+    """Media's turn, once Design and Logistics are both done. Its email, if this is what opened it."""
+    if not ready_to_announce(request):
+        return None
+    media = ensure_task(session, request, PipelineTeam.MEDIA)
+    if media.status != EventRequestTaskStatus.DONE and request.stage == EventRequestStage.IN_REVIEW:
+        request.stage = EventRequestStage.MEDIA
+    if media.status != EventRequestTaskStatus.BRIEF:
+        return None
+    media.status = EventRequestTaskStatus.OPEN
+    media.opened_at = clock.now()
+    return reach_team(session, caller, request, PipelineTeam.MEDIA, PipelineNotificationKind.MEDIA_RECEIVED)
+
+
+def hold_media(request: EventRequests) -> None:
+    """Design or Logistics went back to work before Media finished: the announcement waits for them again.
+
+    A part Media finished and was asked to redo stays open: its posts are already out with the old details.
+    """
+    media = get_task(request, PipelineTeam.MEDIA)
+    if media is not None and media.status == EventRequestTaskStatus.OPEN and media.reopened_at is None:
+        media.status = EventRequestTaskStatus.BRIEF
+
+
 def complete(session: Session, caller: Caller, request: EventRequests, team: PipelineTeam) -> FollowUps:
-    """A team finishes its part. Design done sends the request to Media; all three done makes it ready.
+    """A team finishes its part. Design and Logistics done sends it to Media; all three done makes it ready.
 
     Design finishes once it has uploaded the poster; Media's shares must
     include WhatsApp and Telegram and be whole (a link is a link). The first
@@ -1625,18 +1659,10 @@ def complete(session: Session, caller: Caller, request: EventRequests, team: Pip
         if team == PipelineTeam.LOGISTICS:
             pipeline_event.sync_published(session, request, caller.member, set(pipeline_event.CONFIRMATION_PARTS))
         pipeline_kpi.sync_if_published(session, request, caller.member)
+        # Published early, before Media had its turn: it still announces.
+        emails.append(open_media(session, caller, request))
     else:
-        if team == PipelineTeam.DESIGN:
-            media = ensure_task(session, request, PipelineTeam.MEDIA)
-            if media.status == EventRequestTaskStatus.BRIEF:
-                media.status = EventRequestTaskStatus.OPEN
-                media.opened_at = now
-                emails.append(
-                    reach_team(session, caller, request, PipelineTeam.MEDIA, PipelineNotificationKind.MEDIA_RECEIVED)
-                )
-            if request.stage == EventRequestStage.IN_REVIEW:
-                request.stage = EventRequestStage.MEDIA
-
+        emails.append(open_media(session, caller, request))
         if all(
             (t := get_task(request, team_)) is not None and t.status == EventRequestTaskStatus.DONE
             for team_ in ALL_TEAMS
