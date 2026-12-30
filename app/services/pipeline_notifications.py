@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 
 from fastapi import BackgroundTasks
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app.config import config
 from app.DB import club_structure as club_queries
@@ -207,8 +207,16 @@ def send_after_commit(session: Session, background_tasks: BackgroundTasks, pendi
 
 
 def list_for(
-    session: Session, department_ids: set[int] | None, member_id: int, unread_only: bool, limit: int, offset: int
+    session: Session,
+    department_ids: set[int] | None,
+    member_id: int,
+    unread_only: bool,
+    limit: int,
+    offset: int,
+    *,
+    with_details: bool = False,
 ):
+    """``with_details`` also loads each one's department and request, for showing them."""
     read_ids = select(PipelineNotificationReads.notification_id).where(PipelineNotificationReads.member_id == member_id)
     statement = select(PipelineNotifications)
     if department_ids is not None:
@@ -218,8 +226,14 @@ def list_for(
         statement = unread
     total = session.scalar(select(func.count()).select_from(statement.subquery())) or 0
     unread_count = session.scalar(select(func.count()).select_from(unread.subquery())) or 0
+    details = (
+        [selectinload(PipelineNotifications.department), selectinload(PipelineNotifications.request)]
+        if with_details
+        else []
+    )
     rows = session.scalars(
-        statement.order_by(PipelineNotifications.created_at.desc(), PipelineNotifications.id.desc())
+        statement.options(*details)
+        .order_by(PipelineNotifications.created_at.desc(), PipelineNotifications.id.desc())
         .limit(limit)
         .offset(offset)
     ).all()
