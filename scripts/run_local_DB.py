@@ -1,5 +1,6 @@
 import argparse
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -7,7 +8,9 @@ import time
 from urllib.parse import urlparse, unquote
 
 CONTAINER_NAME = "scores-local"
-IMAGE = "mysql:8.0"
+# What production runs (docs/DATABASE.md). A container made from an older image keeps working;
+# `--reset` replaces it.
+IMAGE = "mysql:9.7.4.1"
 HOST_PORT = 3306
 DB_USER = "root"
 DB_PASSWORD = "rootpassword"
@@ -17,6 +20,10 @@ VOLUME_NAME = "scores-local-data"
 LOCAL_DATABASE_URL = f"mysql+pymysql://{DB_USER}:{DB_PASSWORD}@127.0.0.1:{HOST_PORT}/{DB_NAME}"
 
 INFISICAL_PATH = "/admin-backend"
+
+# Production and staging listen on the VPS's localhost only, so the dump runs there, over SSH.
+SSH_HOST = os.environ.get("GDG_DB_SSH", "oracle2")
+SOURCE_CONTAINER = "gdg-mysql"
 
 
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -128,8 +135,6 @@ def get_source_db_url(env: str) -> str:
 def parse_db_url(url: str) -> dict:
     parsed = urlparse(url)
     return {
-        "host": parsed.hostname or "",
-        "port": str(parsed.port or 3306),
         "user": parsed.username or "",
         "password": unquote(parsed.password or ""),
         "database": parsed.path.lstrip("/"),
@@ -183,44 +188,33 @@ def dump_prod_to_local(prod_url: str):
         print("[error] Recreated database is not usable.")
         sys.exit(1)
 
-    print(f"[dump] Dumping from prod ({prod['host']}) to local (this may take a moment)...")
+    print(f"[dump] Dumping '{prod['database']}' on {SSH_HOST} to local (this may take a moment)...")
 
-    dump_proc = subprocess.Popen(
+    # The password goes in on stdin, so it never shows in a process list on the server.
+    mysqldump = shlex.join(
         [
-            "docker",
-            "exec",
-            "-e",
-            f"MYSQL_PWD={prod['password']}",
-            CONTAINER_NAME,
-            "mysqldump",
-            "-h",
-            prod["host"],
-            "-P",
-            prod["port"],
-            "-u",
-            prod["user"],
-            "--no-tablespaces",
-            "--skip-lock-tables",
-            "--set-gtid-purged=OFF",
-            "--routines",
-            "--triggers",
+            *("docker", "exec", "-e", "MYSQL_PWD", SOURCE_CONTAINER),
+            *("mysqldump", "-h", "127.0.0.1", "-u", prod["user"]),
+            *("--single-transaction", "--no-tablespaces", "--set-gtid-purged=OFF", "--routines", "--triggers"),
             prod["database"],
-        ],
+        ]
+    )
+    dump_proc = subprocess.Popen(
+        ["ssh", "-o", "BatchMode=yes", SSH_HOST, f"IFS= read -r MYSQL_PWD; export MYSQL_PWD; exec {mysqldump}"],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
 
-    assert dump_proc.stdout is not None
-    assert dump_proc.stderr is not None
-
-    dump_output = dump_proc.stdout.read()
-    dump_stderr = dump_proc.stderr.read().decode()
-    dump_proc.wait()
+    dump_output, dump_stderr_raw = dump_proc.communicate(prod["password"].encode() + b"\n")
+    dump_stderr = dump_stderr_raw.decode()
 
     if dump_proc.returncode not in (0, -13):
         print(f"[error] mysqldump failed (exit code {dump_proc.returncode}).")
         if "Access denied" in dump_stderr:
-            print("        The prod database rejected the credentials.")
+            print("        The source database rejected the credentials.")
+        elif dump_proc.returncode == 255:
+            print(f"        Couldn't SSH to '{SSH_HOST}'. Set GDG_DB_SSH to your alias for the VPS (docs/LOGGING.md).")
         else:
             for line in dump_stderr.strip().split("\n"):
                 print(f"        {line}")

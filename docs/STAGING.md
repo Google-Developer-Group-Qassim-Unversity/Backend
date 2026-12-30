@@ -22,6 +22,9 @@ on your own machine (`127.0.0.1/scores-local`), so a migration you are still
 writing never touches staging. Alembic migrates whatever `DATABASE_URL` points
 at; `ALEMBIC_DATABASE_URL` is set in every env but nothing reads it.
 
+Both databases are in one MySQL container on the VPS, each with a user that can't
+open the other's: [DATABASE.md](DATABASE.md).
+
 ## Deploying
 
 Every change goes through `dev`; nothing is pushed or PR'd into `main` directly.
@@ -104,5 +107,5 @@ prod is never locked). Two traps from the first copy, on 9 Oct 2026:
   '%GENERATED%'` also matches `DEFAULT_GENERATED`, which is every
   `DEFAULT CURRENT_TIMESTAMP` column.
 
-The app user `scores` needs `GRANT ALL ON scores_staging.*`; that grant is run
-as the server's `admin` user.
+Import as `gdg_staging`, whose rights stop at `scores_staging`. If a view or a
+`DEFINER` still names production, the import fails instead of reading it.
