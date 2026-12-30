@@ -126,7 +126,7 @@ def database_url():
         return
 
     print("[conftest] Starting MySQL testcontainer...")
-    container = MySqlContainer("mysql:8.0", dbname="test")
+    container = MySqlContainer("mysql:9.7.4.1", dbname="test")
     container.start()
 
     url = container.get_connection_url()

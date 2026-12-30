@@ -16,6 +16,8 @@ The repos sit side by side; `Admin/lib/api.ts` means that file in the sibling re
   migration fails, the deploy starts the old release again. After the swap there is no fallback: if the
   new release fails its smoke test, that environment is down until a fix deploys.
   Nobody runs migrations against staging or prod by hand.
+- Production and staging share one MySQL container on the VPS, on its localhost only. How to reach it,
+  its backups and how to go back to the old server: `docs/DATABASE.md`.
 - Local `poe dev` uses Infisical `dev`, whose database is a local MySQL (`scores-local`), never staging.
 - Staging and local dev redirect every email away from real members (`app/services/email_redirect.py`).
   Staging still shares production's R2 bucket, Google account and wallet identity: an upload or a
