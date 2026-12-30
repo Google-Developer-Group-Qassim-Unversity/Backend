@@ -125,7 +125,8 @@ def test_move_dates_mid_pipeline_frees_old_days_and_reopens_teams_preserving_del
     assert logistics["status"] == "open"
     assert logistics["deliverable"]["start_date"] == "2026-07-12"
     assert logistics["deliverable"]["end_date"] == "2026-07-13"
-    assert media["status"] == "open"
+    # Media had not announced yet: it is told, and waits for both again.
+    assert media["status"] == "brief"
     assert media["last_change"]["action"] == "notify"
 
     # Draft event synced immediately.
@@ -550,18 +551,18 @@ def test_separate_days_survive_a_logistics_revision(pipeline, world):
     )
     assert res.status_code == 200, res.text
 
-    # Every date the request holds has a mode, so Logistics can finish again without inventing days.
+    # Only the event's days have a mode, so Logistics finishes again without filling the gap.
     res = pipeline.client.post(f"{world['url']}/tasks/logistics/reopen", json={"reason": "Check the hall"})
     assert res.status_code == 200, res.text
     task = next(t for t in res.json()["tasks"] if t["team"] == "logistics")
-    assert set(task["deliverable"]["day_modes"]) == {"2026-07-20", "2026-07-21", "2026-07-22", "2026-07-23"}
+    assert set(task["deliverable"]["day_modes"]) == {"2026-07-20", "2026-07-23"}
     done = pipeline.client.post(f"{world['url']}/tasks/logistics/complete", json=task["deliverable"])
     assert done.status_code == 200, done.text
     ev = event_of(pipeline, world["request_id"])
     assert [(d.starts_at.isoformat(), d.ends_at.isoformat()) for d in ev.days] == separate
 
 
-def test_reopening_logistics_or_media_takes_a_ready_request_back_to_media_only(pipeline, world):
+def test_reopening_a_team_takes_a_ready_request_back_to_that_teams_stage(pipeline, world):
     submit(pipeline, world["request_id"])
     as_admin(pipeline, world)
     for team in ("design", "logistics", "media"):
@@ -570,7 +571,8 @@ def test_reopening_logistics_or_media_takes_a_ready_request_back_to_media_only(p
 
     res = pipeline.client.post(f"{world['url']}/tasks/logistics/reopen", json={"reason": "Check the hall"})
     assert res.status_code == 200, res.text
-    assert res.json()["stage"] == "media"
+    assert res.json()["stage"] == "in_review"
+    assert task_of(res.json(), "media")["status"] == "done"
     assert finish(pipeline, world["request_id"], "logistics").status_code == 200
     assert pipeline.client.get(world["url"]).json()["stage"] == "ready"
 
@@ -579,10 +581,36 @@ def test_reopening_logistics_or_media_takes_a_ready_request_back_to_media_only(p
         json={"description": "New blurb", "team_actions": {"logistics": "reopen"}, "reason": "Re-verify"},
     )
     assert res.status_code == 200, res.text
-    assert res.json()["stage"] == "media"
+    assert res.json()["stage"] == "in_review"
+    assert finish(pipeline, world["request_id"], "logistics").json()["stage"] == "ready"
 
+    # Media redoing its own part, whose posts are out, never closes on it.
+    res = pipeline.client.post(f"{world['url']}/tasks/media/reopen", json={"reason": "Wrong link"})
+    assert res.json()["stage"] == "media"
     res = pipeline.client.post(f"{world['url']}/tasks/design/reopen", json={"reason": "New poster"})
     assert res.json()["stage"] == "in_review"
+    assert task_of(res.json(), "media")["status"] == "open"
+    assert finish(pipeline, world["request_id"], "design").json()["stage"] == "media"
+
+
+def test_media_waits_again_when_the_place_is_reopened(pipeline, world):
+    submit(pipeline, world["request_id"])
+    as_admin(pipeline, world)
+    for team in ("design", "logistics"):
+        assert finish(pipeline, world["request_id"], team).status_code == 200
+    res = pipeline.client.post(f"{world['url']}/tasks/logistics/reopen", json={"reason": "The hall is taken"})
+    assert (res.json()["stage"], task_of(res.json(), "media")["status"]) == ("in_review", "brief")
+    body = finish(pipeline, world["request_id"], "logistics").json()
+    assert (body["stage"], task_of(body, "media")["status"]) == ("media", "open")
+
+
+def test_an_event_published_early_is_still_announced(pipeline, world):
+    submit(pipeline, world["request_id"])
+    as_admin(pipeline, world)
+    assert finish(pipeline, world["request_id"], "design").status_code == 200
+    assert pipeline.client.post(f"{world['url']}/publish", json={"open_registration": True}).status_code == 200
+    body = finish(pipeline, world["request_id"], "logistics").json()
+    assert (body["stage"], task_of(body, "media")["status"]) == ("published", "open")
 
 
 def test_an_amendment_that_changes_nothing_records_nothing(pipeline, world):

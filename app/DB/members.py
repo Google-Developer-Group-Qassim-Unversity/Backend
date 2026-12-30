@@ -3,6 +3,7 @@ import re
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import select, func, or_, asc, desc, case, delete, null, update
+from app.DB import projects as project_queries
 from app.DB import push as push_queries
 from app.DB import wallet_passes as wallet_pass_queries
 from app.DB.schema import (
@@ -391,6 +392,7 @@ def anonymize_member(session: Session, member: Members) -> None:
     )
     session.execute(delete(AttendanceFeedback).where(AttendanceFeedback.member_id == member.id))
     session.execute(update(EmailLogs).where(EmailLogs.member_id == member.id).values(member_id=None, data=null()))
+    project_queries.forget_member(session, member.id)
     push_queries.delete_member_push_data(session, member.id)
     wallet_pass_queries.delete_member_registrations(session, member.id)
     session.execute(

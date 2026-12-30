@@ -2,7 +2,7 @@
 
 | Aspect | Pattern Used |
 |---|---|
-| Test DB | Real MySQL 8.0 via testcontainers (or `DATABASE_URL` env var for CI) |
+| Test DB | Real MySQL 9.7, the version production runs, via testcontainers (or `DATABASE_URL` env var for CI) |
 | Schema setup | Alembic migrations (`command.upgrade`), not `create_all` |
 | Test isolation | Per-function transaction + rollback; `SessionLocal` is reconfigured in-place |
 | Auth bypass | `admin_client` / `super_admin_client` override `get_access` with a double (`tests/access_doubles.py`); permission tests use real rosters |

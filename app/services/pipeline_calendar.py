@@ -219,16 +219,14 @@ def entry_body(session: Session, request: EventRequests) -> dict[str, Any] | Non
             daily = (None, None)
             times = [f"{day.starts_at:%Y-%m-%d %H:%M}-{day.ends_at:%H:%M}" for day in event.days]
     else:
-        if request.start_date is None or request.end_date is None:
+        if not request.dates:
             return None
         if request.stage == EventRequestStage.DRAFT and (
             request.hold_expires_at is None or request.hold_expires_at <= clock.now()
         ):
             return None
         title = request.title
-        dates = [
-            request.start_date + timedelta(days=i) for i in range((request.end_date - request.start_date).days + 1)
-        ]
+        dates = request.dates
         confirmed = _logistics(request, tasks.get(PipelineTeam.LOGISTICS))
         daily = (confirmed.daily_start_time, confirmed.daily_end_time)
         location = " · ".join(p.strip() for p in (confirmed.venue, confirmed.room) if p and p.strip()) or None
@@ -282,11 +280,8 @@ def when(dates: list[date], start: time | None, end: time | None) -> dict[str, A
         "start": {"dateTime": datetime.combine(first_day, start).isoformat(), "timeZone": zone},
         "end": {"dateTime": datetime.combine(first_day, end).isoformat(), "timeZone": zone},
     }
-    if not one_run:
-        others = ",".join(f"{datetime.combine(day, start):%Y%m%dT%H%M%S}" for day in dates[1:])
-        timed["recurrence"] = [f"RDATE;TZID={zone}:{others}"]
-    elif len(dates) > 1:
-        timed["recurrence"] = [f"RRULE:FREQ=DAILY;COUNT={len(dates)}"]
+    if len(dates) > 1:
+        timed["recurrence"] = gcal.repeated(dates, start)
     return timed
 
 

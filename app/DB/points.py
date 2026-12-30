@@ -5,9 +5,13 @@ pays an attendee; a department's are the event's days times what a day pays
 it (``event_points``). Bonuses are added to both.
 """
 
-from datetime import datetime
+from collections.abc import Iterable
+from datetime import date, datetime
+
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
-from sqlalchemy import text
+
+from app.DB.schema import EventDays
 
 # When each event starts and ends, from its days. Joined as ``span``.
 _EVENT_SPANS = """
@@ -16,6 +20,19 @@ _EVENT_SPANS = """
             FROM event_days
             GROUP BY event_id
         )"""
+
+
+def _with_dates(session: Session, rows: Iterable) -> list[dict]:
+    """Each history row with the days of the event it is about: some events skip days between start and end."""
+    items = [dict(row._mapping) for row in rows]
+    dates: dict[int, list[date]] = {}
+    for day in session.scalars(
+        select(EventDays)
+        .where(EventDays.event_id.in_({item["event_id"] for item in items if item["event_id"]}))
+        .order_by(EventDays.starts_at)
+    ):
+        dates.setdefault(day.event_id, []).append(day.starts_at.date())
+    return [{**item, "dates": dates.get(item["event_id"])} for item in items]
 
 
 def _month_bounds(month: str) -> tuple[datetime, datetime]:
@@ -169,8 +186,7 @@ def get_member_points_history_semester(session: Session, semester_id: str, membe
         ) combined
         ORDER BY occurred_at DESC, id DESC
     """)
-    result = session.execute(statement, {"member_id": member_id, "semester_id": semester_id})
-    return [dict(row._mapping) for row in result]
+    return _with_dates(session, session.execute(statement, {"member_id": member_id, "semester_id": semester_id}))
 
 
 def _departments_points_query(monthly: bool) -> str:
@@ -322,5 +338,6 @@ def get_department_points_history_semester(session: Session, semester_id: str, d
         ) combined
         ORDER BY occurred_at DESC, id DESC
     """)
-    result = session.execute(statement, {"department_id": department_id, "semester_id": semester_id})
-    return [dict(row._mapping) for row in result]
+    return _with_dates(
+        session, session.execute(statement, {"department_id": department_id, "semester_id": semester_id})
+    )

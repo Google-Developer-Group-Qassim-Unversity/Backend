@@ -3,7 +3,7 @@
 from datetime import date, datetime, time
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.DB.schema import (
     BookingExceptionStatus,
@@ -20,6 +20,7 @@ from app.DB.schema import (
     PipelineTeam,
 )
 from app.routers.club_structure_models import UtcDateTime
+from app.routers.models import EventDay_model
 
 MemberId = int
 
@@ -134,17 +135,30 @@ class BanResult(BaseModel):
 DayMode = Literal["on_site", "online"]
 
 
-class BookRequest(BaseModel):
+class PickedDays(BaseModel):
+    """The days to book: ``dates``, in any order and not necessarily in a row.
+
+    ``start_date`` and ``end_date`` instead mean every day from one to the other. ``dates`` wins.
+    """
+
+    dates: list[date] | None = Field(default=None, min_length=1, max_length=366)
+    start_date: date | None = None
+    end_date: date | None = None
+
+    @model_validator(mode="after")
+    def _some_days(self) -> "PickedDays":
+        if self.dates is None and (self.start_date is None or self.end_date is None):
+            raise ValueError("Send dates, or both start_date and end_date")
+        return self
+
+
+class BookRequest(PickedDays):
     department_id: int = Field(gt=0)
-    start_date: date
-    end_date: date
     # A super admin booking over other requests: what happens to each, by request id (``GET /pipeline/overlaps``).
     bumps: dict[str, BumpOutcome] = Field(default_factory=dict)
 
 
-class RedateRequest(BaseModel):
-    start_date: date
-    end_date: date
+class RedateRequest(PickedDays):
     bumps: dict[str, BumpOutcome] = Field(default_factory=dict)
 
 
@@ -202,6 +216,8 @@ class EventRequestSummary(BaseModel):
     department: PipelineDepartment
     stage: EventRequestStage
     title: str | None
+    # The days it holds. The first and the last say it all only while the days are in a row.
+    dates: list[date] | None
     start_date: date | None
     end_date: date | None
     hold_expires_at: UtcDateTime | None
@@ -217,6 +233,9 @@ class EventRequestSummary(BaseModel):
     daily_start_time: time | None = None
     submitted_at: UtcDateTime | None = None
     return_due_at: UtcDateTime | None = None
+    # While the department writes it (draft, returned): the forms it hasn't finished, of
+    # "event", "design" and "logistics". Empty: everything is filled in and it can be sent.
+    forms_left: list[Literal["event", "design", "logistics"]] = []
 
 
 class TaskResponse(BaseModel):
@@ -354,6 +373,7 @@ class RequestEvent(BaseModel):
     location: str
     start_datetime: datetime
     end_datetime: datetime
+    days: list[EventDay_model]
     image_url: str | None
     meeting_url: str | None
     is_official: bool
@@ -384,6 +404,8 @@ TeamAction = Literal["reopen", "notify", "none"]
 class AmendRequest(UpdateDetailsRequest):
     """Amend any subset of a submitted or published request's facts in one atomic step."""
 
+    # The days to move to. ``start_date``/``end_date`` instead keep the days' pattern when both move together.
+    dates: list[date] | None = Field(default=None, min_length=1, max_length=366)
     start_date: date | None = None
     end_date: date | None = None
     bumps: dict[str, BumpOutcome] = Field(default_factory=dict)
@@ -417,12 +439,10 @@ class TakeTaskRequest(BaseModel):
     expected_on: date | None = None
 
 
-class AskExceptionRequest(BaseModel):
+class AskExceptionRequest(PickedDays):
     """Ask for days the department can't book itself."""
 
     department_id: int = Field(gt=0)
-    start_date: date
-    end_date: date
     reason: str = Field(min_length=1, max_length=1000)
 
 
@@ -434,6 +454,7 @@ class AnswerExceptionRequest(BaseModel):
 class BookingExceptionResponse(BaseModel):
     id: str
     department: PipelineDepartment
+    dates: list[date]
     start_date: date
     end_date: date
     reason: str
@@ -557,6 +578,6 @@ class OverlapEntry(BaseModel):
 
 
 class OverlapResponse(BaseModel):
-    """What booking ``from``..``to`` would bump. A published event cannot be bumped: the booking is refused."""
+    """What booking these days would bump. A published event cannot be bumped: the booking is refused."""
 
     requests: list[OverlapEntry]

@@ -53,12 +53,18 @@ def _sent_days(days: list[EventDayInput]) -> list[event_days.DaySpan]:
 
 
 def create_full_event(
-    session: Session, event_data: createEvent_model, *, responsible_member_id: int, created_by: int
+    session: Session,
+    event_data: createEvent_model,
+    *,
+    responsible_member_id: int,
+    created_by: int,
+    refuse_closed_days: bool = False,
 ) -> Events:
     """The event with its days, its form, and what a day pays its department and its attendees.
 
     ``responsible_member_id`` is who answers for the event, ``created_by`` who is
     creating it now; the same member on ``POST /events/``, often not in the pipeline.
+    ``refuse_closed_days`` is for ``POST /events/``; a request's days were checked when it was booked.
     """
     # 1. create event (smart default: accepted-only meeting link when registration is required)
     form_type = FormType(event_data.form_type)
@@ -72,6 +78,11 @@ def create_full_event(
         if event_data.days is not None
         else event_days.from_span(event_payload.start_datetime, event_payload.end_datetime)
     )
+    if refuse_closed_days:
+        # Local import: event_pipeline reaches this module through pipeline_event.
+        from app.services import event_pipeline
+
+        event_pipeline.refuse_closed(session, [day.starts_at.date() for day in days])
     new_event = events_queries.create_event(
         session, event_payload, responsible_member_id, created_by, department_id=event_data.department_id, days=days
     )
@@ -152,12 +163,8 @@ def update_full_event(
         return event_days.planned(event, event_data.event.start_datetime, event_data.event.end_datetime)
 
     days = wanted_days(events_queries.get_event_by_id(session, event_id))
-    new_start_date, new_end_date = days[0].starts_at.date(), days[-1].starts_at.date()
-    dates_moving = bool(
-        linked_request is not None
-        and is_linked_published
-        and (linked_request.start_date != new_start_date or linked_request.end_date != new_end_date)
-    )
+    new_dates = [day.starts_at.date() for day in days]
+    dates_moving = bool(linked_request is not None and is_linked_published and linked_request.dates != new_dates)
 
     # Preserve Meet link on hybrid pipeline events when staying on the same dates (editing title/venue/etc.).
     # Moving dates via the plain /events form (which has no per-day mode picker) resets it to plain on-site.
@@ -173,16 +180,17 @@ def update_full_event(
     lock_ctx = event_pipeline.booking_lock(session) if dates_moving else nullcontext()
     with lock_ctx:
         if dates_moving and linked_request is not None:
-            # Only another request on those days refuses the move; the lockout and bans bind bookings, not edits.
-            event_pipeline.check_bookable(
-                session, caller, new_start_date, new_end_date, linked_request.id, booking_rules=False
-            )
+            # Only another request on those days refuses the move; the lockout binds bookings, not edits.
+            event_pipeline.check_bookable(session, caller, new_dates, linked_request.id, booking_rules=False)
 
         # Serialize edits, including the first adjustment when no row exists yet.
         # The days are worked out again: another edit may have changed them while this one waited.
         existing = event_days.lock(session, event_id)
         if existing is not None:
             days = wanted_days(existing)
+            event_pipeline.refuse_closed(
+                session, [day.starts_at.date() for day in days], [day.starts_at.date() for day in existing.days]
+            )
         before = event_history.snapshot(existing) if existing else {}
         push_before = push_cases.event_state(existing) if existing else {}
         attendance_before = points_queries.attendance_points(session, event_id)
@@ -297,12 +305,7 @@ def update_event_status(
         if restoring_request and linked_request is not None:
             # Refuse restoring onto days another request booked while this event was cancelled.
             event_pipeline.check_bookable(
-                session,
-                caller,
-                event.days[0].starts_at.date(),
-                event.days[-1].starts_at.date(),
-                linked_request.id,
-                booking_rules=False,
+                session, caller, [day.starts_at.date() for day in event.days], linked_request.id, booking_rules=False
             )
 
         event.status = new_status

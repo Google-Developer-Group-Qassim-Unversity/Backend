@@ -37,6 +37,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from app.config import config
+from app.services import google_calendar
 
 logger = logging.getLogger(__name__)
 
@@ -96,16 +97,11 @@ class MeetError(RuntimeError):
 
 @dataclass
 class Schedule:
-    """When the event happens: every day from ``start_date`` to ``end_date``, ``start_time`` to ``end_time``."""
+    """When the event happens: on each of ``dates``, ``start_time`` to ``end_time``."""
 
-    start_date: date
-    end_date: date
+    dates: list[date]
     start_time: time
     end_time: time
-
-    @property
-    def days(self) -> int:
-        return (self.end_date - self.start_date).days + 1
 
 
 @dataclass
@@ -189,8 +185,8 @@ def _calendar_url(tail: str = "") -> str:
 
 def _event_body(title: str, description: str | None, schedule: Schedule) -> dict:
     zone = ZoneInfo(TIMEZONE)
-    start = datetime.combine(schedule.start_date, schedule.start_time, zone)
-    end = datetime.combine(schedule.start_date, schedule.end_time, zone)
+    start = datetime.combine(schedule.dates[0], schedule.start_time, zone)
+    end = datetime.combine(schedule.dates[0], schedule.end_time, zone)
     if end <= start:
         end += timedelta(days=1)
     body: dict[str, Any] = {
@@ -203,7 +199,7 @@ def _event_body(title: str, description: str | None, schedule: Schedule) -> dict
         "guestsCanInviteOthers": False,
     }
     # Several days are one series with one link, so the event's time stays the daily time.
-    body["recurrence"] = [f"RRULE:FREQ=DAILY;COUNT={schedule.days}"] if schedule.days > 1 else []
+    body["recurrence"] = google_calendar.repeated(schedule.dates, schedule.start_time)
     return body
 
 

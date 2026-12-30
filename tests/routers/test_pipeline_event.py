@@ -159,7 +159,7 @@ def test_settings_never_reopen_a_teams_part(pipeline, world):
     pipeline.sign_in(world["leader"])
     body = pipeline.client.put(f"{world['url']}/event", json={"level": "advanced"}).json()
     assert next(t for t in body["tasks"] if t["team"] == "design")["status"] == "done"
-    assert body["stage"] == "media"
+    assert body["stage"] == "in_review"
 
 
 def test_a_team_cannot_set_the_events_settings(pipeline, world):

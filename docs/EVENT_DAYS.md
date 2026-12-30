@@ -13,6 +13,8 @@ calculated: an event's start and end, how many days it has, who gets a certifica
   past midnight is one day, named by the date it starts.
 - `events.start_datetime` and `end_datetime` are no longer columns: `Events` calculates them from the days,
   in Python and in SQL. Nothing can set them; change the days with `event_days.replace`.
+- `phase` is `live` during the days and overnight between two in a row. In a gap it is `upcoming` again until the
+  next day starts, so nobody is told the event is on that day.
 - A member's points for an event are the days they attended times what a day pays. The department's are the
   event's days times what a day pays. A certificate needs every day.
 - `method`, `recorded_at` and `recorded_by` are null on attendance from before revision `b9c0d1e2f3a4` when
@@ -37,8 +39,8 @@ attendance when its date or time changes; a day left out is removed, and refused
 Without `days`, a new start and end change consecutive days (moved, longer or shorter). Separate days can
 only move together that way; anything else is refused with `409 separate_days`.
 
-An events-pipeline request still holds one range and one pair of times. Changing it moves an event on separate
-days as it is while the range keeps its length, and makes every date in the range a day otherwise.
+An events-pipeline request keeps its own list of days (`docs/EVENTS_PIPELINE.md`), the same as its event's, and
+one pair of times for all of them. Changing either changes the other.
 
 ## Shipped iOS builds
 

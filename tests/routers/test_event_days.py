@@ -90,6 +90,8 @@ def test_both_days_earn_the_certificate(admin_client, db_session, seed_refs):
     assert admin_client.get(eligible).json()["eligible_count"] == 1
     points = admin_client.get(f"/points/members/{seed_refs.ahmed.id}").json()["member"]["total_points"]
     assert points == 2 * seed_refs.member_action.points
+    [row] = admin_client.get(f"/points/members/{seed_refs.ahmed.id}").json()["history"]
+    assert row["dates"] == ["2026-07-05", "2026-07-08"]
 
 
 @pytest.mark.parametrize(

@@ -25,21 +25,30 @@ finishing still needs, as ``confirm.<field>``, ``poster.<field>`` or
 """
 
 import enum
+from collections.abc import Sequence
 from datetime import date, time
 from urllib.parse import urlparse
 
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
+from app import booking_days
 from app.DB.schema import EventRequests, EventRequestTasks, EventRequestTaskStatus, EventRequestType, PipelineTeam
 from app.routers.pipeline_models import DayMode
 
 DELIVERABLE_VERSION = 1
+# A first and a last day further apart than this are a mistake being typed, not days to list.
+LONGEST_SPAN = 366
 
 
 class LogisticsDeliverableV1(BaseModel):
-    """The event as Logistics booked it. Everything is optional until Logistics confirms."""
+    """The event as Logistics booked it. Everything is optional until Logistics confirms.
 
+    ``dates`` are the event's days. ``start_date`` and ``end_date`` are the first and last of them, for
+    clients that only know those two; a draft with one of the two missing has no days yet.
+    """
+
+    dates: list[date] | None = None
     start_date: date | None = None
     end_date: date | None = None
     # One mode per day, keyed by the day: which days are on-site and which online.
@@ -60,20 +69,36 @@ class LogisticsDeliverableV1(BaseModel):
     # ``CONFIRMED_FIELDS`` differs from the prefill; sent to the requesting department.
     change_reason: str | None = Field(default=None, max_length=1000)
 
+    @model_validator(mode="after")
+    def _one_set_of_days(self) -> "LogisticsDeliverableV1":
+        """The days and their two ends say the same. Ends that differ were edited by a client unaware of ``dates``."""
+        first, last = self.start_date, self.end_date
+        dates = booking_days.ordered(self.dates or ())
+        if first and last:
+            if last < first or (last - first).days >= LONGEST_SPAN:
+                dates = []
+            elif not dates or (first, last) != (dates[0], dates[-1]):
+                dates = booking_days.moved(dates, first, last)
+        elif first or last:
+            dates = []
+        if dates:
+            self.set_dates(dates)
+        else:
+            self.dates = None
+        return self
+
+    def set_dates(self, dates: Sequence[date]) -> None:
+        """Move to these days. A day it is no longer on takes its mode with it."""
+        self.dates = list(dates)
+        self.start_date, self.end_date = self.dates[0], self.dates[-1]
+        if self.day_modes is not None:
+            self.day_modes = {day: mode for day, mode in self.day_modes.items() if day in self.dates} or None
+
 
 # What the requesting department asked for and Logistics can confirm differently.
 # The Meet link is Logistics' own to provide, so it is never a change.
-CONFIRMED_FIELDS = (
-    "start_date",
-    "end_date",
-    "day_modes",
-    "daily_start_time",
-    "daily_end_time",
-    "venue",
-    "room",
-    "event_type",
-    "description",
-)
+# The days are compared on their own (``changes``).
+CONFIRMED_FIELDS = ("day_modes", "daily_start_time", "daily_end_time", "venue", "room", "event_type", "description")
 
 
 class DesignDeliverableV1(BaseModel):
@@ -121,10 +146,6 @@ DELIVERABLE_MODELS: dict[PipelineTeam, type[BaseModel]] = {
 PREFIX = {PipelineTeam.DESIGN: "poster", PipelineTeam.LOGISTICS: "confirm", PipelineTeam.MEDIA: "share"}
 
 
-def days_of(start: date, end: date) -> list[date]:
-    return [date.fromordinal(d) for d in range(start.toordinal(), end.toordinal() + 1)]
-
-
 def is_web_link(value: str) -> bool:
     parsed = urlparse(value.strip())
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
@@ -134,8 +155,7 @@ def logistics_prefill(request: EventRequests, brief: dict | None) -> LogisticsDe
     """The confirmation Logistics starts from: the request as asked, and the venue from its brief."""
     brief = brief or {}
     return LogisticsDeliverableV1(
-        start_date=request.start_date,
-        end_date=request.end_date,
+        dates=request.dates,
         day_modes={date.fromisoformat(d): m for d, m in (request.day_modes or {}).items()} or None,
         daily_start_time=request.daily_start_time,
         daily_end_time=request.daily_end_time,
@@ -176,8 +196,8 @@ def changes(baseline: LogisticsDeliverableV1, confirmation: LogisticsDeliverable
     """
     before = baseline.model_dump(mode="json")
     after = confirmation.model_dump(mode="json")
-    dates_moved = (before["start_date"], before["end_date"]) != (after["start_date"], after["end_date"])
-    result = []
+    dates_moved = before["dates"] != after["dates"]
+    result = booking_days.changes(baseline.dates, confirmation.dates) if baseline.dates and confirmation.dates else []
     for field in CONFIRMED_FIELDS:
         if field == "day_modes" and dates_moved:
             continue
@@ -243,9 +263,11 @@ def missing(team: PipelineTeam, deliverable: dict | BaseModel | None, changed: l
     if parsed.daily_start_time and parsed.daily_end_time and parsed.daily_end_time <= parsed.daily_start_time:
         result.append(prefix + "daily_end_time")
     modes = parsed.day_modes or {}
-    if parsed.start_date and parsed.end_date and parsed.end_date >= parsed.start_date:
-        if set(days_of(parsed.start_date, parsed.end_date)) - set(modes):
+    if parsed.dates:
+        if set(parsed.dates) - set(modes):
             result.append(prefix + "day_modes")
+    elif parsed.start_date and parsed.end_date:
+        result.append(prefix + "end_date")
     if "on_site" in modes.values() and not (parsed.venue and parsed.venue.strip()):
         result.append(prefix + "venue")
     if "online" in modes.values() and not (parsed.meet_link and is_web_link(parsed.meet_link)):
@@ -253,6 +275,13 @@ def missing(team: PipelineTeam, deliverable: dict | BaseModel | None, changed: l
     if changed and not (parsed.change_reason and parsed.change_reason.strip()):
         result.append(prefix + "change_reason")
     return sorted(set(result), key=result.index)
+
+
+def with_dates(deliverable: dict, current: list[date] | None) -> dict:
+    """What a client sent, with the days it left out: one that knows only the two ends must not fill a gap in."""
+    if "dates" in deliverable or not current or not (deliverable.get("start_date") and deliverable.get("end_date")):
+        return deliverable
+    return {**deliverable, "dates": booking_days.iso(current)}
 
 
 def parse(team: PipelineTeam, deliverable: dict) -> dict:

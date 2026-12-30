@@ -94,6 +94,15 @@ class IncompleteRequest(KnownHttpException):
         )
 
 
+class EventHasNoPoints(KnownHttpException):
+    """Some older events were saved without a department or without what they pay: there is nothing to show or adjust."""
+
+    code = "event_has_no_points"
+
+    def __init__(self):
+        super().__init__(status_code=409, detail="This event was saved without points or without a department")
+
+
 class DataIntegrityError(HTTPException):
     """Exception raised when a data integrity violation is detected.
     (basically raise whenver somethign that should NEVER happen, happens.)
@@ -605,5 +614,13 @@ class MagazineFileRejected(KnownHttpException):
     """An uploaded magazine PDF cannot be used. ``code`` says why."""
 
     def __init__(self, code: str, detail: str, status_code: int = 422):
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
+
+
+class ProjectRefused(KnownHttpException):
+    """Something the project gallery's rules don't allow. ``code`` says which, for the Website to word."""
+
+    def __init__(self, code: str, detail: str, status_code: int = 409):
         super().__init__(status_code=status_code, detail=detail)
         self.code = code

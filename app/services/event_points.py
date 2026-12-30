@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.DB import event_points as queries
 from app.DB.schema import EventPoints, EventPointsRecipient, Events
-from app.exceptions import DataIntegrityError
+from app.exceptions import EventHasNoPoints
 from app.routers.models import EventPointsResponse, EventRolePoints
 
 
@@ -13,7 +13,7 @@ def rates(session: Session, event: Events) -> tuple[EventPoints, EventPoints]:
     student = queries.get(session, event.id, EventPointsRecipient.ATTENDEE)
     department = queries.get(session, event.id, EventPointsRecipient.DEPARTMENT)
     if student is None or department is None or event.department_id is None:
-        raise DataIntegrityError("Event must pay both its attendees and a department")
+        raise EventHasNoPoints()
     return student, department
 
 

@@ -4,6 +4,7 @@ import datetime
 
 import pytest
 
+from app import booking_days
 from app.DB.schema import PipelineNotificationKind as Kind
 from app.DB.schema import PipelineTeam as Team
 from app.services import pipeline_email
@@ -19,15 +20,14 @@ def _render(kind, **extra):
         "title": "ورشة",
         "requester": "الفعاليات",
         "recipient": "التصميم",
-        "start": None,
-        "end": None,
+        "dates": (),
         "link": "https://admin.example/pipeline/requests/r1",
     }
     return pipeline_email.render(pipeline_email.Content(kind=kind, **(base | extra)))
 
 
 def _subject(kind, **extra):
-    base = {"title": "ورشة", "requester": "", "recipient": "", "start": None, "end": None, "link": ""}
+    base = {"title": "ورشة", "requester": "", "recipient": "", "dates": (), "link": ""}
     return pipeline_email.subject(pipeline_email.Content(kind=kind, **(base | extra)))
 
 
@@ -38,8 +38,7 @@ def test_each_kind_renders(kind):
         title="ورشة <Flutter>",
         requester="الفعاليات",
         recipient="التصميم",
-        start=datetime.date(2026, 12, 14),
-        end=datetime.date(2026, 12, 15),
+        dates=(datetime.date(2026, 12, 14), datetime.date(2026, 12, 15)),
         link="https://admin.example/pipeline/requests/r1",
         note="سطر\nسطر",
         changes=({"field": "room", "from": "قاعة 104", "to": "المسرح"},),
@@ -61,16 +60,31 @@ def test_subject_names_the_event():
     assert _subject(Kind.TASK_REOPENED, changes=(room,)) == "تغيير في القاعة · ورشة"
 
 
+def _on(*days: str) -> list[datetime.date]:
+    return [datetime.date.fromisoformat(day) for day in days]
+
+
 @pytest.mark.parametrize(
-    ("end", "text"),
+    ("days", "text", "weekdays"),
     [
-        (datetime.date(2026, 12, 30), "30 ديسمبر"),
-        (datetime.date(2026, 12, 31), "30 و31 ديسمبر"),
-        (datetime.date(2027, 1, 2), "30 ديسمبر إلى 2 يناير"),
+        (_on("2026-12-30"), "30 ديسمبر", "الأربعاء"),
+        (_on("2026-12-30", "2026-12-31"), "30 و31 ديسمبر", "الأربعاء والخميس"),
+        (_on("2026-12-30", "2026-12-31", "2027-01-01", "2027-01-02"), "30 ديسمبر إلى 2 يناير", "الأربعاء إلى السبت"),
+        (_on("2027-02-07", "2027-02-09"), "7 و9 فبراير", "الأحد والثلاثاء"),
+        (_on("2027-02-07", "2027-02-09", "2027-02-12", "2027-02-14"), "7 و9 و12 و14 فبراير", None),
+        (_on("2027-02-28", "2027-03-02"), "28 فبراير و2 مارس", "الأحد والثلاثاء"),
     ],
 )
-def test_date_ranges(end, text):
-    assert pipeline_email.date_range(datetime.date(2026, 12, 30), end) == text
+def test_dates_name_every_day_the_event_is_on(days, text, weekdays):
+    assert pipeline_email.dates(days) == text
+    if weekdays:
+        assert pipeline_email.weekdays(days) == weekdays
+
+
+def test_a_move_to_separate_days_lists_each_of_them():
+    old, new = _on("2026-12-14", "2026-12-15"), _on("2026-12-14", "2026-12-16")
+    body = _render(Kind.REQUEST_AMENDED, dates=tuple(new), changes=tuple(booking_days.changes(old, new)))
+    assert "14 و16 ديسمبر" in body and "بدل 14 و15 ديسمبر" in body
 
 
 def test_the_heading_names_what_changed():

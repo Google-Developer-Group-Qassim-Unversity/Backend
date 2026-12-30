@@ -7,7 +7,7 @@ plan and every decision are on Notion (GDG → Features → Events pipeline).
 ## Stages
 
 `draft` (24-hour hold) → `in_review` (Design + Logistics) ⇄ `returned` (once,
-12 hours to fix) → `media` (Design done) → `ready` (all three done) →
+12 hours to fix) → `media` (Design and Logistics both done) → `ready` (all three done) →
 `published` (an open row in `events`).
 
 `cancelled` (`POST /pipeline/requests/{id}/cancel`): the requesting department
@@ -18,6 +18,25 @@ Design's Notion card turns "Cancelled". It stays readable, listed under
 /pipeline/requests/{id}`, cancelled requests only): the row and everything
 hanging off it go, the history stays with `request_deleted` as its last entry,
 and the Notion card moves to the trash.
+
+Media posts the poster on the club's accounts, so its part opens only when the poster and the place are both done. If
+Design or Logistics is reopened before Media finished, Media's part closes and opens again when they are done. A part
+Media had finished and was asked to redo stays open. An event published early still goes to Media once both are done.
+
+## Which days
+
+A booking is a list of days, `event_requests.dates`, at most `MAX_BOOKING_DAYS` (4) of them. Most are in a row, and
+some have free days between ("Sunday and Tuesday"). The limit counts the days used, never the stretch they cover.
+The days between belong to whoever books them, and one that is taken or closed blocks nothing.
+
+- `start_date` and `end_date` are columns calculated from `dates`; nothing can set them. The code asks
+  `app/booking_days.py` what a list of days means.
+- The API takes `dates`. A client that sends only `start_date` and `end_date` means every date between them when it
+  books. When it moves a booking, both ends moving by the same amount move every day with them, and anything
+  else is every date between. Responses always carry both, plus `dates`.
+- Logistics' confirmation sent without `dates` keeps the days it had, so an old form never fills a gap.
+- Google Calendar and the Meet series repeat on the other days (`RDATE`) instead of daily. Notion's "Event date"
+  holds one stretch, so it shows the first days in a row, and the card's text lists every day.
 
 ## Closed days
 
@@ -50,8 +69,11 @@ recipients. The booking then says what happens to each request in `bumps`:
 - `cancel` cancels it.
 
 Rescheduled or cancelled requests get an override notification and email.
-Holders of `pipeline.override_bookings` can book over banned days as well as
-existing requests; `pipeline.override_lockout`, `pipeline.edit_submitted` /
+Holders of `pipeline.override_bookings` can book over existing requests, never
+over a closed day: a closed day is closed for everyone, including super admins,
+direct events and moved events, until someone with `pipeline.bans` reopens it
+(approving an exception for a closed day reopens it). Closing a day leaves
+published events on it where they are. `pipeline.override_lockout`, `pipeline.edit_submitted` /
 `pipeline.edit_any_request`, and `pipeline.publish_early` lift the lockout,
 post-submit freeze, and all-teams-done gate (super admins hold all of these
 automatically). The 4-day limit, one live hold per department, the 24-hour hold

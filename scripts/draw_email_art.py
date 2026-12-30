@@ -61,6 +61,7 @@ SIGNS = {
     "expired": (RED, dot(0, 0, 104, WHITE) + stroke("M0 0L40 34", BLUE, 24) + stroke("M0 0V-58", YELLOW, 24)),
     "taken": (RED, calendar(BLUE, stroke("M-32 10L32 74", RED, 26) + stroke("M32 10L-32 74", RED, 26))),
     "again": (YELLOW, stroke("M-78 34A80 80 0 1 0 -4 -54", BLUE, 36) + stroke("M38 -92L-14 -54L34 -14", RED, 36)),
+    "key": (BLUE, stroke("M-20 -6H116V46M54 -6V46", YELLOW, 32) + dot(-74, -6, 70, YELLOW) + dot(-74, -6, 24, WHITE)),
     # These two head emails to members, whose templates are in Admin's ``public/``.
     "accepted": (
         BLUE,
