@@ -22,7 +22,7 @@ the boot rather than the first request.
 | `ENV` | optional | `Production` | `Production`, `Staging`, `development` or `testing`; tags Sentry with it. `Staging` and `development` redirect every email - see `EMAIL_REDIRECT_FALLBACK` |
 | `LOG_LEVEL` | optional | `INFO` | `DEBUG` also logs request bodies, which contain member PII |
 | `SENTRY_DSN` | optional | - | leave unset to disable Sentry |
-| `DATABASE_URL` | **at startup** | - | the app refuses to start without it |
+| `DATABASE_URL` | **at startup** | - | the app refuses to start without it. On the VPS it points at `127.0.0.1` ([DATABASE.md](DATABASE.md)) |
 | `CLERK_JWKS_URL` | **at startup** | - | the app refuses to start without it |
 | `CLERK_SECRET_KEY` | for the member app's account routes | - | the same Clerk instance's secret key (`sk_live_...` in prod; the development instance's `sk_test_...` on staging and local dev). `POST /members/onboarding` and `DELETE /members/me` read the caller's verified emails, write their publicMetadata and delete their sign-in with it (`app/services/clerk_api.py`); unset, or refused by Clerk, both answer 503 `clerk_not_configured`. The scripts in `scripts/` read it too |
 | `APPLE_SIGNIN_KEY_ID` | for Apple token revocation | - | Key ID of a Sign in with Apple key (Apple Developer → Keys, "Sign in with Apple" enabled for the app's App ID) in the `APPLE_TEAM_ID` account. With `APPLE_SIGNIN_PRIVATE_KEY`, `DELETE /members/me` revokes the app's Apple tokens with the code the member app sends (`app/services/apple_signin.py`); either unset: the deletion goes ahead, `apple_token_revoked` is `false` and the app shows Apple's manual steps |
