@@ -58,6 +58,15 @@ redirected (`app/services/email_redirect.py`):
 
 Local dev (`ENV=development`) redirects the same way.
 
+## Links stay on staging
+
+Links between the sites come from settings: Backend's `MEMBER_APP_URL` and `ADMIN_APP_URL`, Admin's
+`NEXT_PUBLIC_MEMBER_APP_URL` and the Website's `NEXT_PUBLIC_ADMIN_APP_URL`. In Infisical `staging` they are
+`dev.gdg-q.com` and `admin-dev.gdg-q.com`. The two `NEXT_PUBLIC_` ones are built in, so a change needs a redeploy.
+Email templates and hand-written emails say `gdg-q.com`; `own_links` in `app/services/email_redirect.py` changes
+those links as the email leaves. Member card QR codes and wallet passes keep `https://gdg-q.com` everywhere,
+because they are signed and scanned as that ([CARD_QR.md](CARD_QR.md)).
+
 ## Signing in
 
 Staging's sign-in looks and flows like production's Clerk page: email, then

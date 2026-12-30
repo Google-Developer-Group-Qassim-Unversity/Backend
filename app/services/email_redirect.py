@@ -11,7 +11,8 @@ its own, with nobody at the keyboard. Outside production, every send in
   person who did has no address.
 
 Each redirected email that has an HTML body opens with a box naming who it
-would have gone to.
+would have gone to, and its links to the club's sites go to that environment's own
+(``own_links``), whether they were built here, sit in a template, or were typed by hand.
 
 Only ``ENV=staging`` and ``ENV=development`` redirect (``config.redirects_email``).
 Production sends for real, and ``testing`` is left alone so the suite keeps
@@ -20,9 +21,10 @@ asserting on the real recipient lists.
 
 import html
 import logging
+import re
 from dataclasses import dataclass
 
-from app.config import config
+from app.config import config, get_settings
 from app.DB.main import db_session
 from app.DB.schema import Members
 from app.exceptions import ServiceUnavailable
@@ -31,6 +33,22 @@ logger = logging.getLogger(__name__)
 
 # A blast can be hundreds of addresses; the box shows this many and a count.
 SHOWN_RECIPIENTS = 50
+
+# Links only, so the site's name in the text and pictures it hosts stay as written. Never a member card's link
+# (/p/...): those are signed and scanned as https://gdg-q.com (app/services/card_qr.py).
+_CLUB_LINK = re.compile(r"""(href=["'])https://(?:(?:www|(admin))\.)?gdg-q\.com(?=["'/?#])(?!/p/)""", re.IGNORECASE)
+
+
+def own_links(html_content: str) -> str:
+    """Outside production, point links to the live Website and Admin at this environment's own."""
+    if not config.redirects_email:
+        return html_content
+
+    def own(match: re.Match[str]) -> str:
+        site = config.ADMIN_APP_URL if match[2] else get_settings().MEMBER_APP_URL
+        return match[1] + site.rstrip("/") if site else match[0]
+
+    return _CLUB_LINK.sub(own, html_content)
 
 
 @dataclass(frozen=True)
@@ -52,7 +70,7 @@ class Redirect:
         )
 
     def wrap(self, html_content: str) -> str:
-        return self.banner() + html_content
+        return self.banner() + own_links(html_content)
 
 
 def _clicker_email(on_behalf_of: int | None) -> str | None:
