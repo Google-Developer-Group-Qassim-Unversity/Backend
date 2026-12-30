@@ -20,6 +20,8 @@ def env(monkeypatch):
     def set_env(name: str, fallback: str = ""):
         monkeypatch.setenv("ENV", name)
         monkeypatch.setenv("EMAIL_REDIRECT_FALLBACK", fallback)
+        monkeypatch.setenv("MEMBER_APP_URL", "https://dev.gdg-q.com")
+        monkeypatch.setenv("ADMIN_APP_URL", "https://admin-dev.gdg-q.com")
         reload_settings()
 
     return set_env
@@ -110,6 +112,8 @@ def test_a_certificate_is_readdressed_on_staging(env, outbound, seed_refs):
     assert sara.name in sent.html  # still Sara's certificate
     assert len(sent.attachments) == 1
     assert sent.attachments[0][1] == "image/png"
+    assert 'href="https://dev.gdg-q.com/profile"' in sent.html
+    assert 'href="https://gdg-q.com' not in sent.html
 
 
 def test_a_single_recipient_email_goes_once_to_each_fallback_address(env, outbound, seed_refs):
@@ -128,3 +132,28 @@ def test_a_single_recipient_email_goes_once_to_each_fallback_address(env, outbou
 
     assert [email.to for email in outbound.emails] == [["dev1@example.com"], ["dev2@example.com"]]
     assert all(seed_refs.sara.email in email.html for email in outbound.emails)
+
+
+LINKS = (
+    '<a href="https://gdg-q.com/events/5">gdg-q.com</a><a href="https://www.gdg-q.com">x</a>'
+    '<a href="https://admin.gdg-q.com/pipeline">x</a><a href="https://gdg-q.com/p/abc?s=sig">card</a>'
+    '<a href="https://gdg-q.community">x</a><img src="https://www.gdg-q.com/gdg.png">'
+)
+
+
+def test_staging_links_stay_on_staging(env, outbound, seed_refs):
+    env("Staging")
+    blast([seed_refs.sara.email], on_behalf_of=seed_refs.ahmed.id, html=LINKS)
+
+    assert outbound.one_email().html.endswith(
+        '<a href="https://dev.gdg-q.com/events/5">gdg-q.com</a><a href="https://dev.gdg-q.com">x</a>'
+        '<a href="https://admin-dev.gdg-q.com/pipeline">x</a><a href="https://gdg-q.com/p/abc?s=sig">card</a>'
+        '<a href="https://gdg-q.community">x</a><img src="https://www.gdg-q.com/gdg.png">'
+    )
+
+
+def test_production_links_are_left_alone(env, outbound, seed_refs):
+    env("Production")
+    blast([seed_refs.sara.email], on_behalf_of=seed_refs.ahmed.id, html=LINKS)
+
+    assert outbound.one_email().html == LINKS
