@@ -3,6 +3,7 @@ from app.leaderboard_cache import refresh_member_names_cache
 from fastapi import APIRouter, Body, HTTPException, Response, status, Depends, Query
 from app.DB import members as member_queries
 from app.DB.schema import Members
+from app.DB.wallet import sync_card_studies
 
 from app.routers.models import (
     Member_model,
@@ -63,7 +64,9 @@ def update_current_member(updates: MemberUpdateModel, member: CurrentMember, ses
                 status_code=status.HTTP_409_CONFLICT, detail=f"Member with email {updates.email} already exists"
             )
     public_name_changed = updates.public_name is not None and updates.public_name != member.public_name
+    old_college, old_level = member.uni_college, member.uni_level
     updated_member = member_queries.update_member_by_id(session, member.id, updates.model_dump(exclude_none=True))
+    sync_card_studies(session, updated_member, old_college, old_level)
     logger.info(f"Member with id {member.id} updated successfully")
     session.commit()
     if public_name_changed:
