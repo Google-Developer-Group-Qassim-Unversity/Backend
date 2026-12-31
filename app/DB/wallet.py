@@ -155,3 +155,22 @@ def update_member_profile(
     profile.updated_at = datetime.now()
     session.flush()
     return profile
+
+
+def sync_card_studies(session: Session, member: Members, old_college: str | None, old_level: int | None) -> None:
+    """Move the card's copies of the member's college and level along with the member.
+
+    Onboarding copies the college to the card, and the Website's card editor used to copy the level and the major
+    too. Only a value that still equals the member's old one is a copy; anything else was typed and stays.
+    """
+    profile = session.scalars(select(MemberProfiles).where(MemberProfiles.member_id == member.id)).first()
+    if profile is None:
+        return
+    if old_college and member.uni_college != old_college:
+        if profile.institution == old_college:
+            profile.institution = member.uni_college
+        if profile.major == old_college:
+            profile.major = None
+    if old_level and member.uni_level != old_level and profile.study_year_or_level == f"المستوى {old_level}":
+        profile.study_year_or_level = None
+    session.flush()

@@ -211,6 +211,44 @@ def test_wallet_me_reports_staff_and_club_roles(clerk_client: TestClient, db_ses
     assert body["roles"] == ["leader", "member"]
 
 
+def test_a_member_without_a_major_gets_none_made_up(clerk_client: TestClient, db_session):
+    member = make_member(db_session, clerk_user_id=CLERK_SUB)
+    member.uni_college = None
+    db_session.commit()
+
+    profile = clerk_client.get("/wallet/me").json()["profile"]
+
+    assert profile["major"] == ""
+    assert clerk_client.get(f"/wallet/{profile['uuid']}").json()["major"] == ""
+
+
+def test_the_card_follows_the_members_college_and_level(clerk_client: TestClient, db_session):
+    member = make_member(db_session, clerk_user_id=CLERK_SUB)
+    member.uni_college, member.uni_level = "كلية الحاسب", 3
+    db_session.commit()
+    copies = {"institution": "كلية الحاسب", "major": "كلية الحاسب", "study_year_or_level": "المستوى 3"}
+    assert_2xx(clerk_client.put("/wallet/me", json=copies))
+
+    assert_2xx(clerk_client.patch("/members/me", json={"uni_college": "كلية الطب", "uni_level": 4}))
+
+    profile = clerk_client.get("/wallet/me").json()["profile"]
+    assert (profile["institution"], profile["major"]) == ("كلية الطب", "كلية الطب")
+    assert profile["study_year_or_level"] == "المستوى 4"
+
+
+def test_what_a_member_typed_on_the_card_stays(clerk_client: TestClient, db_session):
+    member = make_member(db_session, clerk_user_id=CLERK_SUB)
+    member.uni_college, member.uni_level = "كلية الحاسب", 3
+    db_session.commit()
+    typed = {"institution": "جامعة أخرى", "major": "هندسة", "study_year_or_level": "سنة أخيرة"}
+    assert_2xx(clerk_client.put("/wallet/me", json=typed))
+
+    assert_2xx(clerk_client.patch("/members/me", json={"uni_college": "كلية الطب", "uni_level": 4}))
+
+    profile = clerk_client.get("/wallet/me").json()["profile"]
+    assert {key: profile[key] for key in typed} == typed
+
+
 # ====================== PUT /wallet/me ======================
 
 
