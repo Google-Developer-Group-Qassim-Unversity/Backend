@@ -2582,7 +2582,8 @@ class Magazines(Base):
     publish_date: Mapped[datetime.date] = mapped_column(Date, nullable=False)
     pages: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
     is_hidden: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
-    # Set when the magazine is a PDF uploaded to us. `pdf_url`, `cover_image` and `pages` are then copied from the file.
+    # The uploaded PDF, which `pdf_url`, `download_url` and `pages` are copied from. Null only for the first
+    # issues in a fresh database: a migration adds them without their PDFs.
     file_id: Mapped[Optional[str]] = mapped_column(UUID_CHAR)
     cover_page: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
     created_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))

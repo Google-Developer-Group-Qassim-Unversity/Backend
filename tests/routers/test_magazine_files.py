@@ -93,12 +93,9 @@ def test_the_cover_and_the_pdf_can_be_changed_later(clerk_client: TestClient, fa
     assert (replaced["file"]["id"], replaced["pages"], replaced["cover_page"]) == (second, 2, 1)
     assert second in replaced["pdf_url"] and second in replaced["cover_image"]
 
-    # Sending the same links back, as the older Admin form does, keeps the uploaded PDF.
-    same = {key: replaced[key] for key in ("pdf_url", "download_url", "cover_image", "pages")}
-    assert clerk_client.patch(url, json=same).json()["file"]["id"] == second
-    # A different link replaces it.
-    linked = clerk_client.patch(url, json={"pdf_url": "https://heyzine.com/flip-book/x.html"}).json()
-    assert (linked["file"], linked["cover_page"]) == (None, None)
+    # An outside link can no longer take the PDF's place.
+    linked = clerk_client.patch(url, json={"pdf_url": "https://example.com/x.html"}).json()
+    assert (linked["file"]["id"], linked["pdf_url"]) == (second, replaced["pdf_url"])
 
     assert_2xx(clerk_client.delete(url))
 
@@ -145,11 +142,9 @@ def test_a_file_nothing_works_on_any_more_reads_as_failed(clerk_client: TestClie
     assert clerk_client.get(f"/magazines/files/{file_id}").json()["status"] == "failed"
 
 
-def test_a_magazine_needs_a_file_or_its_links_but_not_both(clerk_client: TestClient):
+def test_a_magazine_needs_an_uploaded_file(clerk_client: TestClient):
     links = {"pdf_url": "https://example.com/a.pdf", "cover_image": "https://example.com/a.png", "pages": 4}
-    assert_unprocessable(clerk_client.post("/magazines", json=_details()))
-    assert_unprocessable(clerk_client.post("/magazines", json=_details(file_id="x", **links)))
-    assert_unprocessable(clerk_client.post("/magazines", json=_details(cover_page=2, **links)))
+    assert_unprocessable(clerk_client.post("/magazines", json=_details(**links)))
     assert_not_found(clerk_client.post("/magazines", json=_details(file_id="nope")))
     assert_not_found(clerk_client.get("/magazines/files/nope"))
 

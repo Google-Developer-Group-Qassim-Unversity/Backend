@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, UploadFile, status
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 
 from app.clients import R2Client
 from app.DB import magazines as magazines_queries
@@ -67,7 +67,7 @@ class MagazineResponse(BaseClassModel):
     publish_date: date
     pages: int
     is_hidden: bool
-    # Null for a magazine that lives on an outside link: show `pdf_url` instead.
+    # Null only in a fresh database, where a migration adds the first issues without their PDFs.
     file: MagazineFileResponse | None = None
     cover_page: int | None = None
     created_by: int | None = None
@@ -76,53 +76,17 @@ class MagazineResponse(BaseClassModel):
 
 
 class CreateMagazineRequest(BaseClassModel):
-    """Either ``file_id``, an uploaded PDF that fills in the rest, or the links and page count by hand."""
+    """A magazine is an uploaded PDF. Its links, cover image and page count come from that file."""
 
-    file_id: str | None = Field(default=None, min_length=1, max_length=36)
+    file_id: str = Field(min_length=1, max_length=36)
     cover_page: int | None = Field(default=None, ge=1)
-    # Which way an uploaded magazine's pages turn. Worked out from the PDF when left out.
+    # Which way the pages turn. Worked out from the PDF when left out.
     direction: MagazineDirection | None = None
     slug: str | None = Field(default=None, min_length=1, max_length=120, pattern=SLUG_PATTERN)
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(default="", max_length=5000)
-    pdf_url: str | None = Field(default=None, min_length=1, max_length=500)
-    download_url: str | None = Field(default=None, max_length=500)
-    cover_image: str | None = Field(default=None, min_length=1, max_length=500)
     publish_date: date
-    pages: int | None = Field(default=None, ge=1, le=5000)
     is_hidden: bool = False
-
-    @field_validator("pdf_url")
-    @classmethod
-    def _validate_pdf_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped.startswith(("https://", "http://")):
-            raise ValueError("pdf_url must start with http:// or https://")
-        return stripped
-
-    @field_validator("download_url")
-    @classmethod
-    def _validate_download_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped:
-            return None
-        if not stripped.startswith(("https://", "http://")):
-            raise ValueError("download_url must start with http:// or https://")
-        return stripped
-
-    @field_validator("cover_image")
-    @classmethod
-    def _validate_cover_image(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped.startswith(("https://", "http://", "/")):
-            raise ValueError("cover_image must start with http://, https://, or /")
-        return stripped
 
     @field_validator("title")
     @classmethod
@@ -132,18 +96,6 @@ class CreateMagazineRequest(BaseClassModel):
             raise ValueError("must not be empty")
         return stripped
 
-    @model_validator(mode="after")
-    def _file_or_links(self) -> "CreateMagazineRequest":
-        links = (self.pdf_url, self.cover_image, self.pages)
-        if self.file_id is not None:
-            if any(value is not None for value in (*links, self.download_url)):
-                raise ValueError("send either file_id, or pdf_url with cover_image and pages")
-        elif any(value is None for value in links):
-            raise ValueError("pdf_url, cover_image and pages are required without file_id")
-        elif self.cover_page is not None or self.direction is not None:
-            raise ValueError("cover_page and direction need file_id")
-        return self
-
 
 class UpdateMagazineRequest(BaseClassModel):
     file_id: str | None = Field(default=None, min_length=1, max_length=36)
@@ -152,44 +104,8 @@ class UpdateMagazineRequest(BaseClassModel):
     slug: str | None = Field(default=None, min_length=1, max_length=120, pattern=SLUG_PATTERN)
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = Field(default=None, max_length=5000)
-    pdf_url: str | None = Field(default=None, min_length=1, max_length=500)
-    download_url: str | None = Field(default=None, max_length=500)
-    cover_image: str | None = Field(default=None, min_length=1, max_length=500)
     publish_date: date | None = None
-    pages: int | None = Field(default=None, ge=1, le=5000)
     is_hidden: bool | None = None
-
-    @field_validator("pdf_url")
-    @classmethod
-    def _validate_optional_pdf_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped.startswith(("https://", "http://")):
-            raise ValueError("pdf_url must start with http:// or https://")
-        return stripped
-
-    @field_validator("download_url")
-    @classmethod
-    def _validate_optional_download_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped:
-            return None
-        if not stripped.startswith(("https://", "http://")):
-            raise ValueError("download_url must start with http:// or https://")
-        return stripped
-
-    @field_validator("cover_image")
-    @classmethod
-    def _validate_optional_cover_image(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        stripped = value.strip()
-        if not stripped.startswith(("https://", "http://", "/")):
-            raise ValueError("cover_image must start with http://, https://, or /")
-        return stripped
 
     @field_validator("title")
     @classmethod
@@ -346,21 +262,9 @@ def create_magazine(payload: CreateMagazineRequest, actor: CurrentMember, sessio
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Magazine slug '{slug}' already exists")
         slug = f"{slug[:108]}-{new_id()[:8]}"
 
-    file = _ready_file(session, payload.file_id) if payload.file_id is not None else None
-    if file is not None:
-        cover_page = payload.cover_page or 1
-        file.direction = payload.direction or file.direction
-        content = {
-            "file": file,
-            "cover_page": cover_page,
-            "pdf_url": magazine_files.pdf_url(file),
-            "download_url": magazine_files.pdf_url(file),
-            "cover_image": _cover_url(file, cover_page),
-            "pages": file.page_count,
-        }
-    else:
-        content = payload.model_dump(include={"pdf_url", "download_url", "cover_image", "pages"})
-
+    file = _ready_file(session, payload.file_id)
+    file.direction = payload.direction or file.direction
+    cover_page = payload.cover_page or 1
     magazine = magazines_queries.create_magazine(
         session,
         slug=slug,
@@ -369,7 +273,12 @@ def create_magazine(payload: CreateMagazineRequest, actor: CurrentMember, sessio
         publish_date=payload.publish_date,
         is_hidden=payload.is_hidden,
         created_by=actor.id,
-        **content,
+        file=file,
+        cover_page=cover_page,
+        pdf_url=magazine_files.pdf_url(file),
+        download_url=magazine_files.pdf_url(file),
+        cover_image=_cover_url(file, cover_page),
+        pages=file.page_count,
     )
     session.commit()
     session.refresh(magazine)
@@ -399,20 +308,8 @@ def update_magazine(magazine_id: str, payload: UpdateMagazineRequest, session: D
         magazine.title = payload.title
     if payload.description is not None:
         magazine.description = payload.description.strip()
-    if payload.pdf_url is not None and payload.pdf_url != magazine.pdf_url:
-        # A new outside link replaces the uploaded PDF.
-        magazine.pdf_url = payload.pdf_url
-        magazine.file = None
-        magazine.cover_page = None
-    if "download_url" in payload.model_fields_set:
-        magazine.download_url = payload.download_url
-    if payload.cover_image is not None and payload.cover_image != magazine.cover_image:
-        magazine.cover_image = payload.cover_image
-        magazine.cover_page = None
     if payload.publish_date is not None:
         magazine.publish_date = payload.publish_date
-    if payload.pages is not None:
-        magazine.pages = payload.pages
     if payload.is_hidden is not None:
         magazine.is_hidden = 1 if payload.is_hidden else 0
     if payload.file_id is not None and payload.file_id != magazine.file_id:
