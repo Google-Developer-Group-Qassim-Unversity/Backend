@@ -207,7 +207,7 @@ def _member_card_data(session: Session, member: Members, card_data: Dict[str, An
         or member.uni_college
         or card_data.get("institution")
         or card_data.get("uniCollege", "جامعة القصيم"),
-        "major": profile.major or member.uni_college or card_data.get("major", "علوم حاسب"),
+        "major": profile.major or member.uni_college or card_data.get("major") or "",
         "userStatus": profile.user_status or card_data.get("userStatus", "student"),
         "educationLevel": profile.education_level or card_data.get("educationLevel", "university"),
         "studyYearOrLevel": profile.study_year_or_level or card_data.get("studyYearOrLevel", ""),
@@ -236,7 +236,7 @@ def _guest_card_data(card_data: Dict[str, Any]) -> Dict[str, Any]:
         "email": card_data.get("email", ""),
         "phone": card_data.get("phone", ""),
         "uniCollege": card_data.get("institution") or card_data.get("uniCollege") or "جامعة القصيم",
-        "major": card_data.get("major") or "علوم حاسب",
+        "major": card_data.get("major") or "",
         "userStatus": card_data.get("userStatus", "student"),
         "educationLevel": card_data.get("educationLevel", "university"),
         "studyYearOrLevel": card_data.get("studyYearOrLevel", ""),
@@ -276,7 +276,7 @@ def _unregistered_wallet_me(credentials) -> Dict[str, Any]:
             "user_status": "student",
             "education_level": "university",
             "institution": "جامعة القصيم",
-            "major": "علوم حاسب",
+            "major": "",
             "study_year_or_level": "",
             "bio": "",
             "social_links": [],
@@ -328,7 +328,7 @@ def get_wallet_me(session: DB, member: MemberOrGuest, credentials=Depends(authen
 
     effective_name = profile.custom_name or member.name
     effective_institution = profile.institution or member.uni_college or "جامعة القصيم"
-    effective_major = profile.major or member.uni_college or "علوم حاسب"
+    effective_major = profile.major or member.uni_college or ""
     effective_level = profile.study_year_or_level or (
         f"المستوى {member.uni_level}" if member.uni_level else "عضو مجتمع GDG"
     )
@@ -529,7 +529,7 @@ def get_public_profile(uuid: str, session: DB):
 
     effective_name = member.public_name or "Member"
     effective_institution = profile.institution or member.uni_college or "جامعة القصيم"
-    effective_major = profile.major or member.uni_college or "علوم حاسب"
+    effective_major = profile.major or member.uni_college or ""
     effective_level = profile.study_year_or_level or (
         f"المستوى {member.uni_level}" if member.uni_level else "عضو مجتمع GDG"
     )

@@ -1,3 +1,7 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from sqlalchemy import event
 from http import HTTPStatus
 from httpx import Response
 
@@ -99,3 +103,20 @@ def link_google_form(session, form_id: int, google_form_id: str) -> None:
         admin_google_email=None,
     )
     session.commit()
+
+
+@contextmanager
+def count_reads(session) -> Iterator[list[str]]:
+    """The SELECTs sent to the database inside the block."""
+    reads: list[str] = []
+
+    def capture(_connection, _cursor, statement: str, *_args) -> None:
+        if statement.lstrip().upper().startswith(("SELECT", "WITH")):
+            reads.append(statement)
+
+    bind = session.get_bind()
+    event.listen(bind, "before_cursor_execute", capture)
+    try:
+        yield reads
+    finally:
+        event.remove(bind, "before_cursor_execute", capture)

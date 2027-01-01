@@ -19,6 +19,7 @@ from botocore.exceptions import ClientError
 from app.config import config
 from app.DB.schema import EmailLogsFromAddress, EmailProvider
 from app.services.certificate import ASSETS_DIR, EMAIL_TEMPLATE_PATH
+from app.services.email_redirect import own_links
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +182,7 @@ def send_certificate_email(
     with open(png_path, "rb") as f:
         png_content = f.read()
 
+    body = own_links(body)
     body = body.replace("[Name]", name)
     body = body.replace("[Event Name]", event_name)
 

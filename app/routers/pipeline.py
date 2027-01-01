@@ -344,6 +344,7 @@ def list_pipeline_notifications(
         unread,
         page_size,
         (page - 1) * page_size,
+        with_details=True,
     )
     return PaginatedNotifications(
         items=[
