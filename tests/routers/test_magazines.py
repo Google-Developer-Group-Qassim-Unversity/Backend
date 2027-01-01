@@ -1,11 +1,35 @@
 """Tests for magazines CRUD, visibility, seeding, and permissions (GDG-23)."""
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.DB import magazines as magazines_queries
+from app.DB.main import db_session
+from app.DB.schema import MagazineFileStatus, new_id
 from app.services.permissions.catalogue import Perm
 from tests.access_doubles import ADMIN, StaffEverywhere
 from tests.conftest import FAKE_ADMIN_CREDENTIALS, _as
 from tests.utils import assert_2xx, assert_conflict, assert_forbidden, assert_not_found
+
+
+@pytest.fixture
+def file_id() -> str:
+    """An uploaded PDF whose pages are ready."""
+    with db_session() as session:
+        file = magazines_queries.create_file(
+            session,
+            file_id=new_id(),
+            file_name="issue.pdf",
+            base_url="https://cdn.example.com/magazines/issue",
+            page_count=4,
+            page_width=1600,
+            page_height=2264,
+            created_by=None,
+        )
+        file.status = MagazineFileStatus.READY
+        file.pages_ready = 4
+        session.commit()
+        return file.id
 
 
 def test_seeded_magazines_are_listed_newest_first_and_resolvable_by_slug(client: TestClient):
@@ -20,9 +44,6 @@ def test_seeded_magazines_are_listed_newest_first_and_resolvable_by_slug(client:
     assert mag["title"] == "مجلة قوقل لشهر سبتمبر 2025"
     assert mag["pages"] == 8
     assert mag["is_hidden"] is False
-    assert (
-        mag["download_url"] == "https://cdnm.heyzine.com/files/uploaded/v3/4717de5304387ca163598b0fd1dbe640f160190f.pdf"
-    )
 
     by_id = client.get(f"/magazines/{mag['id']}")
     assert_2xx(by_id)
@@ -32,7 +53,7 @@ def test_seeded_magazines_are_listed_newest_first_and_resolvable_by_slug(client:
     assert_not_found(client.get("/magazines/مجلة"))
 
 
-def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient, client: TestClient):
+def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient, client: TestClient, file_id: str):
     with _as(ADMIN, FAKE_ADMIN_CREDENTIALS):
         create_resp = clerk_client.post(
             "/magazines",
@@ -40,11 +61,8 @@ def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient,
                 "slug": "gdg-volume-7",
                 "title": "GDG Qassim Vol 7",
                 "description": "Winter issue",
-                "pdf_url": "https://example.com/vol7.pdf",
-                "download_url": "https://example.com/vol7-download.pdf",
-                "cover_image": "https://example.com/vol7.png",
+                "file_id": file_id,
                 "publish_date": "2026-12-20",
-                "pages": 20,
                 "is_hidden": True,
             },
         )
@@ -52,19 +70,11 @@ def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient,
         created = create_resp.json()
         assert created["slug"] == "gdg-volume-7"
         assert created["is_hidden"] is True
-        assert created["download_url"] == "https://example.com/vol7-download.pdf"
 
         # Duplicate slug returns 409
         dup = clerk_client.post(
             "/magazines",
-            json={
-                "slug": "gdg-volume-7",
-                "title": "Duplicate",
-                "pdf_url": "https://example.com/dup.pdf",
-                "cover_image": "https://example.com/dup.png",
-                "publish_date": "2026-12-21",
-                "pages": 4,
-            },
+            json={"slug": "gdg-volume-7", "title": "Duplicate", "file_id": file_id, "publish_date": "2026-12-21"},
         )
         assert_conflict(dup)
 
@@ -82,18 +92,11 @@ def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient,
     # Unhide & edit title
     with _as(ADMIN, FAKE_ADMIN_CREDENTIALS):
         patch_resp = clerk_client.patch(
-            f"/magazines/{created['id']}",
-            json={"is_hidden": False, "title": "GDG Qassim Vol 7 Updated", "pages": 24, "download_url": None},
+            f"/magazines/{created['id']}", json={"is_hidden": False, "title": "GDG Qassim Vol 7 Updated"}
         )
         assert_2xx(patch_resp)
         assert patch_resp.json()["is_hidden"] is False
         assert patch_resp.json()["title"] == "GDG Qassim Vol 7 Updated"
-        assert patch_resp.json()["pages"] == 24
-        assert patch_resp.json()["download_url"] is None
-
-        # Invalid download_url scheme returns 422
-        bad = clerk_client.patch(f"/magazines/{created['id']}", json={"download_url": "javascript:alert(1)"})
-        assert bad.status_code == 422
 
     # Now visible to public
     assert "gdg-volume-7" in [m["slug"] for m in client.get("/magazines").json()]
@@ -104,14 +107,8 @@ def test_create_hide_unhide_update_and_delete_magazine(clerk_client: TestClient,
         assert_not_found(clerk_client.get(f"/magazines/{created['id']}"))
 
 
-def test_magazines_write_requires_permission(clerk_client: TestClient):
-    payload = {
-        "title": "مجلة جديدة",
-        "pdf_url": "https://example.com/new.pdf",
-        "cover_image": "https://example.com/new.png",
-        "publish_date": "2026-12-22",
-        "pages": 10,
-    }
+def test_magazines_write_requires_permission(clerk_client: TestClient, file_id: str):
+    payload = {"title": "مجلة جديدة", "file_id": file_id, "publish_date": "2026-12-22"}
     with _as(StaffEverywhere(granted=frozenset()), FAKE_ADMIN_CREDENTIALS):
         assert_forbidden(clerk_client.post("/magazines", json=payload))
         assert_forbidden(clerk_client.get("/magazines?include_hidden=true"))
@@ -122,11 +119,9 @@ def test_magazines_write_requires_permission(clerk_client: TestClient):
         assert resp.json()["slug"] == "magazine-2026-12"
 
 
-def test_an_address_is_made_from_an_english_title_or_the_month(clerk_client: TestClient):
-    links = {"pdf_url": "https://example.com/a.pdf", "cover_image": "https://example.com/a.png", "pages": 4}
-
+def test_an_address_is_made_from_an_english_title_or_the_month(clerk_client: TestClient, file_id: str):
     def slug(title: str) -> str:
-        body = {"title": title, "publish_date": "2026-12-22", **links}
+        body = {"title": title, "publish_date": "2026-12-22", "file_id": file_id}
         return clerk_client.post("/magazines", json=body).json()["slug"]
 
     with _as(ADMIN, FAKE_ADMIN_CREDENTIALS):

@@ -89,13 +89,13 @@ def create_magazine(
     title: str,
     description: str,
     pdf_url: str,
-    download_url: str | None = None,
+    download_url: str,
     cover_image: str,
     publish_date: date,
     pages: int,
     is_hidden: bool = False,
-    file: MagazineFiles | None = None,
-    cover_page: int | None = None,
+    file: MagazineFiles,
+    cover_page: int,
     created_by: int | None = None,
 ) -> Magazines:
     magazine = Magazines(
