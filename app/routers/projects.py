@@ -3,6 +3,8 @@
 ``/projects`` is the public gallery and the owner's own project. ``/projects/admin``
 is the review queue, the numbers, and which events take projects. The rules are in
 ``app/services/projects.py``.
+
+While the gallery's switch is off (``app/routers/project_gallery.py``), every route here is a 404.
 """
 
 import math
@@ -29,8 +31,9 @@ from app.services.permissions.dependencies import CurrentAccess
 from app.services.permissions.departments import event_departments
 from app.services.permissions.guards import Require, RequireAny
 from app.services.pipeline_notifications import send_after_commit
+from app.services.project_gallery import require_gallery_on
 
-router = APIRouter(prefix="/projects", tags=["Projects"])
+router = APIRouter(prefix="/projects", tags=["Projects"], dependencies=[Depends(require_gallery_on)])
 
 GALLERY_ADMINS = RequireAny(
     Perm.PROJECTS_REVIEW,

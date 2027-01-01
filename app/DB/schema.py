@@ -2922,6 +2922,24 @@ class ProjectVisits(Base):
     visits: Mapped[int] = mapped_column(INTEGER(unsigned=True), nullable=False)
 
 
+class FeatureSwitches(Base):
+    """A part of the club's sites that can be switched off as a whole. The migration adds the row, off."""
+
+    __tablename__ = "feature_switches"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["changed_by"], ["members.id"], name="fk_feature_switches_changed_by", ondelete="SET NULL"
+        ),
+        Index("fk_feature_switches_changed_by", "changed_by"),
+    )
+
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    enabled: Mapped[int] = mapped_column(TINYINT(1), nullable=False, server_default=text("'0'"))
+    # Who last turned it on or off, and when (naive UTC).
+    changed_by: Mapped[Optional[int]] = mapped_column(INTEGER(unsigned=True))
+    changed_at: Mapped[Optional[datetime.datetime]] = mapped_column(DateTime)
+
+
 class AutomaticEmails(Base):
     """An email the backend sends by itself every day, and whether it is on. The migration adds the row, off."""
 
