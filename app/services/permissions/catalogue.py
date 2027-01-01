@@ -96,6 +96,7 @@ class Perm(StrEnum):
     FORMS_ADMIN = "forms.admin"
     SETTINGS_TEMPLATE_FORM = "settings.template_form"
     SETTINGS_EXPIRY_REMINDER = "settings.expiry_reminder"
+    SETTINGS_PROJECT_GALLERY = "settings.project_gallery"
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,9 @@ CATALOGUE: dict[Perm, PermInfo] = {
     Perm.SETTINGS_TEMPLATE_FORM: PermInfo("club", "See the form template", "عرض قالب النموذج"),
     Perm.SETTINGS_EXPIRY_REMINDER: PermInfo(
         "club", "Turn the account expiry reminder on or off", "تشغيل تذكير انتهاء الحسابات وإيقافه"
+    ),
+    Perm.SETTINGS_PROJECT_GALLERY: PermInfo(
+        "club", "Turn the project gallery on or off", "تشغيل معرض المشاريع وإيقافه"
     ),
 }
 

@@ -337,6 +337,8 @@ EXPECTED_AUTH: dict[str, str | None] = {
     "POST /point-requests/{request_id}/reject": "points.request_review",
     "DELETE /point-requests/{request_id}": "points.request or points.request_review",
     # The project gallery: public, the owner's own (checked in the handler), and Admin.
+    "GET /project-gallery": None,
+    "PUT /project-gallery": "settings.project_gallery",
     "GET /projects": None,
     "GET /projects/filters": None,
     "POST /projects/visits": None,

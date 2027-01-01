@@ -9,6 +9,7 @@ from sqlalchemy import delete, select
 
 from app.config import config
 from app.DB import members as member_queries
+from app.DB import project_gallery as switches
 from app.DB.schema import (
     EventDays,
     Events,
@@ -41,6 +42,7 @@ class Gallery:
     def __init__(self, club, seed_refs):
         self.club, self.session, self.client, self.refs = club, club.session, club.client, seed_refs
         self.session.add_all(SharedPermissions(permission=p.value) for p in SEEDED)
+        switches.set_switch(self.session, True, club.person().id, datetime(2026, 1, 1))
         self.ai = club.department("AI")
         self.leader = club.join(club.person(), self.ai, "leader")
         self.event_id = self.make_event(self.ai)
